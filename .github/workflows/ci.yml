@@ -82,7 +82,11 @@ jobs:
         run: node ../scripts/rebuild/test_preview_aspect_fit.cjs .. ../.test-output/preview-aspect-fit
       - name: Verify complete generated slide content in constrained previews
         run: node ../scripts/rebuild/test_preview_slide_content_fit.cjs .. ../.test-output/preview-slide-content-fit
+      - name: Verify bundled component packaging inputs
+        run: python -B ../scripts/rebuild/test_verify_packaged_components.py
       - name: Package assisted per-user installer
+        env:
+          AIVORA_ALLOW_ENGINEERING_PACKAGE_WITHOUT_COMPONENTS: '1'
         run: npm run package:win
       - name: Verify actual unpacked window and preload
         run: node ../scripts/rebuild/phase2-electron-smoke.cjs .. ../.test-output/playwright/phase2
