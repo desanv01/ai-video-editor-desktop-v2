@@ -5,6 +5,7 @@ from pathlib import Path
 import contextlib,copy,hashlib,importlib,json,os,struct,sys,tempfile,unittest,zipfile,io
 scripts=Path(sys.argv.pop(1)).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parent
 sys.path.insert(0,str(scripts));import package_delivery as delivery
+from build_engine import AUTHORIZED_ROOT
 
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def write(path,value):path.write_text(json.dumps(value),encoding='utf8')
@@ -14,7 +15,7 @@ def zipfiles(path,files):
 
 class DeliverySafety(unittest.TestCase):
  def setUp(self):
-  self.temp=tempfile.TemporaryDirectory(prefix='delivery-fixture-',dir=delivery.AUTHORIZED_ROOT)
+  self.temp=tempfile.TemporaryDirectory(prefix='delivery-fixture-',dir=AUTHORIZED_ROOT)
   self.root=Path(self.temp.name);self.packs=self.root/'components';self.packs.mkdir();self.version='2.1.0-rebuild.2';self.commit='1'*40
   installer=self.root/'fixture-Setup.exe';data=bytearray(120);data[:2]=b'MZ';struct.pack_into('<I',data,60,64);data[64:68]=b'PE\0\0';installer.write_bytes(data)
   source=self.root/'fixture-source.zip';zipfiles(source,{'README.txt':b'Synthetic source fixture only'})

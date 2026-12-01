@@ -18,8 +18,6 @@ import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from build_engine import AUTHORIZED_ROOT, ROOT, validate_output
-
 VERSION = "2.1.0-rebuild.2"
 ARCHIVE = f"aive-engine-{VERSION}-win32-x64.zip"
 FORBIDDEN_PARTS = {".git", ".venv", "venv", "env", "profiles", "user-data", "userdata", "__pycache__"}
@@ -105,6 +103,8 @@ def select_external_msvc(files: dict[str, Path]) -> dict[str, object]:
 
 
 def parse_args() -> argparse.Namespace:
+    from build_engine import ROOT
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--onedir", required=True, type=Path)
     parser.add_argument("--source-commit", required=True, help="Exact 40-character source commit SHA")
@@ -118,6 +118,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    from build_engine import AUTHORIZED_ROOT, validate_output
+
     args = parse_args()
     if not re.fullmatch(r"[a-fA-F0-9]{40}", args.source_commit):
         raise ValueError("--source-commit must be an exact 40-character commit SHA")

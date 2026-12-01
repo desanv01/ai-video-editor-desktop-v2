@@ -20,7 +20,6 @@ import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from build_engine import AUTHORIZED_ROOT, validate_output
 from package_engine import regular
 
 REPOSITORY = "desanv01/ai-video-editor-desktop-v2"
@@ -89,6 +88,8 @@ def reject_private(parts: tuple[str, ...] | list[str], *, component_id: str | No
 
 
 def input_path(path: Path, *, directory: bool = False) -> Path:
+    from build_engine import AUTHORIZED_ROOT, validate_output
+
     selected = path.absolute()
     validate_output(selected)
     if directory:
@@ -360,6 +361,25 @@ def validate_runtime_policy(component: dict, policy: dict) -> None:
         and policy.get("packageSha256") == MSVC_SUPPLIER["sha256"], "Component supplier policy mismatch")
 
 
+def read_runtime_policy(component: dict, entries: dict[str, zipfile.ZipInfo],
+                        archive: zipfile.ZipFile) -> dict:
+    cid = component["id"]
+    policy_name = "bin/.msvc-supplier-required.json" if cid == "aive-engine" else ".msvc-supplier-required.json"
+    policy_item = entries.get(policy_name)
+    require(policy_item is not None and not policy_item.is_dir() and policy_item.filename == policy_name
+        and 0 < policy_item.file_size <= METADATA_LIMIT, f"Actual external supplier policy required: {cid}")
+    for name in entries:
+        leaf = name.rsplit("/", 1)[-1]
+        require(leaf != MSVC_SUPPLIER["archive"].casefold(), "Supplier EXE must remain external")
+        require(not (leaf.endswith(".dll") and leaf.startswith(
+            ("msvcp", "vcruntime", "concrt", "vcomp", "ucrtbase", "api-ms-win-crt-"))),
+            f"Bundled Microsoft runtime remains in consumer archive: {cid}/{name}")
+    with archive.open(policy_item) as stream:
+        policy = parse_json(stream.read(METADATA_LIMIT + 1), f"{cid}/{policy_name}")
+    validate_runtime_policy(component, policy)
+    return policy
+
+
 def require_installer_pe(path: Path, size: int) -> None:
     require(size >= 64, "Installer too small for Windows PE")
     with path.open("rb") as stream:
@@ -379,6 +399,8 @@ def encode(value: object) -> bytes:
 
 
 def main() -> int:
+    from build_engine import AUTHORIZED_ROOT, validate_output
+
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("installer", "component-manifest", "component-directory", "source-archive",
         "release-record", "acceptance-record", "guide", "notice", "output-dir"):
@@ -444,26 +466,11 @@ def main() -> int:
         require(item is not None and not item.is_dir() and 0 < item.file_size <= METADATA_LIMIT,
             f"Component source-identity.json required: {cid}")
         runtime_policy = None
-        if component.get("requiresMsvcSupplier") is True:
-            policy_name = "bin/.msvc-supplier-required.json" if cid == "aive-engine" else ".msvc-supplier-required.json"
-            policy_item = entries.get(policy_name)
-            require(policy_item is not None and not policy_item.is_dir() and policy_item.filename == policy_name
-                and 0 < policy_item.file_size <= METADATA_LIMIT, f"Actual external supplier policy required: {cid}")
-            # A policy marker cannot excuse carrying the old Microsoft runtime copies.
-            for name in entries:
-                leaf = name.rsplit("/", 1)[-1]
-                require(leaf != MSVC_SUPPLIER["archive"].casefold(), "Supplier EXE must remain external")
-                require(not (leaf.endswith(".dll") and leaf.startswith(
-                    ("msvcp", "vcruntime", "concrt", "vcomp", "ucrtbase", "api-ms-win-crt-"))),
-                    f"Bundled Microsoft runtime remains in consumer archive: {cid}/{name}")
         with zipfile.ZipFile(path) as archive:
             with archive.open(item) as stream:
                 embedded = parse_json(stream.read(METADATA_LIMIT + 1), f"{cid}/source-identity.json")
             if component.get("requiresMsvcSupplier") is True:
-                with archive.open(policy_item) as stream:
-                    runtime_policy = parse_json(stream.read(METADATA_LIMIT + 1), f"{cid}/{policy_name}")
-        if component.get("requiresMsvcSupplier") is True:
-            validate_runtime_policy(component, runtime_policy)
+                runtime_policy = read_runtime_policy(component, entries, archive)
         require(embedded.get("component") == cid and embedded.get("version") == component["version"],
             f"Embedded component identity mismatch: {cid}")
         if "releaseVersion" in embedded:

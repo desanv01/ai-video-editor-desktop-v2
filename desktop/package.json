@@ -16,6 +16,7 @@
     "tauri": "tauri",
     "build:electron": "tsc -p tsconfig.electron.json && node electron/build.cjs",
     "dev:electron": "npm run build:electron && electron .",
+    "prepackage:win": "python -B ../scripts/rebuild/verify_packaged_components.py",
     "package:win": "npm run build && electron-builder --win --x64 --config electron-builder.yml",
     "test:rebuild": "node ../scripts/rebuild/phase2-main-tests.cjs ..",
     "test:legacy-desktop-v2": "npm run contracts:check && npm run test:desktop-v2",
