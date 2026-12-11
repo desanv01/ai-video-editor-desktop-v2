@@ -33,6 +33,7 @@ type ContinueTarget = {
 
 interface Props {
   onContinue: (target: ContinueTarget) => void;
+  showContextHints?: boolean;
 }
 
 type ProjectTypeOption = {
@@ -61,7 +62,7 @@ const STATUS_META: Record<ProjectStatus, { label: string; className: string; ico
 
 const BUSY_VIDEO_STATUSES = new Set(["processing", "transcribing", "analyzing", "planning", "rendering"]);
 
-export function ProjectDashboard({ onContinue }: Props) {
+export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDesktop }: Props) {
   const continuationSequence = useRef(0);
   const [projects, setProjects] = useState<Project[]>([]);
   const [videos, setVideos] = useState<Video[]>([]);
@@ -376,8 +377,8 @@ export function ProjectDashboard({ onContinue }: Props) {
           <form onSubmit={handleCreateProject} className="p-5">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-semibold text-white">Create Project</h3>
-                <p className="mt-1 text-xs text-gray-500">Set the workspace type before importing sources.</p>
+                <h3 className="text-sm font-semibold text-gray-100">Create Project</h3>
+                {showContextHints && <p className="mt-1 text-xs text-gray-500">Set the workspace type before importing sources.</p>}
               </div>
               <Plus className="h-4 w-4 text-accent" />
             </div>
@@ -477,18 +478,25 @@ function ReadinessSummary({ readiness }: { readiness: ProductReadiness | null })
   const usableCapabilities = Object.values(readiness.capabilities).filter(capability => capability.usable).length;
   const totalCapabilities = Object.values(readiness.capabilities).length;
   const hasBlockers = readiness.blockers.length > 0;
+  const native = readiness.mode === "native";
+  const mediaReady = readiness.capabilities.ffmpeg?.usable === true;
+  const whisperReady = readiness.capabilities.local_transcription?.usable === true;
+  const needsLocalTools = native && (!mediaReady || !whisperReady);
+  const attention = hasBlockers || needsLocalTools;
   return (
-    <div className={`mt-4 rounded-md border px-3 py-2.5 ${hasBlockers ? "border-amber-400/30 bg-amber-500/10" : "border-emerald-400/30 bg-emerald-500/10"}`} role="status" aria-live="polite">
+    <div className={`mt-4 rounded-md border px-3 py-2.5 ${attention ? "border-amber-400/30 bg-amber-500/10" : "border-emerald-400/30 bg-emerald-500/10"}`} role="status" aria-live="polite">
       <div className="flex items-start gap-2">
-        {hasBlockers ? <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-200" /> : <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-emerald-200" />}
+        {attention ? <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-200" /> : <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-emerald-200" />}
         <div className="min-w-0">
-          <p className={`text-xs font-semibold ${hasBlockers ? "text-amber-100" : "text-emerald-100"}`}>
-            {hasBlockers ? "Action needed before import" : "Workspace ready for local work"}
+          <p className={`text-xs font-semibold ${attention ? "text-amber-100" : "text-emerald-100"}`}>
+            {hasBlockers ? "Action needed before import" : needsLocalTools ? "Local tools need attention" : "Workspace ready for local work"}
           </p>
           <p className="mt-1 text-xs leading-4 text-gray-300">
-            {readiness.mode === "native" ? "Native engine" : "Browser/Docker"} · {usableCapabilities}/{totalCapabilities} tools usable · {Math.round(readiness.storage.free_bytes / 1024 / 1024 / 1024)} GB free
+            {native ? `FFmpeg ${mediaReady ? "verified" : "unavailable"} · Whisper ${whisperReady ? "verified" : "unavailable"}` : `Browser/Docker · ${usableCapabilities}/${totalCapabilities} tools usable`} · {Math.round(readiness.storage.free_bytes / 1024 / 1024 / 1024)} GB free
           </p>
-          {hasBlockers ? <p className="mt-1 text-xs leading-4 text-amber-100">{readiness.blockers[0].remediation}</p> : readiness.warnings.length > 0 ? <p className="mt-1 text-xs leading-4 text-gray-300">AI warnings do not block manual transcript editing.</p> : null}
+          {hasBlockers ? <p className="mt-1 text-xs leading-4 text-amber-100">{readiness.blockers[0].remediation}</p> : native ? (
+            <p className="mt-1 text-xs leading-4 text-gray-300">{needsLocalTools ? "Check workspace diagnostics and Local Models." : "Check cloud connections separately in Settings → Providers."}</p>
+          ) : readiness.warnings.length > 0 ? <p className="mt-1 text-xs leading-4 text-gray-300">AI warnings do not block manual transcript editing.</p> : null}
         </div>
       </div>
     </div>

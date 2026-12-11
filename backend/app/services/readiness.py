@@ -60,7 +60,7 @@ def _api_capability(provider_id: str, label: str, key: object, model: object) ->
     }
 
 
-def build_system_readiness(settings: Any) -> dict[str, Any]:
+def build_system_readiness(settings: Any, *, native_runtime: Any = None) -> dict[str, Any]:
     storage_root = Path(str(getattr(settings, "APP_STORAGE_ROOT", "") or getattr(settings, "UPLOAD_PATH", ".")))
     storage_root.mkdir(parents=True, exist_ok=True)
     usage = shutil.disk_usage(storage_root)
@@ -114,6 +114,25 @@ def build_system_readiness(settings: Any) -> dict[str, Any]:
             label="Local model runtime",
         ),
     }
+    if native_runtime is not None:
+        ffmpeg_ready = bool(getattr(getattr(native_runtime, "ffmpeg_probe", None), "ready", False))
+        whisper_ready = bool(getattr(native_runtime, "model_state", {}).get("ready"))
+        capabilities["ffmpeg"].update(
+            usable=ffmpeg_ready,
+            status="usable" if ffmpeg_ready else "unavailable",
+            detail="FFmpeg passed the native media probe." if ffmpeg_ready else "FFmpeg media probe has not passed.",
+        )
+        for key in ("local_transcription", "local_runtime"):
+            capability = capabilities[key]
+            capability.update(
+                usable=whisper_ready,
+                status="usable" if whisper_ready else "configured" if capability["configured"] else "unavailable",
+                detail="Whisper and its model passed a joint startup probe."
+                if whisper_ready else "Verify the managed Whisper component in Local Models.",
+            )
+        for key in ("transcription_api", "chat_api", "embedding_api"):
+            capability = capabilities[key]
+            capability.update(usable=False, status="configured" if capability["configured"] else "unavailable")
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     if not storage["writable"]:

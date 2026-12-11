@@ -17,6 +17,7 @@ from models.schemas import AppSettingsUpdateRequest
 from fastapi import HTTPException
 import httpx
 from types import SimpleNamespace
+from unittest.mock import patch
 cases=[]
 def passed(name):cases.append({'name':name,'status':'PASS'});print('PASS',name,flush=True)
 KEY='EXPLICIT-TEST-SENTINEL-credential-ABCD';OTHER='EXPLICIT-TEST-SENTINEL-second-WXYZ'
@@ -48,6 +49,13 @@ async def main():
    except HTTPException as exc:assert exc.status_code==409
    else:raise AssertionError('native API key write accepted')
    assert await db.get(AppAISettings,'default') is None
+  first_tabs=await asyncio.gather(*(
+   client.get('/api/v1'+route,headers=auth)
+   for route in ('/settings/ai','/settings/ai','/settings/models/local-transcription','/settings/ai')
+  ))
+  assert all(res.status_code==200 for res in first_tabs),[res.status_code for res in first_tabs]
+  passed('concurrent first Settings requests initialize one durable record')
+  async with async_session() as db:
    record=await svc.get_or_create_ai_settings(db)
    record.api_keys_json={'openai':{'source':'env','env_var':'OPENAI_API_KEY'},'deepseek':{'source':'encrypted_db','encrypted_value':'legacy','last_four':'WXYZ'}}
    os.environ['OPENAI_API_KEY']='INHERITED-ENV-SECRET'
@@ -61,6 +69,29 @@ async def main():
   passed('native legacy env/DB never override vault map; public settings reveal no suffix; ordinary preference save preserves keys')
   raw=(PROFILE/'Config/engine.sqlite3').read_bytes();assert KEY.encode() not in raw and OTHER.encode() not in raw
   passed('actual settings SQLite contains no bridge credential plaintext')
+  probe_calls=[]
+  async def probe_response(request):
+   assert request.url.host=='api.deepseek.com' and request.headers['Authorization']=='Bearer '+OTHER
+   assert request.url.path=='/chat/completions' and json.loads(request.content)['messages']==[{'role':'user','content':'Reply OK.'}]
+   probe_calls.append(request.url.path)
+   return httpx.Response(200,json={'choices':[{}]})
+  async_client=httpx.AsyncClient
+  with patch('services.provider_connection.httpx.AsyncClient', side_effect=lambda **kwargs:async_client(transport=httpx.MockTransport(probe_response),**kwargs)):
+   missing=await client.post('/api/v1/settings/ai/test-provider',headers=auth,json={'provider_id':'openai'})
+   tested=await client.post('/api/v1/settings/ai/test-provider',headers=auth,json={'provider_id':'deepseek'})
+  assert missing.json()['status']=='not_configured' and not missing.json()['network_tested']
+  assert tested.json()['usable'] and tested.json()['network_tested'] and tested.json()['provider_id']=='deepseek-v4-flash'
+  assert len(probe_calls)==1 and OTHER not in tested.text
+  passed('provider cards route to the correct authenticated probe and keep keys private')
+  runtime.ffmpeg_probe=SimpleNamespace(ready=True)
+  runtime.model_state={'ready':False}
+  readiness=(await client.get('/api/v1/product-readiness',headers=auth)).json()['capabilities']
+  assert readiness['ffmpeg']['usable'] and not readiness['local_transcription']['usable']
+  assert readiness['chat_api']['configured'] and not readiness['chat_api']['usable']
+  runtime.model_state={'ready':True}
+  ready=(await client.get('/api/v1/product-readiness',headers=auth)).json()['capabilities']
+  assert ready['local_runtime']['usable'] and ready['local_transcription']['usable']
+  passed('native readiness follows probe results and distinguishes a configured cloud key')
   await client.post('/engine-control/credentials',headers=auth,json={});assert not any(keys().values())
   passed('empty authenticated snapshot removes all current-session credentials')
  settings.RUNTIME_PROFILE='development';record=AppAISettings(preferred_processing_mode='hybrid',fallback_enabled=True,capabilities_json={},api_keys_json={'openai':{'source':'env','env_var':'OPENAI_API_KEY'}},domain_terms_json=[],local_model_paths_json={})

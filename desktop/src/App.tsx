@@ -10,8 +10,9 @@ import { DesktopV2ErrorBoundary, DesktopV2Shell } from "./components/DesktopV2Sh
 import { DesktopComponentManagementDialog } from "./components/DesktopComponentManagementDialog";
 import { resolveAppRoute } from "./desktopV2";
 import { FolderOpen, Settings } from "lucide-react";
-import type { Project, Video } from "./types/api";
+import type { AppSettings, Project, Video } from "./types/api";
 import * as api from "./lib/api";
+import { defaultAppSettings, readDismissedTours, readWorkspacePreferences, storeDismissedTours } from "./workspacePreferences";
 
 type View = "dashboard" | "upload" | "processing" | "review";
 
@@ -60,6 +61,8 @@ function RuntimeDetectionScreen() {
   );
 }
 export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean }) {
+  const [preferences, setPreferences] = useState(() => window.aiveDesktop ? readWorkspacePreferences() : defaultAppSettings());
+  const [dismissedTours, setDismissedTours] = useState(() => window.aiveDesktop ? readDismissedTours() : []);
   const [view, setView] = useState<View>("dashboard");
   const [videoId, setVideoId] = useState<string | null>(null);
   const [videoFilename, setVideoFilename] = useState<string>("");
@@ -72,6 +75,33 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
   const settingsTriggerRef = useRef<HTMLButtonElement>(null);
   const settingsReturnFocusRef = useRef<HTMLElement | null>(null);
   const ordinarySettingsCloseRef = useRef(false);
+  const onPreferencesSaved = (settings: AppSettings, resetTours: boolean) => {
+    if (!window.aiveDesktop) return;
+    setPreferences(settings);
+    if (resetTours) {
+      storeDismissedTours([]);
+      setDismissedTours([]);
+    }
+  };
+  useLayoutEffect(() => {
+    if (!window.aiveDesktop) return;
+    const root = document.documentElement;
+    const systemTheme = window.matchMedia("(prefers-color-scheme: light)");
+    const apply = () => {
+      const light = preferences.appearance_theme === "light" || (preferences.appearance_theme === "system" && systemTheme.matches);
+      root.dataset.workspaceTheme = light ? "light" : "dark";
+      root.dataset.workspaceDensity = preferences.interface_density === "compact" ? "compact" : "comfortable";
+    };
+    apply();
+    systemTheme.addEventListener("change", apply);
+    return () => systemTheme.removeEventListener("change", apply);
+  }, [preferences.appearance_theme, preferences.interface_density]);
+  const showTour = Boolean(window.aiveDesktop && preferences.guided_tours_enabled && !dismissedTours.includes(view) && (view === "dashboard" || view === "review"));
+  const dismissTour = () => {
+    const next = [...dismissedTours, view];
+    storeDismissedTours(next);
+    setDismissedTours(next);
+  };
   const openSettings = () => {
     if (!settingsOpen && !nativeModelsOpen) {
       settingsReturnFocusRef.current = document.activeElement instanceof HTMLElement
@@ -187,7 +217,7 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
           <span className="flex h-7 w-7 items-center justify-center rounded-md bg-accent/15 text-accent ring-1 ring-accent/30 transition-colors group-hover:bg-accent/20">
             <img src="/aivora-mark.svg" alt="" aria-hidden="true" className="h-6 w-6" />
           </span>
-          <span className="text-sm font-semibold text-white">Aivora</span>
+          <span className="text-sm font-semibold text-gray-100">Aivora</span>
         </button>
         <div className="min-w-0 flex-1">
           {selectedProject && (
@@ -230,9 +260,17 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
         </div>
       </header>
 
+      {showTour && (
+        <aside aria-label="Workspace tour" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-surface-border bg-surface-raised px-4 py-2 text-sm text-gray-200">
+          {view === "dashboard"
+            ? "Projects keep your main video, supporting materials, and edits together."
+            : "Use the stage bar to move from transcription and cleanup to layout and export."}
+          <button type="button" onClick={dismissTour} className="min-h-11 rounded-md border border-surface-border px-3 text-accent">Dismiss tour</button>
+        </aside>
+      )}
       <main id="workspace-content" className="min-h-0 min-w-0 flex-1 overflow-hidden">
         {view === "dashboard" && (
-          <ProjectDashboard onContinue={handleDashboardContinue} />
+          <ProjectDashboard onContinue={handleDashboardContinue} showContextHints={Boolean(window.aiveDesktop && preferences.guided_hints_enabled)} />
         )}
         {view === "upload" && (
           <UploadPanel
@@ -260,6 +298,7 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
       <MainSettingsPanel
         isOpen={settingsOpen && !nativeModelsOpen}
         onClose={closeSettings}
+        onPreferencesSaved={onPreferencesSaved}
         restoreNativeModelsFocus={restoreNativeModelsFocus}
         onNativeModelsFocusRestored={() => setRestoreNativeModelsFocus(false)}
         onManageNativeModels={window.aiveDesktop ? () => {

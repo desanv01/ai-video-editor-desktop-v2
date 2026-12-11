@@ -11,7 +11,7 @@ from .vector_store import VectorCapability
 
 
 ENGINE_ID = "aive-engine"
-ENGINE_VERSION = "2.1.0-rebuild.2"
+ENGINE_VERSION = "2.1.0-rebuild.3"
 
 
 def _now() -> str:
