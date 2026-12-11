@@ -33,11 +33,11 @@
       ]
     },
     {
-      "archive": "aive-engine-2.1.0-rebuild.2-win32-x64.zip",
+      "archive": "aive-engine-2.1.0-rebuild.3-win32-x64.zip",
       "entrypoints": {
         "engine": "bin/aive-engine.exe"
       },
-      "expandedBytes": 698585012,
+      "expandedBytes": 698580469,
       "id": "aive-engine",
       "probes": [
         {
@@ -46,9 +46,9 @@
         }
       ],
       "required": true,
-      "sha256": "685bd0acb08144096e97b022ebeb34af04220aaccfebe6a612dd62bed8f120f5",
-      "sizeBytes": 252653759,
-      "version": "2.1.0-rebuild.2",
+      "sha256": "b9deab19be259915b9889553daad4523180cccd8cb32283e20eb502af15af70c",
+      "sizeBytes": 252654922,
+      "version": "2.1.0-rebuild.3",
       "requiresMsvcSupplier": true
     },
     {
