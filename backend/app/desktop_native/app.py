@@ -41,7 +41,7 @@ def create_native_app(runtime: NativeDesktopRuntime) -> FastAPI:
     app = FastAPI(
         title="AI Video Editing Agent — Native Desktop",
         description="Aivora rebuild native core engine.",
-        version="2.1.0-rebuild.2",
+        version="2.1.0-rebuild.3",
         lifespan=lifespan,
     )
     app.state.native_runtime = runtime
@@ -123,7 +123,7 @@ def create_native_app(runtime: NativeDesktopRuntime) -> FastAPI:
         return {
             "service": "AI Video Editing Agent",
             "profile": "desktop-native",
-            "version": "2.1.0-rebuild.2",
+            "version": "2.1.0-rebuild.3",
             "readiness": "/readiness",
         }
 

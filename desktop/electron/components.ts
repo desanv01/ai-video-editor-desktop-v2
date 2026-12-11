@@ -79,8 +79,13 @@ export class Components {
   }
   const journal=await readJson<Journal|null>(path.join(this.paths.state,'preparation.json'),null);
   this.nativeUncertain=journal?.nativeSettlement==='ambiguous'||journal?.nativeSettlement==='in-progress';
-  const states=await Promise.all(this.manifest.components.map(async c => ({id:c.id,version:c.version,phase:'checking' as SetupPhase,bytes:0,installed:await this.installed(c)})));
-  this.publish({components:states,phase:'awaiting_confirmation',canRetry:true,error:journal && !['ready','cancelled'].includes(journal.phase)?{code:'PREPARATION_INTERRUPTED',message:'Preparation was interrupted. Retry will reuse verified downloads.',retryable:true}:null});
+  const states=await Promise.all(this.manifest.components.map(async c => {
+   const installed=await this.installed(c);
+   const phase:SetupPhase=installed?'ready':'checking';
+   return {id:c.id,version:c.version,phase,bytes:0,installed};
+  }));
+  const needsPreparation=this.manifest.components.some((component,index)=>component.required&&!states[index].installed);
+  this.publish({components:states,phase:needsPreparation?'awaiting_confirmation':'checking',canRetry:needsPreparation,error:needsPreparation && journal && !['ready','cancelled'].includes(journal.phase)?{code:'PREPARATION_INTERRUPTED',message:'Preparation was interrupted. Retry will reuse verified downloads.',retryable:true}:null});
   if(this.nativeUncertain) this.publish({phase:'error',canCancel:false,canRetry:false,error:{code:'MSI_NATIVE_SETTLEMENT_AMBIGUOUS_STAGING_RETAINED',message:'A previous Windows Installer operation has uncertain ownership. Its private staging image is retained; another preparation cannot start.',retryable:false,retainedStaging:journal?.retainedStaging}});
   else if(!this.configured()) this.publish({phase:'error',error:{code:'PACKS_UNCONFIGURED',message:'This engineering shell has no configured engine, media or document packs. A release with verified runtime packs is required.',retryable:true},canRetry:true});
  }

@@ -5,12 +5,47 @@
 /* Shared desktop workspace tokens; system fonts work fully offline. */
 :root {
   color-scheme: dark;
-  --workspace-base: #191e23;
-  --workspace-raised: #232a31;
-  --workspace-border: #46535f;
+  --surface-base: 25 30 35;
+  --surface-raised: 35 42 49;
+  --surface-overlay: 45 54 63;
+  --surface-border: 70 83 95;
+  --text-main: 243 244 246;
+  --text-secondary: 229 231 235;
+  --text-tertiary: 200 209 219;
+  --text-muted: 179 191 203;
+  --text-subtle: 163 176 190;
+  --text-placeholder: 150 164 179;
+  --workspace-base: rgb(var(--surface-base));
+  --workspace-raised: rgb(var(--surface-raised));
+  --workspace-border: rgb(var(--surface-border));
   --workspace-focus: #99f6e4;
   --workspace-accent-text: #5eead4;
 }
+
+:root[data-workspace-theme="light"] {
+  color-scheme: light;
+  --surface-base: 239 243 247;
+  --surface-raised: 255 255 255;
+  --surface-overlay: 226 233 241;
+  --surface-border: 154 172 189;
+  --text-main: 21 31 41;
+  --text-secondary: 32 48 63;
+  --text-tertiary: 43 62 79;
+  --text-muted: 59 80 100;
+  --text-subtle: 70 90 110;
+  --text-placeholder: 81 103 124;
+  --workspace-focus: #0f766e;
+  --workspace-accent-text: #115e59;
+}
+
+[data-workspace-theme="light"] :where(.workspace-settings, .dashboard-layout) :is(h1, h2, h3).text-white { color: rgb(var(--text-main)); }
+[data-workspace-theme="light"] :where(.workspace-settings, .dashboard-layout) .text-emerald-300 { color: #166534; }
+[data-workspace-theme="light"] :where(.workspace-settings, .dashboard-layout) :is(.text-amber-100, .text-amber-200, .text-yellow-200) { color: #854d0e; }
+[data-workspace-theme="light"] :where(.workspace-settings, .dashboard-layout) .text-emerald-100 { color: #166534; }
+[data-workspace-theme="light"] :where(.workspace-settings, .dashboard-layout) .text-red-300 { color: #991b1b; }
+[data-workspace-density="compact"] .workspace-settings-content { padding: 0.875rem; }
+[data-workspace-density="compact"] .workspace-header { column-gap: 0.5rem; padding-block: 0.25rem; }
+[data-workspace-density="compact"] .dashboard-create > form { padding: 0.875rem; }
 
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; min-width: 0; }
@@ -18,7 +53,7 @@ body {
   margin: 0;
   overflow: hidden;
   background: var(--workspace-base);
-  color: #edf2f7;
+  color: rgb(var(--text-main));
   font-family: "Segoe UI", Arial, sans-serif;
   font-size: 14px;
   line-height: 1.5;
@@ -31,7 +66,7 @@ input:not([type="range"]):not([type="checkbox"]):not([type="radio"]), select {
   min-height: 32px;
   max-width: 100%;
 }
-select option { background: var(--workspace-raised); color: #edf2f7; }
+select option { background: var(--workspace-raised); color: rgb(var(--text-main)); }
 textarea { max-width: 100%; }
 p { overflow-wrap: anywhere; }
 button, a, input, select, textarea, [tabindex] { scroll-margin: 8px; }

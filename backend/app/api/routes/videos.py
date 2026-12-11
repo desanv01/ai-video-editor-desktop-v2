@@ -1777,25 +1777,38 @@ async def test_provider_connection(
 ):
     """Check the selected provider through the authenticated API boundary.
 
-    Provider ``health`` checks are deliberately non-destructive and do not
-    send user content.  The response says whether a provider is configured and
-    usable; no key material is returned.
+    Desktop cloud cards make an explicit connection test with no project content.
+    Other provider IDs keep their existing local health behavior.
     """
     await load_and_apply_persisted_ai_settings(db)
     registry = get_provider_registry()
+    from services.provider_connection import PROVIDER_CARD_ROUTES, check_cloud_connection
+
+    native = settings.is_native_desktop
+    provider_id = PROVIDER_CARD_ROUTES.get(request.provider_id, request.provider_id) if native else request.provider_id
     provider = None
     for candidate in registry.list():
-        if candidate.metadata.provider_id == request.provider_id:
+        if candidate.metadata.provider_id == provider_id:
             provider = candidate
             break
     if provider is None:
         raise HTTPException(404, f"Provider '{request.provider_id}' is not registered")
+    family = provider.metadata.provider_name
+    model = request.model or provider.metadata.default_model
+    if native and family in PROVIDER_CARD_ROUTES:
+        return {
+            "schema_version": "phase8.provider-test.v1",
+            "provider_id": provider.metadata.provider_id,
+            "kind": provider.metadata.kind.value,
+            "model": model,
+            **await check_cloud_connection(settings, family, model),
+        }
     health = await provider.health()
     return {
         "schema_version": "phase8.provider-test.v1",
         "provider_id": provider.metadata.provider_id,
         "kind": provider.metadata.kind.value,
-        "model": request.model or provider.metadata.default_model,
+        "model": model,
         "status": health.status.value,
         "configured": health.status.value != "not_configured",
         "usable": health.status.value == "available",

@@ -73,7 +73,17 @@ async function restartEngine():Promise<void> {
  catch(error) { if(!quitting) failure(error instanceof Error?error.message:'ENGINE_RESTART_FAILED'); }
  finally { restarting=false; }
 }
-async function saveResource(value:unknown,name:unknown):Promise<boolean> {if(!apiPath(value)||typeof name!=='string'||name.length>180||!name||/[\\/:*?"<>|\x00-\x1f]/.test(name)||name==='.'||name==='..')throw new Error('SAVE_ARGUMENTS_REJECTED');const selected=await dialog.showSaveDialog(window!,{defaultPath:name});if(selected.canceled||!selected.filePath)return false;const response=await proxy(new Request('aive://app'+value),supervisor.getEndpoint());if(!response.ok||!response.body)throw new Error('SAVE_RESOURCE_FAILED');const temp=selected.filePath+'.'+randomUUID()+'.aive-part';try{await pipeline(Readable.fromWeb(response.body as import('node:stream/web').ReadableStream),createWriteStream(temp,{flags:'wx'}),{signal:supervisor.getEndpoint().signal});await fs.rename(temp,selected.filePath);return true;}catch(error){await fs.rm(temp,{force:true});throw error;}}
+async function existingDirectory(value:unknown):Promise<string|undefined> {
+ if(value==null||value==='')return undefined;
+ if(typeof value!=='string'||value.length>4096||value.includes('\0')||!path.isAbsolute(value))throw new Error('FOLDER_ARGUMENT_REJECTED');
+ try{return (await fs.stat(value)).isDirectory()?value:undefined;}catch{return undefined;}
+}
+async function chooseExportFolder(current:unknown):Promise<string|null> {
+ const defaultPath=await existingDirectory(current);
+ const selected=await dialog.showOpenDialog(window!,{title:'Select export folder',properties:['openDirectory'],defaultPath});
+ return selected.canceled?null:selected.filePaths[0]??null;
+}
+async function saveResource(value:unknown,name:unknown,folder:unknown):Promise<boolean> {if(!apiPath(value)||typeof name!=='string'||name.length>180||!name||/[\\/:*?"<>|\x00-\x1f]/.test(name)||name==='.'||name==='..')throw new Error('SAVE_ARGUMENTS_REJECTED');const directory=await existingDirectory(folder);const selected=await dialog.showSaveDialog(window!,{defaultPath:directory?path.join(directory,name):name});if(selected.canceled||!selected.filePath)return false;const response=await proxy(new Request('aive://app'+value),supervisor.getEndpoint());if(!response.ok||!response.body)throw new Error('SAVE_RESOURCE_FAILED');const temp=selected.filePath+'.'+randomUUID()+'.aive-part';try{await pipeline(Readable.fromWeb(response.body as import('node:stream/web').ReadableStream),createWriteStream(temp,{flags:'wx'}),{signal:supervisor.getEndpoint().signal});await fs.rename(temp,selected.filePath);return true;}catch(error){await fs.rm(temp,{force:true});throw error;}}
 async function mutateCredential(write:()=>Promise<void>):Promise<void> {
  return serializeLifecycle(async()=>{
   requireActive(); await write(); requireActive();
@@ -94,7 +104,8 @@ function ipc():void {
  register('getState',0,()=>state);register('prepare',0,prepare);register('retry',0,prepare);register('cancel',0,()=>{if(state.canCancel){preparationCancelled=true;components.cancel();}});
  register('restartEngine',0,restartEngine);
  register('pickMedia',0,async()=>{const result=await dialog.showOpenDialog(window!,{properties:['openFile','multiSelections'],filters:[{name:'Media',extensions:['mp4','mov','mkv','avi','webm','mp3','wav','m4a']}]});return result.canceled?[]:result.filePaths;});
- register('saveResource',2,saveResource);register('openDiagnostics',0,async()=>{await shell.openPath(owned.logs);});
+ register('chooseExportFolder',1,chooseExportFolder);
+ register('saveResource',3,saveResource);register('openDiagnostics',0,async()=>{await shell.openPath(owned.logs);});
  register('setCredential',2,(provider,value)=>mutateCredential(()=>credentials.set(provider,value)));register('removeCredential',1,(provider)=>mutateCredential(()=>credentials.remove(provider)));
  register('openExternal',1,async(value)=>{if(typeof value!=='string'||value.length>2048)throw new Error('EXTERNAL_URL_REJECTED');const url=new URL(value);const runtimeLicense=url.href==='https://visualstudio.microsoft.com/license-terms/vs2026-ga-visualcpp-v14-redist-runtime/';if(url.protocol!=='https:'||url.username||url.password||url.port||(!runtimeLicense&&!['github.com','www.aive.dev','aive.dev'].includes(url.hostname)))throw new Error('EXTERNAL_URL_REJECTED');await shell.openExternal(url.href);});
 }

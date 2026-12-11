@@ -14,6 +14,8 @@ from hashlib import sha256
 from typing import Any, Optional
 
 from fastapi import HTTPException, status
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
@@ -263,7 +265,8 @@ async def get_or_create_ai_settings(db: AsyncSession) -> AppAISettings:
     if record:
         return record
 
-    record = AppAISettings(
+    insert_settings = sqlite_insert if db.get_bind().dialect.name == "sqlite" else postgresql_insert
+    insert_default = insert_settings(AppAISettings).values(
         id=DEFAULT_SETTINGS_ID,
         preferred_processing_mode=settings.AI_PROCESSING_MODE,
         fallback_enabled=settings.AI_PROVIDER_FALLBACK_ENABLED,
@@ -275,9 +278,8 @@ async def get_or_create_ai_settings(db: AsyncSession) -> AppAISettings:
         },
         domain_terms_json=settings.domain_terms_list,
     )
-    db.add(record)
-    await db.flush()
-    return record
+    await db.execute(insert_default.on_conflict_do_nothing(index_elements=[AppAISettings.id]))
+    return await db.get_one(AppAISettings, DEFAULT_SETTINGS_ID)
 
 
 def apply_settings_record(record: AppAISettings) -> None:

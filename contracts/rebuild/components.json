@@ -1,6 +1,6 @@
 {
   "schemaVersion": "aive.components.v1",
-  "releaseVersion": "2.1.0-rebuild.2",
+  "releaseVersion": "2.1.0-rebuild.3",
   "platform": "win32",
   "architecture": "x64",
   "components": [

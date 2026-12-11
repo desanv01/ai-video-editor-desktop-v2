@@ -18,7 +18,7 @@ import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 
-VERSION = "2.1.0-rebuild.2"
+VERSION = "2.1.0-rebuild.3"
 ARCHIVE = f"aive-engine-{VERSION}-win32-x64.zip"
 FORBIDDEN_PARTS = {".git", ".venv", "venv", "env", "profiles", "user-data", "userdata", "__pycache__"}
 FORBIDDEN_FILES = {"credentials.json", "credentials.yaml", "secrets.json", "secrets.yaml", "id_rsa", "id_ed25519"}

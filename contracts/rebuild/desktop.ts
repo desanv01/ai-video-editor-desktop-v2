@@ -13,7 +13,9 @@ export interface DesktopState {
 export interface DesktopBridge {
   getState(): Promise<DesktopState>; onState(listener: (state: DesktopState) => void): () => void;
   prepare(): Promise<void>; cancel(): Promise<void>; retry(): Promise<void>; restartEngine(): Promise<void>;
-  pickMedia(): Promise<readonly string[]>; saveResource(path: string, suggestedName: string): Promise<boolean>;
+  pickMedia(): Promise<readonly string[]>;
+  chooseExportFolder(currentFolder: string | null): Promise<string | null>;
+  saveResource(path: string, suggestedName: string, defaultFolder?: string | null): Promise<boolean>;
   openDiagnostics(): Promise<void>; setCredential(provider: string, value: string): Promise<void>;
   removeCredential(provider: string): Promise<void>; openExternal(url: string): Promise<void>;
 }

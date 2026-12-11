@@ -25,7 +25,7 @@ import uuid
 from .model_catalog import catalog as pinned_catalog, lookup
 from .paths import reject_program_files
 
-PACK_SHA256 = "bff80723000e5e058230f8ae27751a4e2ed4378d5dc1c0f849222cb5d022213f"
+PACK_SHA256 = "0af61e283a4f1a4cf5ef284b047794bcc6687e51a3f4c9ba495d99a51eef6435"
 PACK_VERSION = "1.9.4-b5130-small"
 EXPECTATION = "and so my fellow americans"
 RUNNING = {"queued", "downloading", "verifying", "probing"}

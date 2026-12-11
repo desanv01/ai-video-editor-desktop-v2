@@ -57,6 +57,8 @@ import type {
   SupervisorStatus,
 } from "../desktopV2";
 
+import { readWorkspacePreferences } from "../workspacePreferences";
+
 const ELECTRON_RUNTIME = typeof window !== "undefined" && Boolean(window.aiveDesktop);
 let BASE_URL = ELECTRON_RUNTIME ? "aive://app/api/v1" : "http://localhost:8000/api/v1";
 let NATIVE_BRIDGE_ENABLED = false;
@@ -451,7 +453,7 @@ export async function downloadEngineResource(resource: string, filename: string)
   if (window.aiveDesktop) {
     const path = nativeDownloadPath(resource);
     try {
-      const saved = await window.aiveDesktop.saveResource(path, suggestedName);
+      const saved = await window.aiveDesktop.saveResource(path, suggestedName, readWorkspacePreferences().export_folder);
       if (saved === true || saved === false) return saved;
       throw new Error("Unexpected save result");
     } catch {
