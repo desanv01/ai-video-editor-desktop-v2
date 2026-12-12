@@ -37,7 +37,7 @@
       "entrypoints": {
         "engine": "bin/aive-engine.exe"
       },
-      "expandedBytes": 698639516,
+      "expandedBytes": 698640433,
       "id": "aive-engine",
       "probes": [
         {
@@ -47,8 +47,8 @@
       ],
       "required": true,
       "requiresMsvcSupplier": true,
-      "sha256": "727ddea39e7506e0616accf6059a6fa68d9db1213e01b4592ade22ffc1ef1396",
-      "sizeBytes": 252713770,
+      "sha256": "420160e8f15e38fd1d03202bcfc1e7b33d2970bc67809043bb0ff7f87214fe61",
+      "sizeBytes": 252714703,
       "version": "2.1.0-rebuild.4"
     },
     {
