@@ -26,6 +26,7 @@ import logging
 import math
 import re
 import tempfile
+import wave
 from typing import List, Optional
 from config import settings
 from services.tooling import ffmpeg_binary, ffprobe_binary
@@ -87,6 +88,26 @@ class TranscriptionConfigurationFailure(TranscriptionFailure, ValueError):
 
 class NoSpeechDetected(TranscriptionFailure):
     pass
+
+
+def _is_digital_silence(audio_path: str) -> bool:
+    """Check complete 16-bit PCM WAV audio for an exactly zero signal."""
+    try:
+        with wave.open(os.fspath(audio_path), "rb") as audio:
+            remaining = audio.getnframes()
+            if not remaining or audio.getsampwidth() != 2 or audio.getcomptype() != "NONE":
+                return False
+            frame_size = 2 * audio.getnchannels()
+            frames_per_chunk = max(1, 65536 // frame_size)
+            while remaining:
+                frames = min(remaining, frames_per_chunk)
+                data = audio.readframes(frames)
+                if len(data) != frames * frame_size or data.strip(b"\x00"):
+                    return False
+                remaining -= frames
+            return True
+    except (EOFError, OSError, wave.Error):
+        return False
 
 
 def _speech_text(text: str) -> bool:
@@ -365,8 +386,11 @@ class TranscriptionService:
 
         # Get audio duration to decide if chunking is needed
         duration = await self._get_audio_duration(audio_path)
-        if settings.is_native_desktop and not duration:
-            raise TranscriptionFailure("Could not determine the extracted audio duration. Check the source audio and try again.")
+        if settings.is_native_desktop:
+            if not duration:
+                raise TranscriptionFailure("Could not determine the extracted audio duration. Check the source audio and try again.")
+            if await asyncio.to_thread(_is_digital_silence, audio_path):
+                raise NoSpeechDetected("No speech was detected in the recording.")
         request = TranscriptionRequest(
             audio_path=audio_path,
             language=language,

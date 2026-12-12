@@ -32,7 +32,7 @@ async def check(folder):
     from desktop_native.jobs import DurableJobStore
     from services.analysis_jobs import NativeAnalysisJobs
     from services import progress as p
-    from services.transcription import validate_transcript, NoSpeechDetected
+    from services.transcription import validate_transcript, NoSpeechDetected, _is_digital_silence
     from api.routes.videos import router
     from agents import orchestrator as pipeline, transcription as speech
     from agents.visual_structure import _page_scope_from_asset
@@ -42,6 +42,21 @@ async def check(folder):
     from config import settings
 
     assert settings.is_native_desktop
+    # A long silent introduction followed by even the quietest signal is not silence.
+    audio_fixture = str(folder / 'quiet.wav')
+    for last_byte in (0, 1):
+        with wave.open(audio_fixture, 'wb') as audio:
+            audio.setparams((1, 2, 16000, 0, 'NONE', ''))
+            audio.writeframes(bytes(160000) + bytes([last_byte, 0]))
+        assert _is_digital_silence(audio_fixture) == (last_byte == 0)
+        if not last_byte:
+            with patch.object(speech.transcription_service, '_get_audio_duration', AsyncMock(return_value=5)):
+                try:
+                    await speech.transcription_service.transcribe(audio_fixture)
+                except NoSpeechDetected:
+                    pass
+                else:
+                    raise AssertionError('digital silence reached a provider')
     assert _page_scope_from_asset(SimpleNamespace(metadata_json={'user_metadata': {'slide_page_mode':'entire'}}),36) == (0,35)
     try:
         validate_transcript({'text':'', 'segments':[]}, 12)
@@ -81,7 +96,7 @@ async def check(folder):
     async def extract(output_path, **kwargs):
         with wave.open(output_path,'wb') as w:
             w.setparams((1, 2, 16000, 0, 'NONE',''))
-            w.writeframes(bytes(32000 * 12))
+            w.writeframes(b'\x01\x00' * 16000 * 12)
     async def speech_result(**kwargs):
         p.report_activity('Reading speech', fraction=.40)
         entered.set()
