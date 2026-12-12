@@ -104,13 +104,19 @@ class SemanticRenderPlanTests(unittest.TestCase):
         self.assertEqual(render_plan["schema_version"], "aive.render-plan.v2")
         self.assertEqual(render_plan["renderer"]["preferred"], "ffmpeg_native_semantic")
         self.assertEqual(render_plan["renderer"]["experimental"], "revideo")
-        self.assertEqual(render_plan["timeline"]["scene_count"], 2)
+        # The final 30 seconds have no transcript. Retain that source footage
+        # without borrowing the earlier lecturer's words or slide attribution.
+        self.assertEqual(render_plan["timeline"]["scene_count"], 3)
         self.assertEqual(
             [(scene["start_time"], scene["end_time"]) for scene in render_plan["scenes"]],
-            [(0.0, 15.0), (15.0, 30.0)],
+            [(0.0, 15.0), (15.0, 30.0), (30.0, 60.0)],
         )
-        self.assertTrue(all(scene["slide_id"] == "slide-01-001" for scene in render_plan["scenes"]))
-        self.assertTrue(all(scene["semantic_match"]["score"] > 0.1 for scene in render_plan["scenes"]))
+        speech = render_plan["scenes"][:2]
+        self.assertTrue(all(scene["slide_id"] == "slide-01-001" for scene in speech))
+        self.assertTrue(all(scene["semantic_match"]["score"] > 0.1 for scene in speech))
+        self.assertFalse(render_plan["scenes"][-1]["caption_text"])
+        self.assertIsNone(render_plan["scenes"][-1]["source_segment_id"])
+        self.assertEqual(render_plan["timeline"]["duration_seconds"], 60.0)
         self.assertEqual(render_plan["slides"][0]["source_filename"], "tutorial_lab_1.pdf")
         self.assertTrue(render_plan["plan_hash"])
 

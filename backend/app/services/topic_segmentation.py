@@ -403,7 +403,7 @@ def _build_sections(
             words,
             references,
         )
-        label = _section_label(section_segments, keywords, index + 1, structure_match)
+        label = _section_label(section_segments, keywords, index + 1, structure_match, words=words)
 
         sections.append({
             "id": f"section-{index + 1:02d}-{section_segments[0].segment_index}",
@@ -490,6 +490,8 @@ def _section_label(
     keywords: list[str],
     index: int,
     structure_match: dict[str, Any] | None = None,
+    *,
+    words: list[dict[str, Any]],
 ) -> str:
     structure_title = _usable_title(structure_match.get("title")) if structure_match else ""
     if structure_title and not structure_match.get("repeated_title"):
@@ -509,11 +511,31 @@ def _section_label(
     if structure_title:
         return structure_title
     if keywords:
-        for segment in section_segments:
-            tokens = re.findall(r"[\w'-]+", str(getattr(segment, "text", "") or ""), re.UNICODE)
+        section_indexes = {segment.segment_index for segment in section_segments}
+        aligned_words = sorted(
+            (word for word in words if word.get("segment_index") in section_indexes),
+            key=lambda word: (word.get("start_time") or 0.0, word.get("word_index") or 0),
+        )
+        aligned_tokens: dict[int, list[str]] = {}
+        for word in aligned_words:
+            tokens = re.findall(r"[\w'-]+", str(word.get("text") or ""))
+            if tokens:
+                aligned_tokens.setdefault(word["segment_index"], []).extend(tokens)
+        token_groups = list(aligned_tokens.values()) or [
+            re.findall(r"[\w'-]+", str(getattr(segment, "text", "") or ""))
+            for segment in section_segments
+        ]
+        for tokens in token_groups:
             for first, second in zip(tokens, tokens[1:]):
                 if first.casefold() in keywords and second.casefold() in keywords and first.casefold() != second.casefold():
                     return f"{first.capitalize()} {second}"
+        if aligned_tokens:
+            spoken_keywords = list(dict.fromkeys(
+                token.casefold() for tokens in aligned_tokens.values() for token in tokens
+                if token.casefold() in keywords
+            ))
+            if spoken_keywords:
+                return " ".join(word.capitalize() for word in spoken_keywords[:3])
         return " ".join(word.capitalize() for word in keywords[:3])
     return f"Section {index}"
 
