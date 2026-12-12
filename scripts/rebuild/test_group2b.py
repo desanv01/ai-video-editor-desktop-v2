@@ -1,5 +1,6 @@
 """Native analysis lifecycle and review handoff. Offline, no user profile."""
 import asyncio
+import subprocess
 import os
 from pathlib import Path
 import sys
@@ -125,6 +126,31 @@ async def check(folder):
             assert stopped['job']['state'] == 'cancelled' and stopped['job']['retryable'], stopped
             assert source.read_bytes() == b'fixture'
             release.set()
+            # Simulate a normal app shutdown while each operation is in flight.
+            # Reopen with a new owner against the same database and source.
+            for obj, method in (
+                (speech.ffmpeg_service, 'extract_audio'),
+                (speech.transcription_service, 'transcribe'),
+                (pipeline.rag_service, 'ingest_transcript'),
+                (pipeline, 'run_content_understanding_agent'),
+                (pipeline, 'run_fluency_agent'),
+                (pipeline, 'run_visual_structure_agent'),
+                (pipeline, 'run_edit_planner_agent'),
+            ):
+                reached = asyncio.Event()
+                async def pause(*args, **kwargs):
+                    reached.set()
+                    await asyncio.Event().wait()
+                with patch.object(obj, method, pause):
+                    (await client.post(url+'/process/retry?mode=restart')).raise_for_status()
+                    await asyncio.wait_for(reached.wait(), 20)
+                    await asyncio.wait_for(jobs.shutdown(), 15)
+                assert store.latest_analysis(vid)['status'] == 'interrupted', method
+                jobs = NativeAnalysisJobs(store, str(uuid.uuid4()))
+                app.state.native_runtime.analysis_jobs = jobs
+                assert (await status())['job']['state'] == 'interrupted'
+                assert source.read_bytes() == b'fixture'
+                print('PASS shutdown and reopen during', method, flush=True)
             original_plan = pipeline.run_edit_planner_agent
             with patch.object(pipeline,'run_edit_planner_agent',AsyncMock(side_effect=RuntimeError('simulated planner error'))):
                 (await client.post(url+'/process/retry?mode=restart')).raise_for_status()
@@ -143,9 +169,18 @@ async def check(folder):
             assert (await client.get(url+'/segments')).json()[0]['text']
             print('PASS recovery, double start, cancel, restart, failure, resume, persisted review, parallel progress')
     await jobs.shutdown()
+    from db.database import engine
+    if hasattr(engine.pool, 'checkedout'):
+        assert engine.pool.checkedout() == 0, engine.pool.status()
     await dispose_db()
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as directory:
-        asyncio.run(check(Path(directory)))
+    if len(sys.argv) == 3 and sys.argv[1] == '--child':
+        asyncio.run(check(Path(sys.argv[2])))
+    else:
+        # As in test_rebuild_runtime, release native resources on engine exit
+        # before the supervisor removes the disposable Windows profile.
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run([sys.executable, '-B', str(Path(__file__).resolve()),
+                            '--child', directory], check=True, timeout=180)
