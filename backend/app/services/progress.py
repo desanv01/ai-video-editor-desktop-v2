@@ -229,7 +229,7 @@ def fail_step(video_id: str, step: str, error: str):
     prog["updated_at"] = _utc_now_iso()
     prog["error"] = f"[{step}] {error}"
     started_at = prog.setdefault("_step_start_times", {}).pop(step, None)
-    elapsed = round(time.time() - started_at, 2) if started_at else 0.0
+    elapsed = round(prog["_ended"] - started_at, 2) if started_at else 0.0
     failure = {
         "error": error,
         "elapsed_seconds": elapsed,
