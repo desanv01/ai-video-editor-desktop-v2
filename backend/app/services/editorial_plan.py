@@ -14,6 +14,7 @@ MIN_AUTOMATIC_VISUAL_BLOCK_SECONDS = 3.0
 VALID_LAYOUTS = {mode.value for mode in LayoutMode}
 VALID_RELEVANCE = {"none", "partial", "direct", "critical"}
 VALID_PLANNING_STATUS = {"verified", "needs_review", "degraded", "teacher_adjusted"}
+MIN_REVIEW_CONFIDENCE = 0.1
 
 
 def normalize_editorial_blocks(
@@ -61,8 +62,28 @@ def normalize_editorial_blocks(
         )
         review_required = bool(item.get("review_required", False))
         planning_status = str(item.get("planning_status") or "verified").lower()
+        block_id = str(item.get("id") or f"editorial-block-{index + 1:04d}")
+        source = str(item.get("source") or item.get("strategy") or "agent4_editorial_plan")
+        strategy = str(item.get("strategy") or "")
+        is_teacher = bool(item.get("teacher_modified")) or source.lower().startswith(("teacher", "manual"))
+        if "fallback" not in source.lower():
+            if "fallback" in strategy.lower():
+                source = strategy if not is_teacher else source
+            elif block_id.startswith(("rolling-fallback-", "fallback-")) and not is_teacher:
+                source = "rolling_token_fallback" if block_id.startswith("rolling-") else "token_overlap_fallback"
         if planning_status not in VALID_PLANNING_STATUS:
             planning_status = "needs_review" if review_required else "verified"
+        if not is_teacher and planning_status != "teacher_adjusted":
+            if "fallback" in source.lower():
+                review_required, planning_status = True, "degraded"
+            elif confidence < MIN_REVIEW_CONFIDENCE or planning_status in {"needs_review", "degraded"}:
+                review_required = True
+                if planning_status == "verified":
+                    planning_status = "needs_review"
+        if is_teacher and slide_index is not None:
+            relation = "related"
+            if relevance == "none":
+                relevance = "direct"
         if relation == "unrelated":
             slide_index = None
             relevance = "none"
@@ -80,7 +101,7 @@ def normalize_editorial_blocks(
 
         normalized.append({
             **item,
-            "id": str(item.get("id") or f"editorial-block-{index + 1:04d}"),
+            "id": block_id,
             "schema_version": EDITORIAL_PLAN_VERSION,
             "start_time": round(start, 3),
             "end_time": round(end, 3),
@@ -96,8 +117,8 @@ def normalize_editorial_blocks(
             "review_required": review_required,
             "planning_status": planning_status,
             "reason": str(item.get("reason") or _default_reason(slide_index, relevance)),
-            "source": str(item.get("source") or item.get("strategy") or "agent4_editorial_plan"),
-            "teacher_modified": bool(item.get("teacher_modified", False)),
+            "source": source,
+            "teacher_modified": is_teacher,
         })
 
     covered = _cover_gaps(normalized, duration)
@@ -320,8 +341,19 @@ def _merge_adjacent_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]
             previous["confidence"] = round(min(_float(previous.get("confidence")), _float(block.get("confidence"))), 3)
         else:
             merged.append(dict(block))
-    for index, block in enumerate(merged):
-        block["id"] = str(block.get("id") or f"editorial-block-{index + 1:04d}")
+    reserved_ids = {block["id"] for block in merged}
+    used_ids: set[str] = set()
+    for block in merged:
+        base_id = block["id"]
+        if base_id in used_ids:
+            suffix = f"{base_id}-at-{round(_float(block['start_time']) * 1000)}"
+            candidate = suffix
+            occurrence = 1
+            while candidate in reserved_ids or candidate in used_ids:
+                occurrence += 1
+                candidate = f"{suffix}-{occurrence}"
+            block["id"] = candidate
+        used_ids.add(block["id"])
     return merged
 
 
@@ -332,6 +364,7 @@ def _same_visual_decision(left: dict[str, Any], right: dict[str, Any]) -> bool:
         and left.get("slide_relation") == right.get("slide_relation")
         and left.get("review_required") == right.get("review_required")
         and left.get("planning_status") == right.get("planning_status")
+        and left.get("source") == right.get("source")
     )
 
 
@@ -349,14 +382,14 @@ def _cue_for_editorial_block(
     block: dict[str, Any],
     time_seconds: float,
 ) -> dict[str, Any] | None:
-    block_id = str(block.get("id") or "")
-    if block_id:
-        exact = next(
-            (cue for cue in cues if str(cue.get("editorial_block_id") or "") == block_id),
-            None,
-        )
-        if exact is not None:
-            return exact
+    def overlap(cue: dict[str, Any]) -> float:
+        end = cue.get("end_time")
+        cue_end = _float(end) if end is not None else _float(block.get("end_time"))
+        return min(cue_end, _float(block.get("end_time"))) - max(_float(cue.get("start_time")), time_seconds)
+
+    matches = [cue for cue in cues if overlap(cue) > 0]
+    if matches:
+        return max(matches, key=lambda cue: (overlap(cue), cue.get("editorial_block_id") == block.get("id")))
     return _cue_at(cues, time_seconds)
 
 

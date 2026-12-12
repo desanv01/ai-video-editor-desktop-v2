@@ -83,7 +83,27 @@ async function chooseExportFolder(current:unknown):Promise<string|null> {
  const selected=await dialog.showOpenDialog(window!,{title:'Select export folder',properties:['openDirectory'],defaultPath});
  return selected.canceled?null:selected.filePaths[0]??null;
 }
-async function saveResource(value:unknown,name:unknown,folder:unknown):Promise<boolean> {if(!apiPath(value)||typeof name!=='string'||name.length>180||!name||/[\\/:*?"<>|\x00-\x1f]/.test(name)||name==='.'||name==='..')throw new Error('SAVE_ARGUMENTS_REJECTED');const directory=await existingDirectory(folder);const selected=await dialog.showSaveDialog(window!,{defaultPath:directory?path.join(directory,name):name});if(selected.canceled||!selected.filePath)return false;const response=await proxy(new Request('aive://app'+value),supervisor.getEndpoint());if(!response.ok||!response.body)throw new Error('SAVE_RESOURCE_FAILED');const temp=selected.filePath+'.'+randomUUID()+'.aive-part';try{await pipeline(Readable.fromWeb(response.body as import('node:stream/web').ReadableStream),createWriteStream(temp,{flags:'wx'}),{signal:supervisor.getEndpoint().signal});await fs.rename(temp,selected.filePath);return true;}catch(error){await fs.rm(temp,{force:true});throw error;}}
+async function saveResource(value:unknown,name:unknown,folder:unknown):Promise<boolean> {
+ if(!apiPath(value)||typeof name!=='string'||name.length>180||!name||/[\\/:*?"<>|\x00-\x1f]/.test(name)||name==='.'||name==='..')throw new Error('SAVE_ARGUMENTS_REJECTED');
+ const directory=await existingDirectory(folder);
+ const selected=await dialog.showSaveDialog(window!,{defaultPath:directory?path.join(directory,name):name});
+ if(selected.canceled||!selected.filePath)return false;
+ const endpoint=supervisor.getEndpoint();
+ const response=await proxy(new Request('aive://app'+value),endpoint);
+ if(!response.ok||!response.body){
+  await response.body?.cancel().catch(()=>{});
+  throw new Error('SAVE_RESOURCE_FAILED');
+ }
+ const temp=selected.filePath+'.'+randomUUID()+'.aive-part';
+ try{
+  await pipeline(Readable.fromWeb(response.body as import('node:stream/web').ReadableStream),createWriteStream(temp,{flags:'wx'}),{signal:endpoint.signal});
+  await fs.rename(temp,selected.filePath);
+  return true;
+ }catch(error){
+  await fs.rm(temp,{force:true});
+  throw error;
+ }
+}
 async function mutateCredential(write:()=>Promise<void>):Promise<void> {
  return serializeLifecycle(async()=>{
   requireActive(); await write(); requireActive();

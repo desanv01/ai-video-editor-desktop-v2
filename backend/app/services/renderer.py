@@ -587,7 +587,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
             if playable_range["segment_id"] in segment_by_id
             and _render_range_duration(playable_range) >= MIN_RENDER_SPAN_SECONDS
         ]
-        included_segment_ids = {item["segment_id"] for item in render_ranges}
+        included_segment_ids = {item["segment_id"] for item in render_ranges if item.get("speech", True)}
 
         if not render_ranges:
             raise ValueError("No playable ranges to render after edit decisions")
@@ -2991,6 +2991,9 @@ def _generate_word_level_srt(
         source_start = float(render_range["source_start_time"])
         source_end = float(render_range["source_end_time"])
         seg_duration = source_end - source_start
+        if not render_range.get("speech", True):
+            cumulative_offset += seg_duration
+            continue
 
         if word_timestamps:
             # Find words within this segment's original time range
@@ -3125,6 +3128,8 @@ def _caption_active_intervals(render_ranges: List[dict], caption_policy: dict) -
         intervals = []
         current_topic = object()
         for item in render_ranges:
+            if not item.get("speech", True):
+                continue
             segment = item.get("segment")
             topic = getattr(segment, "topic_label", None) or getattr(segment, "summary", None) or item.get("segment_id")
             if topic == current_topic:
@@ -3476,7 +3481,7 @@ def _generate_chapter_file(render_ranges: List[dict]) -> str:
     seen_segments = set()
     for render_range in render_ranges:
         seg = render_range["segment"]
-        if str(seg.id) in seen_segments:
+        if not render_range.get("speech", True) or str(seg.id) in seen_segments:
             cumulative_time += render_range["duration"]
             continue
         seen_segments.add(str(seg.id))
@@ -3511,6 +3516,8 @@ def _export_plan_json(
     """
     ranges_by_segment: dict[str, list[dict]] = {}
     for render_range in render_ranges:
+        if not render_range.get("speech", True):
+            continue
         segment_id = render_range["segment_id"]
         ranges_by_segment.setdefault(segment_id, []).append({
             "source_start_time": render_range["source_start_time"],

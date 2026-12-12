@@ -68,6 +68,14 @@ class ChatResponse:
     raw: Any = None
 
 
+class StructuredChatError(ValueError):
+    """A structured completion failed with a safe, machine-readable reason."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"Structured chat failed ({reason})")
+
+
 @dataclass(frozen=True)
 class EmbeddingRequest:
     texts: list[str]

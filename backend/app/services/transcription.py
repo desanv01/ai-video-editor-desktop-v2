@@ -27,6 +27,9 @@ import math
 import re
 import tempfile
 import wave
+from bisect import bisect_left, bisect_right
+from collections import Counter
+from statistics import median
 from typing import List, Optional
 from config import settings
 from services.tooling import ffmpeg_binary, ffprobe_binary
@@ -76,6 +79,126 @@ PROMPT_LEAK_MARKERS = (
 )
 
 WORD_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+_MAX_OVERLAP_TOKENS = 256
+
+
+def _source_timed(entries: list[dict], offset: float, duration: float) -> list[dict]:
+    return [{**entry, "start": offset + min(entry["start"], duration),
+             "end": offset + min(entry["end"], duration)} for entry in entries]
+
+
+def _word_midpoint(word: dict) -> float:
+    return (word["start"] + word["end"]) / 2
+
+
+def _word_key(word: dict) -> str:
+    return "".join(char for char in word["word"].casefold() if char.isalnum())
+
+
+def _estimated_segment_words(segment: dict) -> list[dict]:
+    tokens = segment["text"].split()
+    if not tokens:
+        return []
+    start = segment["start"]
+    step = (segment["end"] - start) / len(tokens)
+    return [{"word": token, "start": start + index * step, "end": start + (index + 1) * step}
+            for index, token in enumerate(tokens)]
+
+
+def _overlap_words(words: list[dict], segments: list[dict], start: float, end: float) -> list[dict]:
+    overlap = [word for word in words if start <= _word_midpoint(word) <= end]
+    if overlap:
+        return overlap
+    return sorted((word for segment in segments if segment["start"] < end and segment["end"] > start
+                   for word in _estimated_segment_words(segment) if start <= _word_midpoint(word) <= end),
+                  key=_word_midpoint)
+
+
+def _after_word(words: list[dict], index: int, overlap_end: float) -> float:
+    current = words[index]
+    if index + 1 == len(words):
+        return min(overlap_end, current["end"])
+    return (_word_midpoint(current) + _word_midpoint(words[index + 1])) / 2
+
+
+def _overlap_cuts(left: list[dict], right: list[dict], start: float, end: float) -> tuple[float, float]:
+    """Use one matching spoken token as a splice anchor on both source clocks."""
+    midpoint = (start + end) / 2
+    # Keep work bounded even when a provider emits an unusual number of tokens.
+    def central_tokens(words: list[dict]) -> list[dict]:
+        middle = bisect_left(words, midpoint, key=_word_midpoint)
+        half = _MAX_OVERLAP_TOKENS // 2
+        return words[max(0, middle - half):middle + half]
+
+    left, right = central_tokens(left), central_tokens(right)
+    left_keys, right_keys = list(map(_word_key, left)), list(map(_word_key, right))
+    left_counts, right_counts = Counter(left_keys), Counter(right_keys)
+    unique_right_times = {key: _word_midpoint(word) for key, word in zip(right_keys, right)
+                          if key and right_counts[key] == 1}
+    offsets = [unique_right_times[key] - _word_midpoint(word) for key, word in zip(left_keys, left)
+               if key in unique_right_times and left_counts[key] == 1
+               and abs(unique_right_times[key] - _word_midpoint(word)) <= 1.25]
+    typical_offset = median(offsets) if len(offsets) >= 3 else 0.0
+    best_score = float("inf")
+    cuts = (midpoint, midpoint)
+    for i, word in enumerate(left):
+        if not left_keys[i]:
+            continue
+        left_time = _word_midpoint(word)
+        for j, other in enumerate(right):
+            if left_keys[i] != right_keys[j]:
+                continue
+            right_time = _word_midpoint(other)
+            drift = abs(right_time - left_time - typical_offset)
+            if abs(right_time - left_time) > 1.25:
+                continue
+            context = sum(
+                0 <= i + delta < len(left) and 0 <= j + delta < len(right)
+                and bool(left_keys[i + delta]) and left_keys[i + delta] == right_keys[j + delta]
+                for delta in (-2, -1, 1, 2)
+            )
+            if not context and drift > .2:
+                continue
+            score = abs((left_time + right_time) / 2 - midpoint) + 2 * drift - .3 * context
+            if score < best_score:
+                best_score = score
+                cuts = _after_word(left, i, end), _after_word(right, j, end)
+    return cuts
+
+
+def _owned_chunk_side(words: list[dict], segments: list[dict], cut: float, seam: float, *, before: bool):
+    def owned(word: dict) -> bool:
+        return (_word_midpoint(word) <= cut) == before
+
+    def clamp(entry: dict) -> dict:
+        if before and entry["end"] > seam:
+            return {**entry, "start": min(entry["start"], seam), "end": seam}
+        if not before and entry["start"] < seam:
+            return {**entry, "start": seam, "end": max(seam, entry["end"])}
+        return entry
+
+    kept_words = [clamp(word) for word in words if owned(word)]
+    kept_segments = []
+    for segment in segments:
+        if (before and segment["end"] <= cut) or (not before and segment["start"] > cut):
+            kept_segments.append(clamp(segment))
+            continue
+        if (before and segment["start"] > cut) or (not before and segment["end"] <= cut):
+            continue
+
+        # Preserve provider punctuation outside the splice. Only reconstruct a
+        # segment divided by the splice, using its actual words where available.
+        first = bisect_left(words, segment["start"], key=_word_midpoint)
+        last = bisect_right(words, segment["end"], key=_word_midpoint)
+        segment_words = words[first:last] or _estimated_segment_words(segment)
+        retained = [word for word in segment_words if owned(word)]
+        if retained:
+            text = " ".join(word["word"].strip() for word in retained).strip()
+            text = re.sub(r"\s+([,.;:!?%])", r"\1", text)
+            if text:
+                kept_segments.append(clamp({**segment, "text": text, "start": retained[0]["start"],
+                                            "end": retained[-1]["end"]}))
+    return kept_words, kept_segments
 
 
 class TranscriptionFailure(RuntimeError):
@@ -817,6 +940,9 @@ class TranscriptionService:
             raise TranscriptionFailure("Could not determine the audio duration needed to prepare API chunks.")
         all_words = []
         all_segments = []
+        pending_words: list[dict] = []
+        pending_segments: list[dict] = []
+        pending_end = 0.0
         languages = set()
         advance = CHUNK_DURATION_SEC - CHUNK_OVERLAP_SEC
         count = 1 + math.ceil(max(0, total_duration - CHUNK_DURATION_SEC) / advance)
@@ -843,10 +969,22 @@ class TranscriptionService:
                 segments = result.get("segments") or self._segments_from_text(text, actual_duration)
                 if text and _speech_text(text):
                     validate_transcript({**result, "segments": segments}, actual_duration)
-                    all_segments.extend({**s, "start": s["start"] + offset, "end": s["end"] + offset}
-                                        for s in segments)
-                    all_words.extend({**w, "start": w["start"] + offset, "end": w["end"] + offset}
-                                     for w in result.get("words", []))
+                    words = sorted(_source_timed(result.get("words", []), offset, actual_duration), key=_word_midpoint)
+                    segments = sorted(_source_timed(segments, offset, actual_duration), key=lambda segment: segment["start"])
+                    if offset < pending_end:
+                        left = _overlap_words(pending_words, pending_segments, offset, pending_end)
+                        right = _overlap_words(words, segments, offset, pending_end)
+                        if left and right:
+                            left_cut, right_cut = _overlap_cuts(left, right, offset, pending_end)
+                            seam = (left_cut + right_cut) / 2
+                            pending_words, pending_segments = _owned_chunk_side(
+                                pending_words, pending_segments, left_cut, seam, before=True,
+                            )
+                            words, segments = _owned_chunk_side(words, segments, right_cut, seam, before=False)
+                    all_words.extend(pending_words)
+                    all_segments.extend(pending_segments)
+                    pending_words, pending_segments = words, segments
+                    pending_end = offset + actual_duration
                     if result.get("language"):
                         languages.add(result["language"])
                 processed = offset + actual_duration
@@ -856,68 +994,21 @@ class TranscriptionService:
                     processed_seconds=processed, total_seconds=total_duration, step="transcribing",
                 )
 
-        segments = self._deduplicate_segments(all_segments)
+        all_words.extend(pending_words)
+        all_segments.extend(pending_segments)
+        all_words.sort(key=lambda word: word["start"])
         speakers = {}
-        for segment in segments:
+        for segment in all_segments:
             if speaker := segment.get("speaker"):
                 speakers[speaker] = speakers.get(speaker, 0) + 1
         return {
-            "text": " ".join(segment["text"] for segment in segments),
+            "text": " ".join(segment["text"] for segment in all_segments),
             "language": next(iter(languages)) if len(languages) == 1 else "mixed",
             "duration": total_duration,
-            "words": self._deduplicate_words(all_words),
-            "segments": segments,
+            "words": all_words,
+            "segments": all_segments,
             "speakers": [{"label": label, "segments_count": count} for label, count in sorted(speakers.items())],
         }
-
-    @staticmethod
-    def _deduplicate_segments(segments: List[dict]) -> List[dict]:
-        """
-        Remove duplicate segments from the overlap regions.
-        Two segments are considered duplicates if they overlap in time
-        by more than 50% and have similar text.
-        """
-        if not segments:
-            return segments
-
-        # Sort by start time
-        segments.sort(key=lambda s: s["start"])
-
-        deduped = [segments[0]]
-        for seg in segments[1:]:
-            prev = deduped[-1]
-            # Check for significant time overlap
-            overlap_start = max(prev["start"], seg["start"])
-            overlap_end = min(prev["end"], seg["end"])
-            overlap_duration = max(0, overlap_end - overlap_start)
-
-            seg_duration = seg["end"] - seg["start"]
-            if (seg_duration > 0 and overlap_duration / seg_duration > 0.5
-                    and seg["text"].strip().casefold() == prev["text"].strip().casefold()):
-                # Skip duplicate — keep the earlier one
-                continue
-            deduped.append(seg)
-
-        return deduped
-
-    @staticmethod
-    def _deduplicate_words(words: List[dict]) -> List[dict]:
-        """Remove duplicate words from overlap regions."""
-        if not words:
-            return words
-
-        words.sort(key=lambda w: w["start"])
-
-        deduped = [words[0]]
-        for w in words[1:]:
-            prev = deduped[-1]
-            # Skip if same word at nearly the same time (within 0.1s)
-            if (w["word"] == prev["word"]
-                    and abs(w["start"] - prev["start"]) < 0.1):
-                continue
-            deduped.append(w)
-
-        return deduped
 
     @staticmethod
     def _segments_from_text(text: str, duration: float) -> List[dict]:

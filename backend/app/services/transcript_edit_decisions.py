@@ -109,12 +109,41 @@ def build_synced_timeline_plan(
     """Build one synchronized view for timeline, preview, and export planning."""
     segment_list = sorted(list(segments or []), key=lambda segment: segment.start_time)
     cut_intervals = list_active_transcript_cut_intervals(plan)
+    base_duration = duration_seconds
+    if base_duration is None and plan:
+        base_duration = plan.original_duration
+    if base_duration is None:
+        base_duration = max((float(segment.end_time) for segment in segment_list), default=0.0)
+    playback_cuts = cut_intervals + [
+        {"start_time": float(segment.start_time), "end_time": float(segment.end_time)}
+        for segment in segment_list if _segment_final_action(segment) == "cut"
+    ]
     playable_ranges: list[dict[str, Any]] = []
     segment_overlays: list[dict[str, Any]] = []
     cumulative_output_time = 0.0
 
+    def append_playable(start: float, end: float, segment: Any, *, speech: bool) -> None:
+        nonlocal cumulative_output_time
+        for playable in subtract_cut_intervals(start, min(end, base_duration), playback_cuts):
+            duration = playable["duration"]
+            if duration < MIN_PLAYABLE_RANGE_SECONDS:
+                continue
+            playable_ranges.append({
+                "segment_id": str(segment.id),
+                "segment_index": segment.segment_index,
+                "source_start_time": playable["start_time"],
+                "source_end_time": playable["end_time"],
+                "duration": duration,
+                "output_start_time": round(cumulative_output_time, 3),
+                "output_end_time": round(cumulative_output_time + duration, 3),
+                "action": _segment_final_action(segment) if speech else "keep",
+                "speech": speech,
+            })
+            cumulative_output_time += duration
+
+    source_cursor = 0.0
+    previous_segment = None
     for segment in segment_list:
-        final_action = _segment_final_action(segment)
         segment_start = float(segment.start_time)
         segment_end = float(segment.end_time)
 
@@ -137,33 +166,20 @@ def build_synced_timeline_plan(
                 ), 3),
             })
 
-        if final_action == "cut":
-            continue
+        if source_cursor < segment_start:
+            append_playable(source_cursor, segment_start, previous_segment or segment, speech=False)
+        if _segment_final_action(segment) != "cut":
+            append_playable(max(source_cursor, segment_start), segment_end, segment, speech=True)
+        source_cursor = max(source_cursor, segment_end)
+        previous_segment = segment
 
-        for playable in subtract_cut_intervals(segment_start, segment_end, cut_intervals):
-            duration = playable["duration"]
-            if duration < MIN_PLAYABLE_RANGE_SECONDS:
-                continue
-            playable_ranges.append({
-                "segment_id": str(segment.id),
-                "segment_index": segment.segment_index,
-                "source_start_time": playable["start_time"],
-                "source_end_time": playable["end_time"],
-                "duration": duration,
-                "output_start_time": round(cumulative_output_time, 3),
-                "output_end_time": round(cumulative_output_time + duration, 3),
-                "action": final_action,
-            })
-            cumulative_output_time += duration
+    if previous_segment is not None and source_cursor < base_duration:
+        append_playable(source_cursor, base_duration, previous_segment, speech=False)
 
     total_cut_duration = _union_duration(
         (interval["start_time"], interval["end_time"])
         for interval in cut_intervals
     )
-    base_duration = duration_seconds
-    if base_duration is None and plan:
-        base_duration = plan.original_duration
-
     return {
         "schema_version": TRANSCRIPT_DECISION_SCHEMA_VERSION,
         "cut_intervals": cut_intervals,

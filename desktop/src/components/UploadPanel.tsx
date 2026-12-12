@@ -169,6 +169,7 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
     if (scope.active && sourceSyncScopeRef.current === scope && revision === scope.revision) setReadiness(nextReadiness);
   };
   const uploading = Boolean(uploadingLabel);
+  const importingPrimary = uploadingLabel === "Checking and importing primary video";
   const isMultiSource = activeProject?.source_mode === "multi_source";
   const sourceAssets = useMemo(
     () => projectAssets.filter(asset => sourceRoles.has(asset.role)),
@@ -303,7 +304,7 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
       return;
     }
     const scope = sourceSyncScopeRef.current;
-    const revision = scope?.revision;
+    const revision = scope ? ++scope.revision : undefined;
     const stillOwned = () => Boolean(
       scope && scope.active && scope.projectId === id
       && sourceSyncScopeRef.current === scope && scope.revision === revision
@@ -395,6 +396,8 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
       return;
     }
 
+    if (sourceSyncScopeRef.current) ++sourceSyncScopeRef.current.revision;
+    setReadiness(null);
     setUploadingLabel("Checking and importing primary video");
     try {
       const uploadProject = await ensureProjectForUpload();
@@ -431,6 +434,8 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
 
     setNativeImportProgress(null);
     setIngestValidation(null);
+    if (sourceSyncScopeRef.current) ++sourceSyncScopeRef.current.revision;
+    setReadiness(null);
     setUploadingLabel("Checking and importing primary video");
     try {
       const result = await api.startNativePrimaryImport(uploadProject.id, sourcePath);
@@ -868,14 +873,14 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
           onDelete={handleDeleteMaterial}
         />
 
-        {readiness && uploadingLabel !== "Checking and importing primary video" && <ProjectPreflight readiness={readiness} connectionChecks={connectionChecks} />}
+        {readiness && !importingPrimary && !nativeImportActive && uploadedVideo && <ProjectPreflight readiness={readiness} connectionChecks={connectionChecks} />}
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-surface-border pt-4">
           <p className="text-xs text-gray-500">
             {materials.length > 0
-              ? `${embeddedMaterials}/${materials.length} material${materials.length === 1 ? "" : "s"} embedded for RAG.`
+              ? `${embeddedMaterials}/${materials.length} material${materials.length === 1 ? "" : "s"} indexed in the shared library.`
               : "You can proceed without notes, but RAG context will be limited."}
-            {isMultiSource && !uploadedVideo ? " Add a primary timeline or mixed fallback video before processing." : ""}
+            {isMultiSource && !importingPrimary && !nativeImportActive && !uploadedVideo ? " Add a primary timeline or mixed fallback video before processing." : ""}
           </p>
           <button
             onClick={handleStartProcessing}
@@ -1604,7 +1609,7 @@ function StructureAssetsPanel({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2">
           <Presentation className="h-4 w-4 text-accent" />
-          <h2 className="text-sm font-semibold">Lecture Structure Assets</h2>
+          <h2 className="text-sm font-semibold">Lecture Structure Assets · This project</h2>
         </div>
         <div className="flex flex-wrap gap-2">
           {structureUploadOptions.map((option) => {
@@ -1735,7 +1740,7 @@ function CourseMaterialsPanel({
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
           <BookOpen className="h-4 w-4 shrink-0 text-accent" />
-          <h2 className="text-sm font-semibold">Course Materials (RAG Knowledge Base)</h2>
+          <h2 className="text-sm font-semibold">Course Materials (RAG Knowledge Base) · Shared library</h2>
         </div>
         <label className="cursor-pointer text-xs text-accent transition-colors hover:text-accent-hover">
           {materialUploading ? (
@@ -1747,6 +1752,7 @@ function CourseMaterialsPanel({
         </label>
       </div>
 
+      <p className="mb-2 text-xs leading-5 text-gray-300">These references are shared across projects. Removing one affects the whole library. Add slides under Lecture Structure Assets to use them for this project’s layout.</p>
       <div role="status" aria-live="polite" className="mb-3 text-xs text-gray-400">
         {feedback || (materials.some(material => material.chunk_count <= 0) ? "Awaiting material embedding; indexed chunks will appear when confirmed." : materials.length > 0 ? "Material indexing confirmed." : "")}
       </div>

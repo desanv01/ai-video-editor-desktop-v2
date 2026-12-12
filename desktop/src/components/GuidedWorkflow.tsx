@@ -91,7 +91,8 @@ type EditorialBlockFilter = "all" | "needs_review" | "lecturer_only" | "slide_fo
 
 function editorialBlockNeedsReview(block: EditorialBlock): boolean {
   return Boolean(
-    block.review_required
+    (!block.teacher_modified && block.slide_index != null && block.confidence < 0.5)
+    || block.review_required
     || block.slide_relation === "uncertain"
     || block.planning_status === "needs_review"
     || block.planning_status === "degraded"
@@ -101,7 +102,7 @@ function editorialBlockNeedsReview(block: EditorialBlock): boolean {
 function editorialBlockStatus(block: EditorialBlock): string {
   if (block.teacher_modified || block.planning_status === "teacher_adjusted") return "Teacher adjusted";
   if (block.planning_status === "degraded") return "Fallback needs review";
-  if (block.slide_relation === "uncertain" || block.review_required) return "Uncertain match";
+  if (editorialBlockNeedsReview(block)) return "Uncertain match";
   if (block.slide_relation === "unrelated" || block.slide_index == null) return "Lecturer only";
   return "Matched to slide";
 }
@@ -259,6 +260,7 @@ export const GUIDED_WORKFLOW_STEPS: GuidedWorkflowStep[] = [
 ];
 
 type StepperProps = {
+  locked?: boolean;
   activeStep: GuidedWorkflowStepId;
   completedStepIds: Set<GuidedWorkflowStepId>;
   onStepChange: (step: GuidedWorkflowStepId) => void;
@@ -284,11 +286,14 @@ type PanelProps = StepperProps & {
   renderStatus: ProcessingStatus | null;
   renderCancelling: boolean;
   onLayoutSettingsChange: (settings: LayoutPreviewSettings) => void;
+  previewThumbnail?: string;
+  onDraftSlideChange?: (slideIndex: number | null) => void;
   onLayoutDraftDirtyChange: (dirty: boolean, blockId?: string | null) => void;
   onPolishPlanUpdated: (plan: EditPlan) => void;
   onSelectedAnnotationChange: (annotationId: string | null) => void;
   onSelectedEducationalOverlayChange: (overlayId: string | null) => void;
   onAcceptAll: () => void;
+  onCleanApplying?: (applying: boolean) => void;
   onCleanApplied: (result?: CleanApplyResult) => Promise<void> | void;
   onApprove: (exportPresetId?: string) => void;
   onCancelRender: () => void;
@@ -300,7 +305,7 @@ type PanelProps = StepperProps & {
   onPreviousStep: () => void;
 };
 
-export function GuidedWorkflowStepper({ activeStep, completedStepIds, onStepChange }: StepperProps) {
+export function GuidedWorkflowStepper({ locked, activeStep, completedStepIds, onStepChange }: StepperProps) {
   const completedCount = GUIDED_WORKFLOW_STEPS.filter((step) => completedStepIds.has(step.id)).length;
   const progressPercent = Math.round((completedCount / GUIDED_WORKFLOW_STEPS.length) * 100);
 
@@ -332,6 +337,7 @@ export function GuidedWorkflowStepper({ activeStep, completedStepIds, onStepChan
             <button
               key={step.id}
               type="button"
+              disabled={locked}
               onClick={() => onStepChange(step.id)}
               aria-current={isActive ? "step" : undefined}
               className={`flex min-h-11 min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 text-left transition-colors ${
@@ -360,6 +366,8 @@ export function GuidedWorkflowStepper({ activeStep, completedStepIds, onStepChan
 }
 
 export function GuidedWorkflowPanel({
+  locked,
+  onCleanApplying,
   activeStep,
   completedStepIds,
   videoId,
@@ -382,6 +390,8 @@ export function GuidedWorkflowPanel({
   renderCancelling,
   onLayoutSettingsChange,
   onLayoutDraftDirtyChange,
+  onDraftSlideChange,
+  previewThumbnail,
   onPolishPlanUpdated,
   onSelectedAnnotationChange,
   onSelectedEducationalOverlayChange,
@@ -399,7 +409,8 @@ export function GuidedWorkflowPanel({
 }: PanelProps) {
   const [cleanProfile, setCleanProfile] = useState<CleanProfileId>("conservative");
   const [cleanPreview, setCleanPreview] = useState<CleanAnalyzeResult | null>(null);
-  const [cleanBusy, setCleanBusy] = useState(false);
+  const [cleanTask, setCleanTask] = useState<string | null>(null);
+  const cleanBusy = cleanTask !== null || !!locked;
   const [cleanMessage, setCleanMessage] = useState<string | null>(null);
   const [captionPolicy, setCaptionPolicy] = useState<CaptionPolicy>(DEFAULT_CAPTION_POLICY);
   const [captionSaving, setCaptionSaving] = useState(false);
@@ -422,7 +433,12 @@ export function GuidedWorkflowPanel({
   const [layoutAutoGenerating, setLayoutAutoGenerating] = useState(false);
   const [layoutMessage, setLayoutMessage] = useState<string | null>(null);
   const [layoutDirty, setLayoutDirty] = useState(false);
+  const [draftBlockId, setDraftBlockId] = useState<string | null>(null);
   const [draftSlideIndex, setDraftSlideIndex] = useState<number | null>(null);
+  useEffect(() => {
+    onDraftSlideChange?.(layoutDirty ? draftSlideIndex : null);
+  }, [layoutDirty, draftSlideIndex, onDraftSlideChange]);
+  const downloadCache = useRef<{ scope: string; catalog: VideoExports } | null>(null);
   const [editorialFilter, setEditorialFilter] = useState<EditorialBlockFilter>("all");
 
   const activeStepMeta = GUIDED_WORKFLOW_STEPS.find((step) => step.id === activeStep) ?? GUIDED_WORKFLOW_STEPS[0];
@@ -480,7 +496,8 @@ export function GuidedWorkflowPanel({
     warnings?: string[];
     degraded_reason?: string | null;
   };
-  const activeEditorialBlock = editorialBlocks.find(block => (
+  const activeEditorialBlock = editorialBlocks.find(block => layoutDirty && block.id === draftBlockId)
+    ?? editorialBlocks.find(block => (
     currentTime >= block.start_time && currentTime < block.end_time
   )) ?? editorialBlocks[0] ?? null;
   const activeLayoutCue = (
@@ -495,18 +512,21 @@ export function GuidedWorkflowPanel({
   const renderActive = Boolean(renderJob && ["queued", "running", "cancel_requested"].includes(renderJob.status));
   const renderFailed = renderJob?.status === "failed";
   const renderCancelled = renderJob?.status === "cancelled";
-  const renderComplete = renderJob?.status === "completed" || renderStatus?.status === "completed";
-  const exportBlocked = Boolean(readiness?.blockers.length);
+  const renderComplete = Boolean(plan?.is_approved && (renderJob ? renderJob.status === "completed" : renderStatus?.status === "completed"));
+  const exportBlocked = Boolean(locked || layoutDirty || readinessLoading || readiness?.blockers.length);
+  const pendingBlocks = editorialBlocks.filter(editorialBlockNeedsReview).length;
+  const navigationLocked = locked || layoutDirty || layoutSaving || layoutAutoGenerating;
   const cameraEnabled = layoutUsesCamera(layoutSettings.layout);
   const updateLayoutSettings = (patch: Partial<LayoutPreviewSettings>) => {
     onLayoutSettingsChange({ ...layoutSettings, ...patch });
     setLayoutDirty(true);
+    setDraftBlockId(activeEditorialBlock?.id ?? null);
     onLayoutDraftDirtyChange(true, activeEditorialBlock?.id ?? null);
     setLayoutMessage(null);
   };
 
   useEffect(() => {
-    if (activeStep !== "layout" || layoutDirty || !activeLayoutCue) return;
+    if (activeStep !== "layout" || layoutDirty) return;
     onLayoutSettingsChange(layoutPreviewSettingsFromCue(activeLayoutCue));
     setDraftSlideIndex(activeEditorialBlock?.slide_index ?? null);
   }, [activeEditorialBlock?.id, activeLayoutCue?.id, activeStep, layoutDirty, onLayoutSettingsChange]);
@@ -520,7 +540,6 @@ export function GuidedWorkflowPanel({
       const needsReview = updatedPlan.editorial_blocks.some(editorialBlockNeedsReview);
       const planning = (updatedPlan.metadata?.editorial_planning ?? {}) as { status?: string };
       if (!needsReview && planning.status !== "degraded") {
-        onCompleteStep("layout");
         setLayoutMessage(`${updatedPlan.editorial_blocks.length} verified teaching block${updatedPlan.editorial_blocks.length === 1 ? "" : "s"} generated`);
       } else {
         setLayoutMessage("The AI plan was generated, but uncertain or fallback decisions need review before Layout is complete");
@@ -540,6 +559,10 @@ export function GuidedWorkflowPanel({
       if (activeEditorialBlock) {
         if (layoutSettings.layout !== "full_camera_source" && draftSlideIndex == null) {
           setLayoutMessage("Choose a slide for this teaching block before applying a slide layout");
+          return;
+        }
+        if (editorialBlocks.filter(block => block.id === activeEditorialBlock.id).length !== 1) {
+          setLayoutMessage("This block has a duplicate ID. Refresh the plan before editing.");
           return;
         }
         const blocks = editorialBlocks.map(block => block.id === activeEditorialBlock.id ? {
@@ -574,8 +597,7 @@ export function GuidedWorkflowPanel({
       setLayoutDirty(false);
       setDraftSlideIndex(layoutSettings.layout === "full_camera_source" ? null : draftSlideIndex);
       onLayoutDraftDirtyChange(false, null);
-      onCompleteStep("layout");
-      setLayoutMessage("Active teaching block styling saved for preview and export");
+      setLayoutMessage(`Saved layout for ${activeEditorialBlock?.title ?? "this range"}`);
     } catch (error) {
       setLayoutMessage(`Layout save failed: ${error}`);
     } finally {
@@ -650,21 +672,29 @@ export function GuidedWorkflowPanel({
   };
 
   const handleAnalyzeClean = async () => {
-    setCleanBusy(true);
+    if (cleanBusy) return;
+    setCleanTask("analyze");
     setCleanMessage(null);
     try {
       const result = await api.analyzeCleanSuggestions(videoId, cleanProfile);
       setCleanPreview(result);
-      setCleanMessage(`${result.summary.suggestions_total} suggestions found`);
+      const summary = result.summary;
+      setCleanMessage([
+        `${summary.detected_total ?? summary.suggestions_total} detected`,
+        summary.applicable_total != null && `${summary.applicable_total} can be applied`,
+        summary.report_only_total != null && `${summary.report_only_total} for review only`,
+      ].filter(Boolean).join(" · "));
     } catch (error) {
       setCleanMessage(`Clean analysis failed: ${error}`);
     } finally {
-      setCleanBusy(false);
+      setCleanTask(null);
     }
   };
 
   const handleApplyClean = async (suggestionTypes?: string[]) => {
-    setCleanBusy(true);
+    if (cleanBusy) return;
+    setCleanTask(suggestionTypes?.join(",") || "all");
+    onCleanApplying?.(true);
     setCleanMessage(null);
     try {
       const result = await api.applyCleanSuggestions(videoId, cleanProfile, undefined, suggestionTypes);
@@ -675,15 +705,37 @@ export function GuidedWorkflowPanel({
         summary: result.summary,
         suggestions: result.suggestions,
       });
-      await onCleanApplied(result);
-      onCompleteStep("clean");
-      setCleanMessage(
-        `Applied ${result.created_transcript_cuts.length} transcript cuts and ${result.updated_segments.length} segment edits`,
-      );
+      const cuts = result.created_transcript_cuts.length;
+      const trims = result.created_time_cut_count ?? result.created_time_cuts?.length ?? 0;
+      const changes = result.updated_segments.length;
+      const removals = result.updated_segments.filter(edit => ["cut", "shorten"].includes(edit.teacher_action)).length;
+      const total = result.applied_total ?? cuts + trims + changes;
+      const saved = [
+        cuts && `${cuts} transcript cut${cuts === 1 ? "" : "s"}`,
+        trims && `${trims} silence trim${trims === 1 ? "" : "s"}`,
+        changes && `${changes} segment edit${changes === 1 ? "" : "s"}`,
+      ].filter(Boolean).join(", ");
+      const savedTime = result.applied_time_saved_seconds;
+      const outcome = total > 0
+        ? `Saved ${saved || `${total} decisions`}. ${cuts || trims || removals
+          ? savedTime == null ? "" : `${savedTime.toFixed(1)}s removed.`
+          : "No new cuts or trims."}`
+        : "No new cuts or trims. The edit is unchanged.";
+      const reportOnly = result.summary.report_only_total;
+      const message = reportOnly ? `${outcome} ${reportOnly} suggestions are for review only.` : outcome;
+      setCleanMessage(message);
+      if (total > 0) {
+        try {
+          await onCleanApplied(result);
+        } catch {
+          setCleanMessage(`${message} The preview could not refresh. Reopen this project to see saved edits.`);
+        }
+      }
     } catch (error) {
-      setCleanMessage(`Clean apply failed: ${error}`);
+      setCleanMessage(`Could not confirm cleaning changes. ${api.friendlyErrorMessage(error)} Check saved decisions before trying again.`);
     } finally {
-      setCleanBusy(false);
+      setCleanTask(null);
+      onCleanApplying?.(false);
     }
   };
 
@@ -848,9 +900,16 @@ export function GuidedWorkflowPanel({
       </div>
 
       <div className="flex-1 overflow-y-auto p-4">
+        {(pendingBlocks > 0 || editorialPlanning.status === "degraded" || editorialPlanning.warnings?.length) ? (
+          <div role="status" className="mb-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs leading-5 text-amber-100">
+            {editorialPlanning.status === "degraded" ? "Fallback edit plan. " : ""}
+            {pendingBlocks ? `${pendingBlocks} teaching block${pendingBlocks === 1 ? "" : "s"} need${pendingBlocks === 1 ? "s" : ""} review in Layout.` : "Review the layout decisions before export."}
+            {editorialPlanning.warnings?.[0] && <p>{editorialPlanning.warnings[0]}</p>}
+          </div>
+        ) : null}
         {activeStep === "transcribe" && (
           <PanelStack>
-            <OriginalTranscriptDownloads key={`${videoId}:${transcriptId ?? ""}`} videoId={videoId} transcriptId={transcriptId} />
+            <OriginalTranscriptDownloads cache={downloadCache} key={`${videoId}:${transcriptId ?? ""}`} videoId={videoId} transcriptId={transcriptId} />
             <MetricGrid>
               <Metric label="Transcript segments" value={String(segments.length)} />
               <Metric label="Source duration" value={formatDuration(original)} />
@@ -858,7 +917,9 @@ export function GuidedWorkflowPanel({
             </MetricGrid>
             <WorkflowCard title="Transcript Review" icon={<FileText className="h-4 w-4 text-sky-300" />}>
               <p className="text-xs leading-5 text-gray-400">
-                Use the transcript panel to skim sentence order, timing, and speaker content. The step is marked ready once transcript segments exist.
+                {segments.length ? "Transcript generated." : "Waiting for transcription."}{" "}
+                {completedStepIds.has("transcribe") ? "Transcript review complete." : "Check wording and timing, then mark your review complete."}{" "}
+                {segments.filter(segment => segment.is_teacher_modified).length} of {segments.length} segments have saved decisions.
               </p>
             </WorkflowCard>
           </PanelStack>
@@ -870,6 +931,7 @@ export function GuidedWorkflowPanel({
               <div className="space-y-3">
                 <OptionGroup
                   value={cleanProfile}
+                  disabled={cleanBusy}
                   onChange={(value) => {
                     setCleanProfile(value as CleanProfileId);
                     setCleanPreview(null);
@@ -887,7 +949,7 @@ export function GuidedWorkflowPanel({
                     disabled={cleanBusy}
                     className="flex items-center justify-center gap-2 rounded-md bg-surface-raised px-3 py-2 text-xs font-semibold text-gray-200 transition-colors hover:bg-surface-border disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {cleanBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                    {cleanTask === "analyze" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
                     Analyze
                   </button>
                   <button
@@ -896,7 +958,7 @@ export function GuidedWorkflowPanel({
                     disabled={cleanBusy}
                     className="flex items-center justify-center gap-2 rounded-md bg-accent px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {cleanBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Scissors className="h-3.5 w-3.5" />}
+                    {cleanTask === "filler_word,dead_air" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Scissors className="h-3.5 w-3.5" />}
                     Auto-clean
                   </button>
                 </div>
@@ -934,11 +996,13 @@ export function GuidedWorkflowPanel({
                     <MiniMetric label="Repetition" value={String(cleanPreview.summary.repetition_suggestion_count ?? 0)} />
                   </div>
                 )}
-                {cleanMessage && <p className="text-xs leading-5 text-gray-400">{cleanMessage}</p>}
+                {cleanTask && <p role="status" className="text-xs text-gray-200">{cleanTask === "analyze" ? "Analyzing suggestions…" : "Saving cleaning decisions…"}</p>}
+                {cleanMessage && <p role="status" className="text-xs leading-5 text-gray-400">{cleanMessage}</p>}
               </div>
             </WorkflowCard>
             <button
               type="button"
+              disabled={cleanBusy}
               onClick={onAcceptAll}
               className="flex w-full items-center justify-center gap-2 rounded-md bg-green-600/20 px-3 py-2.5 text-sm font-semibold text-green-300 transition-colors hover:bg-green-600/30"
             >
@@ -958,9 +1022,10 @@ export function GuidedWorkflowPanel({
                 <IconStat icon={<Circle className="h-3.5 w-3.5 text-yellow-300" />} label="Open warnings" value={String(warningCount)} />
               </div>
             </WorkflowCard>
-            <div className="rounded-md border border-surface-border bg-surface-overlay">
+            <div inert={cleanBusy} className="rounded-md border border-surface-border bg-surface-overlay">
               {selectedSegment ? (
                 <SegmentDetail
+                  key={`${selectedSegment.id}:${selectedSegment.teacher_note ?? ""}`}
                   segment={selectedSegment}
                   onUpdateAction={onUpdateAction}
                 />
@@ -978,7 +1043,7 @@ export function GuidedWorkflowPanel({
             <div className="flex items-center justify-between gap-3">
               <div>
                 <h4 className="text-sm font-semibold text-white">Generated Chapters</h4>
-                <p className="text-xs text-gray-500">{chapters.length} chapter markers found</p>
+                <p className="text-xs text-gray-500">{chapters.length} chapter marker{chapters.length === 1 ? "" : "s"} found</p>
               </div>
               <button
                 type="button"
@@ -995,15 +1060,16 @@ export function GuidedWorkflowPanel({
                   <button
                     key={`${chapter.timestamp}-${chapter.segment_index}-${index}`}
                     type="button"
+                    aria-current={currentTime >= chapter.timestamp && currentTime < (chapters[index + 1]?.timestamp ?? Infinity) ? "time" : undefined}
                     onClick={() => onSeekToTime(chapter.timestamp)}
-                    className="flex w-full items-start gap-3 rounded-md border border-surface-border bg-surface-overlay px-3 py-2 text-left"
+                    className="flex w-full items-start gap-3 rounded-md border border-surface-border bg-surface-overlay px-3 py-2 text-left aria-[current=time]:border-accent"
                   >
                     <span className="font-mono text-xs text-accent">{chapter.formatted}</span>
                     <span className="min-w-0 flex-1">
-                      <span className="block text-xs text-gray-200">{chapter.label}</span>
+                      <span className="block text-xs text-gray-200">{chapter.label.trim() || chapter.keywords?.slice(0, 3).join(", ") || segments.find(segment => segment.segment_index === chapter.segment_index)?.topic_label || `Chapter ${index + 1}`}</span>
                       <span className="mt-1 block text-[11px] leading-4 text-gray-500">
                         {[
-                          chapter.segment_count ? `${chapter.segment_count} segments` : null,
+                          chapter.segment_count ? `${chapter.segment_count} segment${chapter.segment_count === 1 ? "" : "s"}` : null,
                           chapter.confidence != null ? `${Math.round(chapter.confidence * 100)}% confidence` : null,
                           chapter.boundary_reason,
                         ].filter(Boolean).join(" - ")}
@@ -1065,18 +1131,18 @@ export function GuidedWorkflowPanel({
                   </div>
                 )}
                 <p className="text-xs leading-5 text-gray-400">
-                  Regeneration analyzes transcript meaning and slide text together, then chooses both the relevant slide and presentation mode for each coherent topic block.
+                  Regeneration recalculates slide and layout decisions. Check saved corrections after regenerating.
                 </p>
                 <button
                   type="button"
                   onClick={handleAutoGenerateLayoutCues}
-                  disabled={layoutAutoGenerating || layoutSaving}
+                  disabled={layoutDirty || layoutAutoGenerating || layoutSaving}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-accent px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {layoutAutoGenerating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
                   Regenerate semantic edit plan
                 </button>
-                {layoutMessage && <p className="text-xs leading-5 text-gray-400">{layoutMessage}</p>}
+                {layoutMessage && <p role="status" className="text-xs leading-5 text-gray-300">{layoutMessage}</p>}
               </div>
             </WorkflowCard>
 
@@ -1096,6 +1162,7 @@ export function GuidedWorkflowPanel({
                       <button
                         key={value}
                         type="button"
+                        disabled={layoutDirty}
                         onClick={() => setEditorialFilter(value)}
                         className={`rounded-md border px-2 py-1 text-[11px] transition-colors ${editorialFilter === value ? "border-accent bg-accent/15 text-purple-200" : "border-surface-border text-gray-400 hover:text-gray-200"}`}
                       >
@@ -1134,7 +1201,7 @@ export function GuidedWorkflowPanel({
                           <select
                             aria-label={`Layout mode for ${block.title} (${formatTime(block.start_time)}-${formatTime(block.end_time)})`}
                             value={activeEditorialBlock?.id === block.id ? layoutSettings.layout : block.layout}
-                            disabled={activeEditorialBlock?.id !== block.id}
+                            disabled={layoutSaving || layoutAutoGenerating || activeEditorialBlock?.id !== block.id}
                             onChange={event => {
                               const layout = event.target.value as LayoutMode;
                               updateLayoutSettings({ layout });
@@ -1152,7 +1219,7 @@ export function GuidedWorkflowPanel({
                             value={(activeEditorialBlock?.id === block.id ? draftSlideIndex : block.slide_index) == null
                               ? "none"
                               : String(activeEditorialBlock?.id === block.id ? draftSlideIndex : block.slide_index)}
-                            disabled={activeEditorialBlock?.id !== block.id}
+                            disabled={layoutSaving || layoutAutoGenerating || activeEditorialBlock?.id !== block.id}
                             onChange={event => {
                               const slideIndex = event.target.value === "none" ? null : Number(event.target.value);
                               setDraftSlideIndex(slideIndex);
@@ -1172,6 +1239,16 @@ export function GuidedWorkflowPanel({
                         </div>
                         {activeEditorialBlock?.id === block.id && (
                           <div className="mt-3 space-y-3 border-t border-surface-border pt-3">
+                            {previewThumbnail && draftSlideIndex != null && <img src={previewThumbnail} className="max-h-28 w-full rounded object-contain" alt={`Slide ${draftSlideIndex + 1} preview`} />}
+                            <p className="text-xs text-gray-200">{layoutDirty ? "Draft" : "Current"} · {draftSlideIndex == null ? "Lecturer only" : `Slide ${draftSlideIndex + 1}`}</p>
+                            {block.candidate_slide_index != null && block.candidate_slide_index !== draftSlideIndex && (
+                              <button type="button" className="py-2 text-xs text-accent underline" disabled={layoutSaving} onClick={() => {
+                                setDraftSlideIndex(block.candidate_slide_index ?? null);
+                                updateLayoutSettings({ layout: layoutSettings.layout === "full_camera_source" ? "picture_in_picture" : layoutSettings.layout });
+                              }}>Preview suggested slide {block.candidate_slide_index + 1}</button>
+                            )}
+                            {block.transcript_excerpt && <p className="line-clamp-3 text-xs leading-5 text-gray-300">{block.transcript_excerpt}</p>}
+                            {block.reason && <p className="text-xs leading-5 text-gray-300">{block.reason}</p>}
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-semibold text-gray-200">Visual styling</span>
                               <span className={`text-[10px] ${layoutDirty ? "text-amber-300" : "text-emerald-300"}`}>
@@ -1247,6 +1324,15 @@ export function GuidedWorkflowPanel({
                               {layoutSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
                               Apply block decision and styling
                             </button>
+                            {layoutDirty && <button type="button" disabled={layoutSaving} className="w-full py-2 text-xs underline"
+                              onClick={() => {
+                                onLayoutSettingsChange(layoutPreviewSettingsFromCue(activeLayoutCue));
+                                setDraftSlideIndex(block.slide_index);
+                                setLayoutDirty(false);
+                                setDraftBlockId(null);
+                                onLayoutDraftDirtyChange(false, null);
+                                setLayoutMessage("Discarded the layout draft.");
+                              }}>Discard layout draft</button>}
                           </div>
                         )}
                       </div>
@@ -1459,6 +1545,9 @@ export function GuidedWorkflowPanel({
                   { value: "none", label: "None", detail: "No caption artifacts" },
                 ]}
               />
+              <p className="mt-2 text-xs leading-5 text-gray-300">
+                The editor preview omits captions. Sidecars are separate SRT and VTT files. Burned-in captions are permanently visible in the exported MP4.
+              </p>
             </WorkflowCard>
             <WorkflowCard title="Caption Style" icon={<Palette className="h-4 w-4 text-pink-300" />}>
               <div className="space-y-3">
@@ -2011,7 +2100,7 @@ export function GuidedWorkflowPanel({
 
         {activeStep === "export" && (
           <PanelStack>
-            <OriginalTranscriptDownloads key={`${videoId}:${transcriptId ?? ""}`} videoId={videoId} transcriptId={transcriptId} />
+            <OriginalTranscriptDownloads cache={downloadCache} key={`${videoId}:${transcriptId ?? ""}`} videoId={videoId} transcriptId={transcriptId} />
             <MetricGrid>
               <Metric label="Original" value={formatDuration(original)} />
               <Metric label="Estimated" value={formatDuration(estimated)} tone="good" />
@@ -2165,6 +2254,7 @@ export function GuidedWorkflowPanel({
             <button
               key={step.id}
               type="button"
+              disabled={navigationLocked}
               onClick={() => onStepChange(step.id)}
               className={`h-1.5 rounded-full transition-colors ${
                 activeStep === step.id || completedStepIds.has(step.id) ? "bg-accent" : "bg-surface-overlay"
@@ -2177,7 +2267,7 @@ export function GuidedWorkflowPanel({
           <button
             type="button"
             onClick={onPreviousStep}
-            disabled={isFirstStep}
+            disabled={isFirstStep || navigationLocked}
             className="flex h-9 w-9 items-center justify-center rounded-md bg-surface-overlay text-gray-300 transition-colors hover:bg-surface-border disabled:cursor-not-allowed disabled:opacity-40"
             aria-label="Previous step"
           >
@@ -2185,15 +2275,16 @@ export function GuidedWorkflowPanel({
           </button>
           <button
             type="button"
+            disabled={navigationLocked || completedStepIds.has(activeStep) || (activeStep === "export" && !renderComplete) || (activeStep === "transcribe" && !segments.length)}
             onClick={() => onCompleteStep(activeStep)}
             className="flex-1 rounded-md bg-surface-overlay px-3 py-2 text-xs font-semibold text-gray-200 transition-colors hover:bg-surface-border"
           >
-            Mark {activeStepMeta.shortLabel} Complete
+            {completedStepIds.has(activeStep) ? `${activeStepMeta.shortLabel} Complete` : `Mark ${activeStepMeta.shortLabel} Complete`}
           </button>
           <button
             type="button"
             onClick={onNextStep}
-            disabled={isLastStep}
+            disabled={isLastStep || navigationLocked}
             className="flex h-9 w-9 items-center justify-center rounded-md bg-accent text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
             aria-label="Next step"
           >
@@ -2280,12 +2371,13 @@ function EmptyState({ title, detail }: { title: string; detail: string }) {
 }
 
 type OptionGroupProps = {
+  disabled?: boolean;
   value: string;
   onChange: (value: string) => void;
   options: { value: string; label: string; icon: LucideIcon }[];
 };
 
-function OptionGroup({ value, onChange, options }: OptionGroupProps) {
+function OptionGroup({ value, onChange, options, disabled }: OptionGroupProps) {
   return (
     <div className="grid grid-cols-2 gap-2">
       {options.map((option) => {
@@ -2296,6 +2388,7 @@ function OptionGroup({ value, onChange, options }: OptionGroupProps) {
           <button
             key={option.value}
             type="button"
+            disabled={disabled}
             onClick={() => onChange(option.value)}
             className={`flex items-center gap-2 rounded-md border px-3 py-2 text-left text-xs font-semibold transition-colors ${
               active ? "border-accent bg-accent/15 text-white" : "border-surface-border bg-surface-overlay text-gray-400 hover:text-gray-200"
@@ -2548,8 +2641,12 @@ const ORIGINAL_TRANSCRIPT_DOWNLOADS: { kind: string; format: TranscriptExportFor
   { kind: "original_transcript_segments_csv", format: "csv", label: "Transcript segments (CSV)" },
 ];
 
-function OriginalTranscriptDownloads({ videoId, transcriptId }: { videoId: string; transcriptId: string | null }) {
-  const [catalog, setCatalog] = useState<VideoExports | null>(null);
+function OriginalTranscriptDownloads({ videoId, transcriptId, cache }: {
+  videoId: string;
+  transcriptId: string | null;
+  cache: { current: { scope: string; catalog: VideoExports } | null };
+}) {
+  const [catalog, setCatalog] = useState<VideoExports | null>(() => cache.current?.scope === `${videoId}:${transcriptId ?? ""}` ? cache.current.catalog : null);
   const [error, setError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState<TranscriptExportFormat | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -2567,18 +2664,24 @@ function OriginalTranscriptDownloads({ videoId, transcriptId }: { videoId: strin
 
   useEffect(() => {
     let active = true;
-    setCatalog(null);
     setError(null);
     setMessage(null);
-    api.getVideoExports(videoId)
+    const timer = window.setTimeout(() => {
+      if (!active) return;
+      active = false;
+      setError("Checking transcript availability timed out. Refresh downloads to try again.");
+    }, 10000);
+    api.getVideoExports(videoId, 10000)
       .then(result => {
         if (!active) return;
         if (result.video_id !== videoId) throw new Error("Transcript availability changed. Refresh downloads and try again.");
+        cache.current = { scope, catalog: result };
         setCatalog(result);
       })
-      .catch(error => { if (active) setError(api.friendlyErrorMessage(error)); });
-    return () => { active = false; };
-  }, [videoId, transcriptId, retryVersion]);
+      .catch(error => { if (active) setError(api.friendlyErrorMessage(error)); })
+      .finally(() => window.clearTimeout(timer));
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [videoId, transcriptId, retryVersion, cache, scope]);
 
   const handleDownload = async (format: TranscriptExportFormat) => {
     if (locked.current) return;

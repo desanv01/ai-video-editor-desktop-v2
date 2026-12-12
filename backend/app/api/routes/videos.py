@@ -8,16 +8,19 @@ import shutil
 import logging
 import json
 import asyncio
+from copy import deepcopy
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import List, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, BackgroundTasks, Request
 from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update as sql_update
 from sqlalchemy.orm import selectinload
 
+from api.file_response import DisconnectAwareFileResponse
 from db.database import get_db
 from db.models import (
     Video, VideoStatus, Transcript, Segment, EditPlan, Scene,
@@ -30,7 +33,7 @@ from models.schemas import (
     VideoUploadResponse, VideoResponse, VideoDetailResponse,
     SegmentResponse, SegmentUpdateRequest, BulkSegmentUpdateRequest,
     EditDecisionSyncResponse,
-    CleanAnalyzeResponse, CleanApplyRequest, CleanApplyResponse,
+    CleanAnalyzeResponse, CleanApplyRequest, CleanApplyResponse, CleanTimeCutUpdateRequest,
     TopicSegmentationResponse,
     TranscriptCutDecisionRequest, TranscriptCutDecisionResponse, TranscriptCutTrimUpdateRequest,
     TranscriptCutWordRestoreRequest,
@@ -73,7 +76,7 @@ from services.transcript_edit_decisions import (
     restore_word_from_transcript_cut,
     update_transcript_cut_trim,
 )
-from services.clean_tools import analyze_clean_suggestions, apply_clean_suggestions
+from services.clean_tools import analyze_clean_suggestions, apply_clean_suggestions, set_clean_time_cut_active
 from services.edit_plan_payload import (
     normalize_plan_payload,
     update_annotations,
@@ -88,6 +91,7 @@ from services.edit_plan_payload import (
 )
 from services.semantic_render_plan import (
     build_semantic_render_plan,
+    semantic_slide_image_path,
     with_semantic_render_plan,
 )
 from services.export_artifacts import (
@@ -736,6 +740,45 @@ async def delete_transcript_cut(
     return {"status": "removed", "decision_id": decision_id}
 
 
+@router.put("/videos/{video_id}/clean/time-cuts/{decision_id}", tags=["Edit Plan"])
+async def update_clean_time_cut_status(
+    video_id: str,
+    decision_id: str,
+    request: CleanTimeCutUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Undo or redo a saved precise silence cut on this video."""
+    statement = select(EditPlan).where(EditPlan.video_id == video_id)
+    if settings.is_native_desktop:
+        from desktop_native.agent_transactions import fresh_read
+
+        result = await fresh_read(db, statement)
+    else:
+        result = await db.execute(statement.with_for_update())
+    plan = result.scalar_one_or_none()
+    if not plan:
+        raise HTTPException(404, "Edit plan not found")
+
+    video = (await db.execute(
+        select(Video).where(Video.id == video_id).options(selectinload(Video.transcript), selectinload(Video.segments))
+    )).scalar_one()
+    words = []
+    if video.transcript:
+        words = build_transcript_timeline(
+            video_id=video.id, transcript=video.transcript, review_segments=video.segments,
+            duration_seconds=video.duration_seconds,
+        )["words"]
+    try:
+        status = set_clean_time_cut_active(
+            plan=plan, segments=video.segments, timeline_words=words,
+            decision_id=decision_id, active=request.active,
+        )
+    except KeyError as exc:
+        raise HTTPException(404, "Clean time cut not found") from exc
+    await db.commit()
+    return status
+
+
 @router.put(
     "/videos/{video_id}/transcript/cuts/{decision_id}/trim",
     response_model=TranscriptCutDecisionResponse,
@@ -966,47 +1009,73 @@ async def get_segments(video_id: str, db: AsyncSession = Depends(get_db)):
     return result.scalars().all()
 
 
-@router.put("/videos/{video_id}/segments/{segment_id}", tags=["Review"])
-async def update_segment(
-    video_id: str,
-    segment_id: str,
-    update: SegmentUpdateRequest,
-    db: AsyncSession = Depends(get_db),
-):
-    """Teacher overrides a segment's action."""
-    segment = await db.get(Segment, segment_id)
-    if not segment or str(segment.video_id) != video_id:
-        raise HTTPException(404, "Segment not found")
-
-    segment.teacher_action = update.teacher_action
-    segment.teacher_note = update.teacher_note
-    if update.is_teacher_modified is not None:
-        segment.is_teacher_modified = update.is_teacher_modified
-    else:
-        segment.is_teacher_modified = update.teacher_action is not None
-    await db.commit()
-
-    return {"status": "updated", "segment_id": segment_id}
-
-
 @router.put("/videos/{video_id}/segments/bulk", tags=["Review"])
 async def bulk_update_segments(
-    video_id: str,
+    video_id: uuid.UUID,
     request: BulkSegmentUpdateRequest,
     db: AsyncSession = Depends(get_db),
 ):
     """Teacher bulk-updates multiple segments at once."""
+    try:
+        updates = [
+            (uuid.UUID(item["segment_id"]), SegmentAction(item["teacher_action"]), item.get("teacher_note"))
+            for item in request.updates
+        ]
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(400, "Bulk updates require a segment ID and valid teacher action") from exc
+
+    if not updates:
+        return {"status": "updated", "segments_updated": 0}
+    result = await db.execute(
+        select(Segment).where(Segment.video_id == video_id, Segment.id.in_({item[0] for item in updates}))
+    )
+    segments = {segment.id: segment for segment in result.scalars()}
     updated = 0
-    for upd in request.updates:
-        segment = await db.get(Segment, upd["segment_id"])
-        if segment and str(segment.video_id) == video_id:
-            segment.teacher_action = SegmentAction(upd["teacher_action"])
-            segment.teacher_note = upd.get("teacher_note")
-            segment.is_teacher_modified = True
+    changed = False
+    for segment_id, teacher_action, teacher_note in updates:
+        segment = segments.get(segment_id)
+        if segment is not None:
+            changed |= _set_segment_override(segment, teacher_action, teacher_note, True)
             updated += 1
 
+    if changed:
+        await _reset_segment_approval(db, video_id)
     await db.commit()
     return {"status": "updated", "segments_updated": updated}
+
+
+@router.put("/videos/{video_id}/segments/{segment_id}", tags=["Review"])
+async def update_segment(
+    video_id: uuid.UUID,
+    segment_id: uuid.UUID,
+    update: SegmentUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Teacher overrides a segment's action."""
+    result = await db.execute(select(Segment).where(Segment.id == segment_id, Segment.video_id == video_id))
+    segment = result.scalar_one_or_none()
+    if segment is None:
+        raise HTTPException(404, "Segment not found")
+
+    modified = update.is_teacher_modified if update.is_teacher_modified is not None else update.teacher_action is not None
+    if _set_segment_override(segment, update.teacher_action, update.teacher_note, modified):
+        await _reset_segment_approval(db, video_id)
+    await db.commit()
+    return {"status": "updated", "segment_id": str(segment_id)}
+
+
+def _set_segment_override(segment: Segment, action: SegmentAction | None, note: str | None, modified: bool) -> bool:
+    previous = (segment.teacher_action, segment.teacher_note, segment.is_teacher_modified)
+    segment.teacher_action = action
+    segment.teacher_note = note
+    segment.is_teacher_modified = modified
+    return previous != (action, note, modified)
+
+
+async def _reset_segment_approval(db: AsyncSession, video_id: uuid.UUID) -> None:
+    await db.execute(
+        sql_update(EditPlan).where(EditPlan.video_id == video_id).values(is_approved=False, approved_at=None)
+    )
 
 
 # ═══════════════════════════════════════════
@@ -1065,22 +1134,22 @@ async def update_workflow_progress(
 async def get_semantic_render_plan(video_id: str, db: AsyncSession = Depends(get_db)):
     """Return the shared preview/export render plan for a reviewed lecture."""
     video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db)
-    render_plan = build_semantic_render_plan(
+    return build_semantic_render_plan(
         video=video,
         plan=plan,
         segments=segments,
         transcript=transcript,
         assets=assets,
     )
-    plan.plan_json = with_semantic_render_plan(plan.plan_json, render_plan)
-    await db.commit()
-    return render_plan
 
 
 @router.post("/videos/{video_id}/render-plan/regenerate", tags=["Edit Plan"])
 async def regenerate_semantic_render_plan(video_id: str, db: AsyncSession = Depends(get_db)):
     """Regenerate and persist the semantic render plan after teacher changes."""
     video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db)
+    original_plan_id = plan.id
+    original_revision = plan.updated_at
+    original_payload = deepcopy(plan.plan_json)
     render_plan = build_semantic_render_plan(
         video=video,
         plan=plan,
@@ -1088,26 +1157,69 @@ async def regenerate_semantic_render_plan(video_id: str, db: AsyncSession = Depe
         transcript=transcript,
         assets=assets,
     )
-    plan.plan_json = with_semantic_render_plan(plan.plan_json, render_plan)
+    statement = select(EditPlan).where(EditPlan.video_id == video_id)
+    if settings.is_native_desktop:
+        from desktop_native.agent_transactions import fresh_read
+
+        result = await fresh_read(db, statement)
+    else:
+        result = await db.execute(statement.with_for_update().execution_options(populate_existing=True))
+    current = result.scalar_one_or_none()
+    if (current is None or current.id != original_plan_id or current.updated_at != original_revision
+            or current.plan_json != original_payload):
+        raise HTTPException(409, "The edit plan changed during regeneration. Reload the plan and try again.")
+    current.plan_json = with_semantic_render_plan(current.plan_json, render_plan)
     await db.commit()
     return render_plan
 
 
 @router.get("/videos/{video_id}/render-plan/slides/{slide_id}", tags=["Edit Plan"])
+@router.head("/videos/{video_id}/render-plan/slides/{slide_id}", include_in_schema=False)
 async def get_semantic_render_slide(video_id: str, slide_id: str, db: AsyncSession = Depends(get_db)):
     """Serve the exact extracted PDF/PPTX page used by preview and export."""
-    _video, plan, _segments, _transcript, _assets = await _load_render_plan_context(video_id, db)
-    payload = normalize_plan_payload(plan.plan_json)
-    render_plan = payload.get("render_plan") if isinstance(payload.get("render_plan"), dict) else {}
-    slide = next(
-        (item for item in render_plan.get("slides", []) if isinstance(item, dict) and str(item.get("id")) == slide_id),
-        None,
+    result = await db.execute(
+        select(Video.id, Video.project_id, EditPlan.plan_json).join(EditPlan, EditPlan.video_id == Video.id)
+        .where(Video.id == video_id)
     )
-    path = os.path.realpath(str((slide or {}).get("image_path") or ""))
-    storage_root = os.path.realpath(settings.VIDEO_STORAGE_PATH)
-    if not path or not path.startswith(storage_root + os.sep) or not os.path.isfile(path):
+    video = result.one_or_none()
+    await db.rollback()
+    if video is None:
         raise HTTPException(404, "Rendered slide page not found")
-    return FileResponse(path, media_type="image/png", filename=os.path.basename(path))
+    payload = video.plan_json
+    render_plan = payload.get("render_plan") if isinstance(payload, dict) else None
+    slides = render_plan.get("slides") if isinstance(render_plan, dict) else None
+    slide = next(
+        (item for item in slides if isinstance(item, dict) and str(item.get("id")) == slide_id),
+        None,
+    ) if isinstance(slides, list) else None
+    path = await asyncio.to_thread(_stored_slide_png, (slide or {}).get("image_path"))
+    if path is None and video.project_id is not None:
+        result = await db.execute(
+            select(ProjectAsset.id, ProjectAsset.role, ProjectAsset.original_filename, ProjectAsset.metadata_json)
+            .where(ProjectAsset.project_id == video.project_id)
+            .order_by(ProjectAsset.created_at, ProjectAsset.id)
+        )
+        assets = result.all()
+        await db.rollback()
+        value = await asyncio.to_thread(semantic_slide_image_path, video, assets, slide_id)
+        path = await asyncio.to_thread(_stored_slide_png, value)
+    if path is None:
+        raise HTTPException(404, "Rendered slide page not found")
+    return DisconnectAwareFileResponse(path, media_type="image/png", filename=path.name, content_disposition_type="inline")
+
+
+def _stored_slide_png(value: object) -> Path | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        storage_root = Path(settings.VIDEO_STORAGE_PATH).resolve(strict=True)
+        path = Path(value).resolve(strict=True)
+        if not path.is_relative_to(storage_root) or path.suffix.lower() != ".png" or not path.is_file():
+            return None
+        with path.open("rb") as image:
+            return path if image.read(8) == b"\x89PNG\r\n\x1a\n" else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 @router.put("/videos/{video_id}/plan/captions", response_model=EditPlanResponse, tags=["Edit Plan"])
@@ -1494,6 +1606,7 @@ async def _load_render_plan_context(
     if video.project_id:
         asset_result = await db.execute(
             select(ProjectAsset).where(ProjectAsset.project_id == video.project_id)
+            .order_by(ProjectAsset.created_at, ProjectAsset.id)
         )
         assets = list(asset_result.scalars().all())
 
@@ -1563,6 +1676,7 @@ async def get_chapters(video_id: str, db: AsyncSession = Depends(get_db)):
             video.project.assets if video.project else []
         ),
         project_type=video.project.project_type if video.project else None,
+        existing_chapters=normalize_plan_payload(video.edit_plan.plan_json)["chapters"] if video.edit_plan else [],
     )
     if video.edit_plan:
         video.edit_plan.plan_json = update_sections_payload(video.edit_plan.plan_json, analysis)
@@ -1650,6 +1764,7 @@ async def download_section_clip_manifest(video_id: str):
 
 
 @router.get("/videos/{video_id}/section-clips/{clip_index}/download", tags=["Export"])
+@router.head("/videos/{video_id}/section-clips/{clip_index}/download", include_in_schema=False)
 async def download_section_clip(video_id: str, clip_index: int):
     """Download one exported section/subtopic clip."""
     manifest_path = os.path.join(settings.VIDEO_STORAGE_PATH, f"{video_id}_section_clips_manifest.json")
@@ -1660,9 +1775,7 @@ async def download_section_clip(video_id: str, clip_index: int):
     clip = next((item for item in manifest.get("clips", []) if item.get("clip_index") == clip_index), None)
     if not clip or not os.path.exists(clip.get("path", "")):
         raise HTTPException(404, "Section clip file is not available")
-    from fastapi.responses import FileResponse
-
-    return FileResponse(path=clip["path"], media_type="video/mp4", filename=clip["filename"])
+    return DisconnectAwareFileResponse(path=clip["path"], media_type="video/mp4", filename=clip["filename"])
 
 
 async def _load_video_for_chapter_analysis(video_id: str, db: AsyncSession) -> Video:
@@ -1701,6 +1814,7 @@ async def _chapter_analysis_for_video(video: Video) -> dict:
             video.project.assets if video.project else []
         ),
         project_type=video.project.project_type if video.project else None,
+        existing_chapters=normalize_plan_payload(video.edit_plan.plan_json)["chapters"] if video.edit_plan else [],
     )
     return analysis
 
@@ -1960,17 +2074,18 @@ async def update_domain_terms(
 # ═══════════════════════════════════════════
 
 @router.get("/videos/{video_id}/stream", tags=["Videos"])
+@router.head("/videos/{video_id}/stream", include_in_schema=False)
 async def stream_original_video(video_id: str, db: AsyncSession = Depends(get_db)):
     """Stream the original uploaded video (for the review editor's video player)."""
-    from fastapi.responses import FileResponse
-
-    video = await db.get(Video, video_id)
-    if not video:
+    result = await db.execute(select(Video.file_path, Video.original_filename).where(Video.id == video_id))
+    video = result.one_or_none()
+    await db.rollback()
+    if video is None:
         raise HTTPException(404, "Video not found")
-    if not video.file_path or not os.path.exists(video.file_path):
+    if not video.file_path or not await asyncio.to_thread(os.path.isfile, video.file_path):
         raise HTTPException(404, "Original video file not found")
 
-    return FileResponse(
+    return DisconnectAwareFileResponse(
         path=video.file_path,
         media_type="video/mp4",
         filename=video.original_filename,
@@ -1978,12 +2093,15 @@ async def stream_original_video(video_id: str, db: AsyncSession = Depends(get_db
 
 
 @router.get("/videos/{video_id}/download", tags=["Videos"])
+@router.head("/videos/{video_id}/download", include_in_schema=False)
 async def download_rendered_video(video_id: str, db: AsyncSession = Depends(get_db)):
     """Get download path for the rendered video or audio-only export."""
-    from fastapi.responses import FileResponse
-
-    video = await db.get(Video, video_id)
-    if not video:
+    result = await db.execute(
+        select(Video.status, Video.processed_video_path, Video.original_filename).where(Video.id == video_id)
+    )
+    video = result.one_or_none()
+    await db.rollback()
+    if video is None:
         raise HTTPException(404, "Video not found")
     if video.status == VideoStatus.RENDERING:
         raise HTTPException(409, "Rendered output is still being finalized")
@@ -2001,7 +2119,7 @@ async def download_rendered_video(video_id: str, db: AsyncSession = Depends(get_
     suffix = "_audio" if media_type.startswith("audio/") else "_edited"
     base_name = video.original_filename.rsplit(".", 1)[0]
 
-    return FileResponse(
+    return DisconnectAwareFileResponse(
         path=video.processed_video_path,
         media_type=media_type,
         filename=f"{base_name}{suffix}{extension}",
@@ -2261,8 +2379,6 @@ async def download_metrics_summary(video_id: str, db: AsyncSession = Depends(get
 @router.get("/videos/{video_id}/evidence/bundle", tags=["Export"])
 async def download_editing_evidence_bundle(video_id: str, db: AsyncSession = Depends(get_db)):
     """Download a ZIP bundle of edit-plan, caption, chapter, quality, and evidence artifacts."""
-    from fastapi.responses import FileResponse
-
     paths = await _ensure_evaluation_exports(video_id, db)
     bundle_path = os.path.join(settings.VIDEO_STORAGE_PATH, f"{video_id}_editing_evidence_bundle.zip")
     records = artifact_records(paths)
@@ -2270,7 +2386,7 @@ async def download_editing_evidence_bundle(video_id: str, db: AsyncSession = Dep
     if not bundle["available"]:
         raise HTTPException(404, "Editing evidence bundle could not be created")
 
-    return FileResponse(
+    return DisconnectAwareFileResponse(
         path=bundle_path,
         media_type="application/zip",
         filename=f"{video_id}_editing_evidence_bundle.zip",

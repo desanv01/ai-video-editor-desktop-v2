@@ -132,9 +132,14 @@ export function useSegments(videoId: string | null) {
         )
       );
     } catch (err) {
-      console.error("applySegmentOverride: API call failed", err);
-      alert(`Failed to save segment override: ${err}`);
-      throw err;
+      // A timed-out PUT may have committed. Only accept a matching read-back.
+      const persisted = await api.getSegments(videoId).catch(() => null);
+      const saved = persisted?.find(segment => segment.id === segmentId);
+      if (!saved || saved.teacher_action !== teacherAction ||
+          (saved.teacher_note || null) !== teacherNote || saved.is_teacher_modified !== isTeacherModified) {
+        throw err;
+      }
+      setSegments(previous => previous.map(segment => segment.id === segmentId ? saved : segment));
     }
   }, [videoId]);
 
@@ -178,10 +183,11 @@ export function usePlaybackSync() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const seekTo = useCallback((time: number) => {
-    if (videoRef.current) {
-      videoRef.current.currentTime = time;
-      setCurrentTime(time);
-    }
+    if (!Number.isFinite(time)) return;
+    const video = videoRef.current;
+    const target = Math.max(0, Math.min(time, video && Number.isFinite(video.duration) ? video.duration : Infinity));
+    if (video && video.readyState >= 1) video.currentTime = target;
+    setCurrentTime(target);
   }, []);
 
   const togglePlay = useCallback(async () => {

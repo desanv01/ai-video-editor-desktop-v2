@@ -369,6 +369,9 @@ export interface CleanProfile {
 }
 
 export interface CleanSummary {
+  detected_total?: number;
+  applicable_total?: number;
+  report_only_total?: number;
   suggestions_total: number;
   filler_word_count: number;
   dead_air_count: number;
@@ -412,6 +415,16 @@ export interface CleanAnalyzeResult {
 }
 
 export interface CleanApplyResult {
+  created_time_cut_count?: number;
+  created_time_cuts?: {
+    id: string;
+    start_time: number;
+    end_time: number;
+    duration: number;
+    status: "active";
+  }[];
+  applied_total?: number;
+  applied_time_saved_seconds?: number;
   schema_version: string;
   profile: CleanProfileId | string;
   summary: CleanSummary;

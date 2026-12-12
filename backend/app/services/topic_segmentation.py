@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, Iterable
 
 
@@ -37,7 +38,7 @@ PROJECT_TYPE_SECTION_PROFILES = {
     },
 }
 
-GENERIC_TOPICS = {"", "unknown", "general", "topic", "lecture", "content"}
+GENERIC_TOPICS = {"", "unknown", "general", "topic", "lecture", "content", "lecture content", "pause or filler", "delivery filler"}
 TRANSITION_CUES = (
     "next",
     "now",
@@ -104,6 +105,7 @@ def analyze_topic_sections(
     duration_seconds: float | None = None,
     structure_references: Iterable[dict[str, Any]] | None = None,
     project_type: str | None = None,
+    existing_chapters: Iterable[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Generate suggested lecture sections from transcript, visual, and teaching material cues."""
     profile = _project_type_profile(project_type)
@@ -114,29 +116,64 @@ def analyze_topic_sections(
     ]
     words = list(timeline_words or [])
     references = _normalize_structure_references(structure_references)
-    if not segment_list:
-        return {
-            "schema_version": SECTION_SCHEMA_VERSION,
-            "summary": _summary([]),
-            "sections": [],
-            "chapters": [],
-            "youtube_format": "",
-        }
-
-    boundaries = _detect_boundaries(segment_list, words, references)
-    boundaries = _enforce_project_type_duration_boundaries(segment_list, boundaries, profile)
-    sections = _build_sections(segment_list, boundaries, duration_seconds, words, references)
-    chapters = [_chapter_from_section(section) for section in sections]
+    sections = []
+    if segment_list:
+        boundaries = _detect_boundaries(segment_list, words, references)
+        boundaries = _enforce_project_type_duration_boundaries(segment_list, boundaries, profile)
+        sections = _build_sections(segment_list, boundaries, duration_seconds, words, references)
+    chapters = _build_chapters(sections, existing_chapters)
 
     return {
         "schema_version": SECTION_SCHEMA_VERSION,
-        "summary": _summary(sections, references, profile),
+        "summary": {**_summary(sections, references, profile), "chapters_total": len(chapters)},
         "sections": sections,
         "chapters": chapters,
         "youtube_format": "\n".join(
             f"{chapter['formatted']} {chapter['label']}" for chapter in chapters
         ),
     }
+
+
+def _build_chapters(
+    sections: list[dict[str, Any]], existing_chapters: Iterable[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    manual = {}
+    for entry in existing_chapters or []:
+        if not isinstance(entry, dict):
+            continue
+        source = str(entry.get("source") or "").lower()
+        if not (entry.get("manual") or entry.get("is_manual") or entry.get("teacher_modified")
+                or entry.get("planning_status") == "teacher_adjusted" or source.startswith(("manual", "teacher"))):
+            continue
+        timestamp = entry.get("timestamp")
+        if type(timestamp) not in (int, float) or not 0 <= timestamp < float("inf"):
+            continue
+        label = entry.get("label") or entry.get("title")
+        if not isinstance(label, str) or not label.strip():
+            continue
+        segment_index = next((section["segment_index"] for section in reversed(sections)
+                              if section["timestamp"] <= timestamp), 0)
+        manual[timestamp] = {"segment_index": segment_index, **entry, "label": label,
+                             "formatted": entry.get("formatted") or _format_timestamp(timestamp)}
+
+    chapters: list[dict[str, Any]] = []
+    manual_timestamps = set(manual)
+    for section in sections:
+        chapter = _chapter_from_section(section)
+        timestamp = chapter["timestamp"]
+        if timestamp in manual:
+            chapter = manual.pop(timestamp)
+        elif (chapters and _normalize_topic(chapters[-1].get("label"))
+              and _normalize_topic(chapters[-1].get("label")) == _normalize_topic(chapter["label"])
+              and not any(chapters[-1]["timestamp"] < marker <= timestamp for marker in manual)):
+            previous = chapters[-1]
+            if previous["timestamp"] not in manual_timestamps:
+                previous["duration"] = round(section["end_time"] - previous["timestamp"], 3)
+                previous["segment_count"] += chapter["segment_count"]
+                previous["keywords"] = list(dict.fromkeys([*previous.get("keywords", []), *chapter["keywords"]]))[:6]
+            continue
+        chapters.append(chapter)
+    return sorted([*chapters, *manual.values()], key=lambda chapter: chapter["timestamp"])
 
 
 def _detect_boundaries(
@@ -388,7 +425,7 @@ def _build_sections(
             "confidence": boundary["confidence"],
             "boundary_reason": boundary["reason"],
             "source_signals": boundary["signals"],
-            "label_source": "teaching_material" if structure_match else "transcript",
+            "label_source": "teaching_material" if structure_match and label == _usable_title(structure_match.get("title")) else "transcript",
             "structure_reference": structure_match,
         })
 
@@ -454,19 +491,29 @@ def _section_label(
     index: int,
     structure_match: dict[str, Any] | None = None,
 ) -> str:
-    if structure_match and structure_match.get("title"):
-        return _clean_label(structure_match["title"])
+    structure_title = _usable_title(structure_match.get("title")) if structure_match else ""
+    if structure_title and not structure_match.get("repeated_title"):
+        return structure_title
 
-    topic_counts: dict[str, int] = {}
+    topic_counts: Counter[str] = Counter()
+    topic_labels = {}
     for segment in section_segments:
-        topic = _normalize_topic(getattr(segment, "topic_label", None))
+        label = _usable_title(getattr(segment, "topic_label", None))
+        topic = _normalize_topic(label)
         if topic:
-            label = _clean_label(getattr(segment, "topic_label", "") or "")
-            topic_counts[label] = topic_counts.get(label, 0) + 1
+            topic_counts[topic] += 1
+            topic_labels.setdefault(topic, label)
 
     if topic_counts:
-        return max(topic_counts.items(), key=lambda item: (item[1], len(item[0])))[0]
+        return topic_labels[topic_counts.most_common(1)[0][0]]
+    if structure_title:
+        return structure_title
     if keywords:
+        for segment in section_segments:
+            tokens = re.findall(r"[\w'-]+", str(getattr(segment, "text", "") or ""), re.UNICODE)
+            for first, second in zip(tokens, tokens[1:]):
+                if first.casefold() in keywords and second.casefold() in keywords and first.casefold() != second.casefold():
+                    return f"{first.capitalize()} {second}"
         return " ".join(word.capitalize() for word in keywords[:3])
     return f"Section {index}"
 
@@ -578,6 +625,10 @@ def _normalize_structure_references(
             if normalized:
                 items.append(normalized)
         if items:
+            title_counts = Counter(_normalize_topic(item["title"]) for item in items)
+            for item in items:
+                title_key = _normalize_topic(item["title"])
+                item["repeated_title"] = bool(title_key and title_counts[title_key] > 1)
             references.append({
                 "asset_id": reference.get("asset_id"),
                 "source_filename": reference.get("source_filename") or reference.get("filename"),
@@ -687,6 +738,7 @@ def _best_structure_match(
         "document_format": best.get("document_format"),
         "index": best.get("index"),
         "title": best.get("title"),
+        "repeated_title": best.get("repeated_title", False),
         "confidence": round(min(0.98, best_score), 3),
     }
 
@@ -730,15 +782,7 @@ def _structure_title_changed(
         return False
     if not previous:
         return True
-    return (
-        current.get("asset_id"),
-        current.get("index"),
-        _normalize_topic(current.get("title")),
-    ) != (
-        previous.get("asset_id"),
-        previous.get("index"),
-        _normalize_topic(previous.get("title")),
-    )
+    return _normalize_topic(current.get("title")) != _normalize_topic(previous.get("title"))
 
 
 def _has_transition_cue(text: str) -> bool:
@@ -747,8 +791,19 @@ def _has_transition_cue(text: str) -> bool:
 
 
 def _normalize_topic(value: Any) -> str:
-    topic = _clean_label(value).lower()
+    topic = _usable_title(value).casefold().strip(" .,:;!?–—-")
     return "" if topic in GENERIC_TOPICS else topic
+
+
+def _usable_title(value: Any) -> str:
+    title = " ".join(str(value or "").split()).strip(" •\t")
+    title = re.sub(r"^(?:page|slide)\s+\d+\s*[:.\-–—]\s*", "", title, flags=re.IGNORECASE)
+    repetition = re.fullmatch(r"(.+?)(?:\s+\1)+", title, flags=re.IGNORECASE)
+    if repetition:
+        title = repetition.group(1)
+    if not re.search(r"[^\W\d_]", title) or len(title.split()) > 12 or title.endswith(("...", "…")):
+        return ""
+    return _clean_label(title)
 
 
 def _clean_label(value: Any) -> str:

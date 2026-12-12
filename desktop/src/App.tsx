@@ -184,6 +184,7 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
   };
 
   const handleBackToDashboard = () => {
+    if (view === "review" && !window.dispatchEvent(new Event("aivora:before-leave-editor", { cancelable: true }))) return;
     setVideoId(null);
     setVideoFilename("");
     setSelectedVideo(null);

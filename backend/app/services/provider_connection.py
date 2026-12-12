@@ -1,5 +1,6 @@
 """Explicit tests of the cloud connections configured for Desktop Settings."""
 
+import json
 from urllib.parse import urlsplit
 
 import httpx
@@ -9,6 +10,9 @@ PROVIDER_CARD_ROUTES = {
     "mistral": "voxtral",
     "openai": "openai-embeddings",
     "deepseek": "deepseek-v4-flash",
+    "deepseek-flash": "deepseek-v4-flash",
+    "deepseek-chat": "deepseek-v4-flash",
+    "deepseek-reasoner": "deepseek-v4-flash",
     "alibaba": "qwen-3.7-plus",
 }
 
@@ -42,9 +46,17 @@ async def check_cloud_connection(settings, family: str, model: str | None) -> di
         async with httpx.AsyncClient(timeout=12.0, follow_redirects=False) as client:
             headers = {"Authorization": f"Bearer {key}"}
             if chat:
-                response = await client.post(base.rstrip("/") + "/chat/completions", headers=headers, json={
+                body = {
                     "model": model, "messages": [{"role": "user", "content": "Reply OK."}], "max_tokens": 16,
-                })
+                }
+                if family == "deepseek":
+                    body.update({
+                        "messages": [{"role": "user", "content": 'Return only this JSON object: {"ok": true}'}],
+                        "max_tokens": 64,
+                        "response_format": {"type": "json_object"},
+                        "thinking": {"type": "disabled"},
+                    })
+                response = await client.post(base.rstrip("/") + "/chat/completions", headers=headers, json=body)
             else:
                 response = await client.get(base.rstrip("/") + "/models", headers=headers)
     except httpx.RequestError:
@@ -66,6 +78,16 @@ async def check_cloud_connection(settings, family: str, model: str | None) -> di
         entries = None
     if not isinstance(entries, list) or (chat and not entries):
         return result("unexpected_response", "The provider returned an unexpected response.")
+    if family == "deepseek":
+        first = entries[0] if isinstance(entries[0], dict) else {}
+        message = first.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        try:
+            confirmation = json.loads(content)
+        except (TypeError, ValueError, RecursionError):
+            confirmation = None
+        if first.get("finish_reason") != "stop" or not isinstance(confirmation, dict) or confirmation.get("ok") is not True:
+            return result("unexpected_response", "DeepSeek returned an incomplete or invalid JSON response.")
     if not chat and model and not any(
         isinstance(item, dict) and (item.get("id") == model or model in (item.get("aliases") or []))
         for item in entries

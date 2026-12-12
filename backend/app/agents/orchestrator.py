@@ -330,13 +330,14 @@ async def run_processing_pipeline(video_id: str, db_session, *, checkpoints=None
         # ── Phase 4.5: Auto-clean — apply moderate cleaning suggestions ──
         try:
             from services.clean_tools import apply_clean_suggestions
+            from services.transcript_timeline import build_transcript_timeline
             from db.models import EditPlan, Segment, Transcript
             from sqlalchemy import select
 
             if native:
                 clean_result = await _run_native_auto_clean(video_id, db_session, apply_clean_suggestions)
                 if clean_result is not None:
-                    logger.info(f"Auto-clean applied: {clean_result.get('summary', {})}")
+                    logger.info("Auto-clean saved %d decisions", clean_result.get("applied_total", 0))
             else:
                 # Reload segments created/updated by Agents 2–4
                 seg_result = await db_session.execute(
@@ -356,7 +357,10 @@ async def run_processing_pipeline(video_id: str, db_session, *, checkpoints=None
                 transcript = transcript_result.scalar_one_or_none()
 
                 if plan and segments:
-                    timeline_words = (transcript.words_json or []) if transcript else None
+                    timeline_words = build_transcript_timeline(
+                        video_id=video_id, transcript=transcript, review_segments=segments,
+                        duration_seconds=plan.original_duration,
+                    )["words"] if transcript else None
 
                     # Run apply_clean_suggestions in a thread since it's synchronous
                     clean_result = await asyncio.to_thread(
@@ -368,7 +372,7 @@ async def run_processing_pipeline(video_id: str, db_session, *, checkpoints=None
                         suggestion_ids=None,
                         suggestion_types=None,
                     )
-                    logger.info(f"Auto-clean applied: {clean_result.get('summary', {})}")
+                    logger.info("Auto-clean saved %d decisions", clean_result.get("applied_total", 0))
                     await db_session.flush()
 
         except StaleEditPlanningError:
@@ -609,6 +613,7 @@ async def _run_embed_transcript(video_id: str, db_session) -> dict:
 async def _run_native_auto_clean(video_id, db_session, apply_clean_suggestions):
     from sqlalchemy import select
     from db.models import EditPlan, Segment, Transcript
+    from services.transcript_timeline import build_transcript_timeline
 
     try:
         segment_fields = tuple(column.key for column in Segment.__table__.columns)
@@ -617,18 +622,23 @@ async def _run_native_auto_clean(video_id, db_session, apply_clean_suggestions):
         transcript = (await db_session.execute(select(Transcript).where(Transcript.video_id == video_id))).scalar_one_or_none()
         original_segments = [snapshot(row, segment_fields) for row in segments]
         original_plan = snapshot(plan, plan_fields) if plan else None
-        transcript_id = transcript.id if transcript else None
-        original_words = deepcopy(transcript.words_json) if transcript else None
+        original_transcript = snapshot(
+            transcript, ("id", "words_json", "segments_json", "full_text", "language", "asr_provider"),
+        ) if transcript else None
         await commit_native(db_session)
         if not original_plan or not original_segments:
             _clear_native_plan_guard(db_session, video_id)
             return None
         candidate_plan = deepcopy(original_plan)
         candidate_segments = deepcopy(original_segments)
+        timeline_words = build_transcript_timeline(
+            video_id=video_id, transcript=original_transcript, review_segments=candidate_segments,
+            duration_seconds=candidate_plan.original_duration,
+        )["words"] if original_transcript else None
         clean_result = await asyncio.to_thread(
             apply_clean_suggestions,
             plan=candidate_plan, segments=candidate_segments,
-            timeline_words=deepcopy(original_words or []) if transcript_id else None,
+            timeline_words=timeline_words,
             profile_id="conservative", suggestion_ids=None, suggestion_types=None,
         )
         # One fresh_read reserves the writer; all further checks share its transaction.
@@ -644,8 +654,10 @@ async def _run_native_auto_clean(video_id, db_session, apply_clean_suggestions):
             not matches(current_plan, original_plan, plan_fields)
             or len(current_segments) != len(original_segments)
             or any(not matches(row, saved, segment_fields) for row, saved in zip(current_segments, original_segments))
-            or (current_transcript.id if current_transcript else None) != transcript_id
-            or (current_transcript.words_json if current_transcript else None) != original_words
+            or (current_transcript is None) != (original_transcript is None)
+            or (original_transcript is not None and not matches(
+                current_transcript, original_transcript, ("id", "words_json", "segments_json"),
+            ))
         ):
             await db_session.rollback()
             raise StaleEditPlanningError("Teacher review or clean inputs changed; computed auto-clean was not applied.")

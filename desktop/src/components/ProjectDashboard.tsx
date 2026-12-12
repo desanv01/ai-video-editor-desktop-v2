@@ -85,40 +85,56 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
     metadata: { dashboard_created: true },
   });
 
+  const dashboardVersion = useRef(0);
   const loadDashboard = useCallback(async () => {
+    const version = ++dashboardVersion.current;
+    const timer = window.setTimeout(() => {
+      if (version !== dashboardVersion.current) return;
+      ++dashboardVersion.current;
+      setLoading(false);
+      setError("Projects took too long to load. Refresh to try again.");
+    }, 12000);
     setLoading(true);
     setError(null);
     try {
-      const [projectList, videoList, readiness] = await Promise.all([
-        api.listProjects(),
-        api.listVideos(),
-        api.getProductReadiness(),
-      ]);
+      // Auxiliary health and job checks must never hold the project list open.
+      void api.getProductReadiness().then(readiness => {
+        if (version === dashboardVersion.current) setSystemReadiness(readiness);
+      }).catch(() => {
+        if (version === dashboardVersion.current) setSystemReadiness(null);
+      });
+      const [projectList, videoList] = await Promise.all([api.listProjects(), api.listVideos()]);
+      if (version !== dashboardVersion.current) return;
+      window.clearTimeout(timer);
+      setLoading(false);
       setProjects(projectList);
       setVideos(videoList);
-      setSystemReadiness(readiness);
-      const statuses = await Promise.all(
-        videoList
-          .filter(video => BUSY_VIDEO_STATUSES.has(video.status))
-          .map(async video => {
-            try {
-              const status = await api.getProcessingStatus(video.id);
-              return [video.id, status.progress_percent] as const;
-            } catch {
-              return null;
+      const jobs = videoList.filter(video => BUSY_VIDEO_STATUSES.has(video.status) || video.status === "failed");
+      for (let index = 0; index < jobs.length && version === dashboardVersion.current; index += 3) {
+        await Promise.all(jobs.slice(index, index + 3).map(async video => {
+          try {
+            const status = await api.getProcessingStatus(video.id);
+            if (version !== dashboardVersion.current) return;
+            if (status.job?.state === "cancelled") {
+              setVideos(previous => previous.map(item => item.id === video.id ? { ...item, workflow_state: "cancelled" } : item));
             }
-          }),
-      );
-      setVideoProgress(Object.fromEntries(statuses.filter((item): item is readonly [string, number] => Boolean(item))));
+            setVideoProgress(previous => ({ ...previous, [video.id]: status.progress_percent }));
+          } catch {
+            // The project remains usable if its background status cannot be refreshed.
+          }
+        }));
+      }
     } catch (err) {
-      setError(api.friendlyErrorMessage(err));
+      if (version === dashboardVersion.current) setError(api.friendlyErrorMessage(err));
     } finally {
-      setLoading(false);
+      window.clearTimeout(timer);
+      if (version === dashboardVersion.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadDashboard();
+    return () => { ++dashboardVersion.current; };
   }, [loadDashboard]);
 
   useEffect(() => () => {
@@ -182,6 +198,10 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
       return;
     }
 
+    if (linkedVideo.workflow_state === "cancelled") {
+      onContinue({ project, video: linkedVideo, nextView: "processing" });
+      return;
+    }
     if (linkedVideo.status === "failed") {
       setError(null);
       try {
@@ -348,6 +368,8 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
                 <Loader2 className="mr-2 h-4 w-4 animate-spin text-accent" />
                 Loading projects
               </div>
+            ) : error && projects.length === 0 ? (
+              <button type="button" className="m-6 text-sm text-accent underline" onClick={() => void loadDashboard()}>Retry loading projects</button>
             ) : filteredProjects.length === 0 ? (
               <EmptyProjectState hasQuery={Boolean(query.trim())} />
             ) : (
@@ -522,10 +544,11 @@ function ProjectRow({
   progress?: number;
   busy: boolean;
 }) {
-  const actionLabel = getContinueLabel(project, video);
-  const detail = video ? `${video.original_filename} / ${formatVideoStatus(video.status)}` : "Workspace setup";
+  const cancelled = video?.workflow_state === "cancelled";
+  const actionLabel = cancelled ? "View cancellation" : getContinueLabel(project, video);
+  const detail = video ? `${video.original_filename} / ${cancelled ? "Cancelled" : formatVideoStatus(video.status)}` : "Workspace setup";
   const displayStatus = effectiveProjectStatus(project, video);
-  const workflowState = legacyToWorkflowState(project, video);
+  const workflowState = cancelled ? "cancelled" : legacyToWorkflowState(project, video);
   const progressValue = workflowProgress(video, progress);
 
   return (
@@ -564,7 +587,7 @@ function ProjectRow({
       </button>
 
       <div>
-        <ProjectStatusPill status={displayStatus} />
+        {cancelled ? <span className="rounded border border-surface-border px-2 py-1 text-xs text-gray-300">Cancelled</span> : <ProjectStatusPill status={displayStatus} />}
       </div>
 
       <div className="min-w-0 text-xs">

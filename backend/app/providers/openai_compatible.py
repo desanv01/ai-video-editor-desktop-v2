@@ -1,5 +1,7 @@
 """OpenAI-compatible provider adapters."""
 
+import logging
+import time
 from typing import Optional
 
 from providers.interfaces import (
@@ -14,7 +16,10 @@ from providers.interfaces import (
     ProviderHealthStatus,
     ProviderKind,
     ProviderMetadata,
+    StructuredChatError,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAICompatibleChatProvider(ChatProvider):
@@ -71,6 +76,7 @@ class OpenAICompatibleChatProvider(ChatProvider):
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
         model = request.model or self._default_model
+        structured = (request.response_format or {}).get("type") == "json_object"
         kwargs = {
             "model": model,
             "messages": request.messages,
@@ -79,13 +85,58 @@ class OpenAICompatibleChatProvider(ChatProvider):
         }
         if request.response_format:
             kwargs["response_format"] = request.response_format
+        if structured and self.metadata.provider_name == "deepseek":
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
 
-        response = await self._get_client().chat.completions.create(**kwargs)
+        started = time.monotonic()
+        try:
+            response = await self._get_client().chat.completions.create(**kwargs)
+        except Exception as exc:
+            if not structured:
+                raise
+            status = getattr(exc, "status_code", None)
+            logger.warning(
+                "Structured chat provider=%s outcome=provider_error http_status=%s elapsed_ms=%d",
+                self.metadata.provider_name,
+                status if type(status) is int and 100 <= status <= 599 else None,
+                (time.monotonic() - started) * 1000,
+            )
+            raise StructuredChatError("provider_error") from None
+
+        if not structured:
+            return ChatResponse(
+                text=response.choices[0].message.content or "",
+                provider_id=self.metadata.provider_id,
+                model=model,
+                raw=response,
+            )
+
+        choices = getattr(response, "choices", None)
+        choice = choices[0] if choices else None
+        finish = getattr(choice, "finish_reason", None)
+        content = getattr(getattr(choice, "message", None), "content", None)
+        if finish == "length":
+            outcome = "length"
+        elif choice is None or finish not in (None, "stop"):
+            outcome = "invalid_completion"
+        elif content is None or (isinstance(content, str) and not content.strip()):
+            outcome = "blank"
+        elif not isinstance(content, str):
+            outcome = "invalid_completion"
+        else:
+            outcome = "received"
+        logger.info(
+            "Structured chat provider=%s outcome=%s content_chars=%d elapsed_ms=%d",
+            self.metadata.provider_name, outcome,
+            len(content) if isinstance(content, str) else 0,
+            (time.monotonic() - started) * 1000,
+        )
+        if outcome != "received":
+            raise StructuredChatError(outcome)
         return ChatResponse(
-            text=response.choices[0].message.content or "",
+            text=content,
             provider_id=self.metadata.provider_id,
             model=model,
-            raw=response,
         )
 
 

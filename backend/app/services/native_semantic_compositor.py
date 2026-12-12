@@ -589,25 +589,30 @@ def _build_bounded_audio_command(
     audio_bitrate: str | None,
 ) -> list[str]:
     """Assemble all source ranges and encode AAC once to avoid per-scene priming."""
+    sample_rate = 48000
+    sample_clock = f"asettb=1/{sample_rate},asetpts=N"
     command = [ffmpeg_binary(), "-hide_banner", "-nostdin", "-y"]
     filters: list[str] = []
     concat_inputs: list[str] = []
     for index, scene in enumerate(scenes):
         duration = float(scene["duration_seconds"])
+        samples = round(duration * sample_rate)
         source_start = float(scene.get("source_start_time") or 0.0)
         command.extend([
             "-ss", f"{source_start:.3f}", "-t", f"{duration:.3f}", "-i", source_video_path,
         ])
         filters.append(
-            f"[{index}:a:0]atrim=duration={duration:.3f},asetpts=PTS-STARTPTS,"
-            f"aresample=48000,aformat=channel_layouts=stereo[a{index}]"
+            f"[{index}:a:0]aresample={sample_rate},aformat=channel_layouts=stereo,"
+            f"{sample_clock},apad=whole_len={samples},atrim=end_sample={samples}[a{index}]"
         )
         concat_inputs.append(f"[a{index}]")
-    filters.append(f"{''.join(concat_inputs)}concat=n={len(scenes)}:v=0:a=1[a]")
+    # Concat uses its own time base. Count samples again before AAC encoding
+    # so every packet advances from the previous one, including across joins.
+    filters.append(f"{''.join(concat_inputs)}concat=n={len(scenes)}:v=0:a=1,{sample_clock}[a]")
     command.extend([
         "-filter_complex", ";".join(filters), "-map", "[a]", "-vn",
         "-c:a", "aac", "-b:a", FFmpegService._normalize_audio_bitrate(audio_bitrate),
-        "-ar", "48000", "-ac", "2", "-movflags", "+faststart",
+        "-ar", str(sample_rate), "-ac", "2", "-movflags", "+faststart",
         "-progress", "pipe:2", output_path,
     ])
     return command

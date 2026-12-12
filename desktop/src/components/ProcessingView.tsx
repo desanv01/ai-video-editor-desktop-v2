@@ -36,16 +36,20 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
   const [actionError, setActionError] = useState("");
   const [now, setNow] = useState(Date.now);
   const job = status?.job;
-  const isFailed = status?.status === "failed";
-  const isReady = status?.status === "awaiting_review" || status?.status === "completed";
-  const running = !isFailed && !isReady;
-  const cancelling = running && (cancelSent || job?.state === "cancel_requested" || action === "cancel");
   const interrupted = job?.state === "interrupted";
-  const cancelled = job?.state === "cancelled";
+  const cancelled = job?.state === "cancelled" || status?.workflow_state === "cancelled";
+  const isFailed = status?.status === "failed" && !cancelled && !interrupted;
+  const stopped = isFailed || cancelled || interrupted;
+  const isReady = status?.status === "awaiting_review" || status?.status === "completed";
+  const running = !stopped && !isReady;
+  const cancelling = running && (cancelSent || job?.state === "cancel_requested" || action === "cancel");
+
   const updated = Date.parse(status?.updated_at || job?.updated_at || "");
   const age = Number.isFinite(updated) ? Math.max(0, Math.floor((now - updated) / 1000)) : null;
   const quiet = running && age !== null && age >= 90;
-  const active = status?.active_steps?.length ? status.active_steps : status ? [status.current_step] : [];
+  const active = running && status
+    ? (status.active_steps ?? [status.current_step]).filter(key => !status.steps_completed?.includes(key) && !status.steps_failed?.[key])
+    : [];
   const title = isReady ? "Processing complete"
     : interrupted ? "Processing was interrupted" : cancelled ? "Processing cancelled"
     : isFailed ? "Processing failed" : cancelling ? "Stopping processing"
@@ -92,6 +96,20 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
     timing.planning_edits?.summary,
   ].filter(Boolean) as Record<string, unknown>[];
 
+  const qualityNotes = STEP_ORDER.flatMap(({ key, label }) => {
+    const summary = timing[key]?.summary;
+    if (!summary) return [];
+    const fallback = Number(summary.fallback_segments);
+    const failed = Number(summary.batches_failed);
+    const flags = [
+      fallback > 0 && `${fallback} segment${fallback === 1 ? "" : "s"} used local rules`,
+      failed > 0 && `${failed} batch${failed === 1 ? "" : "es"} failed`,
+      (summary.degraded_reason || summary.planning_status === "degraded") && "fallback results need review",
+      summary.skip_reason && "skipped",
+    ].filter(Boolean);
+    return flags.length ? [`${label} · ${flags.join(", ")}`] : [];
+  });
+  const reviewNotes = [...new Set([...(status?.warnings ?? []), ...qualityNotes])];
   const controls = "min-h-11 rounded-md border border-surface-border px-4 py-2 text-sm text-gray-200 hover:border-accent disabled:opacity-50";
   return (
     <div className="h-full min-w-0 overflow-y-auto bg-surface p-4 text-gray-100 lg:p-6">
@@ -99,12 +117,13 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
         <header className="space-y-2" role="status">
           <h2 className="flex items-center gap-3 text-xl font-semibold">
             {isReady ? <CheckCircle2 aria-hidden className="text-emerald-400" />
+              : cancelled || interrupted ? <Clock aria-hidden className="text-gray-300" />
               : isFailed ? <XCircle aria-hidden className="text-red-400" />
               : quiet || error || cancelling ? <Clock aria-hidden className="text-amber-300" />
               : <Loader2 aria-hidden className="animate-spin text-accent motion-reduce:animate-none" />}
             {title}
           </h2>
-          {running && !error && <p className="text-sm text-gray-300">{activeLabel || "Preparing analysis"}</p>}
+          {running && !error && <p className="text-sm text-gray-300">{cancelling ? "Waiting for the current operation to stop" : activeLabel || "Waiting for the next stage"}</p>}
           {quiet && !error && <p className="text-sm text-amber-200">No recent progress reported. The engine may still be working.</p>}
           {error && <p className="text-sm text-amber-200">{error} Checking again automatically.</p>}
         </header>
@@ -124,6 +143,7 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
             </dd></div>
           </dl>
         </section>
+        {(cancelled || interrupted) && <p role="status" className="text-sm text-gray-300">{cancelled ? "Processing stopped at your request." : "Processing stopped unexpectedly."} {job?.retryable && "Resume from verified work or restart with the same recording."}</p>}
         {isFailed && (
           <div role="alert" className="space-y-1 break-words rounded-lg border border-amber-400/30 bg-amber-500/10 p-4 text-sm text-gray-200">
             <p>{job?.error || status?.error_message ? api.friendlyErrorMessage(job?.error || status?.error_message) : "Analysis stopped before the editor was ready."}</p>
@@ -132,10 +152,13 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
           </div>
         )}
         {actionError && <p role="alert" className="text-sm text-red-300">{actionError}</p>}
-        {status?.warnings?.map((warning, index) => <p key={index} className="break-words text-sm text-amber-200">{warning}</p>)}
+        {reviewNotes.length > 0 && <section aria-label="Analysis quality" className="rounded-lg border border-amber-400/30 bg-amber-500/10 p-4 text-sm text-amber-100">
+          <h3 className="font-semibold">Results to review</h3>
+          <ul className="mt-1 list-disc space-y-1 pl-5">{reviewNotes.map(warning => <li key={warning} className="break-words">{warning}</li>)}</ul>
+        </section>}
         <div className="flex flex-wrap items-center gap-2">
           {isReady && <button type="button" onClick={onComplete} className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-semibold text-white">Open Editor <ArrowRight aria-hidden className="h-4 w-4" /></button>}
-          {isFailed && job?.retryable !== false && <>
+          {stopped && job?.retryable !== false && <>
             <button type="button" disabled={!!action} onClick={() => void perform("retry")} className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
               <RefreshCw aria-hidden className="h-4 w-4" />{action === "retry" ? "Starting…" : cancelled || interrupted ? "Resume processing" : "Retry processing"}
             </button>
@@ -147,16 +170,16 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
         </div>
         <ol aria-label="Processing stages" className="space-y-1 text-sm">
           {STEP_ORDER.map(({ key, label }) => {
-            if ((key === "queued" || key === "extracting_audio") && !active.includes(key) && !timing[key] && !status?.steps_completed.includes(key)) return null;
+            if ((key === "queued" || key === "extracting_audio") && !active.includes(key) && !timing[key] && !status?.steps_completed?.includes(key)) return null;
             const skipReason = timing[key]?.summary?.skip_reason;
             const detail = status?.step_progress?.[key];
-            const failure = status?.steps_failed?.[key]?.error || timing[key]?.error;
-            const done = status?.steps_completed.includes(key) || (isReady && key === "awaiting_review");
+            const failure = cancelled || interrupted ? undefined : status?.steps_failed?.[key]?.error || timing[key]?.error;
+            const done = status?.steps_completed?.includes(key) || (isReady && key === "awaiting_review");
             const current = running && active.includes(key) && !failure && !done;
             const elapsed = timing[key]?.elapsed_seconds ?? status?.steps_failed?.[key]?.elapsed_seconds
               ?? detail?.elapsed_seconds ?? (current && key === status?.current_step ? status.current_step_elapsed_seconds : undefined);
             const fraction = detail?.fraction;
-            const progress = fraction != null && Number.isFinite(fraction) ? Math.max(0, Math.min(100, Math.floor(fraction * 100))) : undefined;
+            const progress = fraction != null && Number.isFinite(fraction) ? Math.max(0, Math.min(current ? 99 : 100, Math.floor(fraction * 100))) : undefined;
             const speed = detail?.processed_seconds && elapsed && elapsed > 0 ? detail.processed_seconds / elapsed : null;
             const provider = [detail?.provider, detail?.model].filter(Boolean).join(" · ");
             return (
@@ -170,7 +193,7 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <span className={done || current ? "text-gray-100" : "text-gray-400"}>{label}</span>
                     <span className="text-xs tabular-nums text-gray-300">
-                      {[current && (progress !== undefined ? `${progress}%` : "In progress"), elapsed != null && formatDuration(elapsed)].filter(Boolean).join(" · ")}
+                      {[current && (cancelling ? "Stopping" : quiet || error ? "Last reported" : progress !== undefined ? `${progress}%` : "In progress"), elapsed != null && formatDuration(elapsed)].filter(Boolean).join(" · ")}
                     </span>
                   </div>
                   {Boolean(skipReason) && <p className="text-xs text-gray-300">Skipped · {String(skipReason).replace(/_/g, " ")}</p>}

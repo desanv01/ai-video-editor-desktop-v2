@@ -156,12 +156,22 @@ def normalize_plan_payload(plan_json: Any) -> dict[str, Any]:
         payload["editorial_blocks"] = migrated_blocks
         has_authoritative_editorial_blocks = bool(migrated_blocks)
     if has_authoritative_editorial_blocks and payload["editorial_blocks"]:
-        payload["slide_cues"] = slide_cues_from_editorial_blocks(payload["editorial_blocks"])
+        blocks = payload["editorial_blocks"]
+        payload["slide_cues"] = slide_cues_from_editorial_blocks(blocks)
         payload["layout_cues"] = layout_cues_from_editorial_blocks(
-            payload["editorial_blocks"],
+            blocks,
             base_cues=payload["layout_cues"],
             duration_seconds=_payload_duration_seconds(payload),
         )
+        render_plan = _dict_value(payload.get("render_plan"))
+        if render_plan:
+            payload["render_plan"] = {
+                **render_plan,
+                **{
+                    key: _remap_render_cue_blocks(render_plan[key], blocks)
+                    for key in ("slide_cues", "layout_cues") if isinstance(render_plan.get(key), list)
+                },
+            }
     payload["polish_actions"] = normalize_polish_actions(payload.get("polish_actions", []))
     payload.setdefault("export_metadata", _default_export_metadata())
     payload["export_metadata"] = _dict_value(payload.get("export_metadata"))
@@ -171,6 +181,25 @@ def normalize_plan_payload(plan_json: Any) -> dict[str, Any]:
     payload["export_metadata"].setdefault("updated_at", None)
 
     return payload
+
+
+def _remap_render_cue_blocks(cues: list[Any], blocks: list[dict[str, Any]]) -> list[Any]:
+    result = []
+    for cue in cues:
+        if not isinstance(cue, dict) or not cue.get("editorial_block_id"):
+            result.append(cue)
+            continue
+        start = _bounded_float(cue.get("start_time"), default=0.0, minimum=0.0, maximum=float("inf"))
+        end = _bounded_float(cue.get("end_time"), default=start, minimum=start, maximum=float("inf"))
+        candidates = ((min(end, block["end_time"]) - max(start, block["start_time"]),
+                       block["id"] == cue["editorial_block_id"], block) for block in blocks)
+        overlap, _, block = max(candidates, key=lambda item: item[:2])
+        if overlap > 0:
+            cue = {**cue, "editorial_block_id": block["id"]}
+            if "planning_status" in cue:
+                cue.update(review_required=block["review_required"], planning_status=block["planning_status"])
+        result.append(cue)
+    return result
 
 
 def build_edit_plan_payload(
@@ -344,6 +373,7 @@ def update_editorial_blocks(
         "block_count": len(blocks),
         "lecturer_only_count": sum(1 for block in blocks if block.get("slide_index") is None),
         "slide_related_count": sum(1 for block in blocks if block.get("slide_index") is not None),
+        "review_required_count": sum(1 for block in blocks if block.get("review_required")),
         "last_updated_by": source,
         "updated_at": _utc_now(),
     }

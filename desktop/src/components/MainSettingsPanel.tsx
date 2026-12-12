@@ -78,8 +78,9 @@ const API_PROVIDER_OPTIONS: Partial<Record<AIProviderKind, { value: string; labe
     { value: "whisper", label: "OpenAI Whisper" },
   ],
   chat: [
-    { value: "deepseek-v4-flash", label: "DeepSeek V4 Flash" },
+    { value: "deepseek-flash", label: "DeepSeek Flash" },
     { value: "deepseek-v4-pro", label: "DeepSeek V4 Pro" },
+    { value: "deepseek-v4-flash", label: "DeepSeek V4 Flash (legacy alias)" },
   ],
   embedding: [
     { value: "openai-embeddings", label: "OpenAI Embeddings" },
@@ -377,8 +378,16 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
   );
 
   const loadPanel = async () => {
-    const session = panelSessionRef.current;
+    const session = ++panelSessionRef.current;
+    setPanelSessionLoaded(false);
     setLoading(true);
+    const timer = window.setTimeout(() => {
+      if (panelSessionRef.current !== session) return;
+      ++panelSessionRef.current;
+      setLoading(false);
+      setBackendSettings(null);
+      setError("Settings took too long to load. Refresh before saving.");
+    }, 15000);
     setError(null);
     setLoadErrors({});
     try {
@@ -414,9 +423,11 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
         export: presets.status === "rejected" ? api.friendlyErrorMessage(presets.reason) : undefined,
       });
       setApiKeyDrafts({});
+      setPanelSessionLoaded(true);
     } catch (err) {
       if (panelSessionRef.current === session) setError(api.friendlyErrorMessage(err));
     } finally {
+      window.clearTimeout(timer);
       if (panelSessionRef.current === session) setLoading(false);
     }
   };
@@ -433,13 +444,8 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
   };
 
   useEffect(() => {
-    const session = ++panelSessionRef.current;
     setPanelSessionLoaded(false);
-    if (isOpen) {
-      void loadPanel().then(() => {
-        if (panelSessionRef.current === session) setPanelSessionLoaded(true);
-      });
-    }
+    if (isOpen) void loadPanel();
     return () => { ++panelSessionRef.current; };
   }, [isOpen]);
 
@@ -613,6 +619,7 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
   };
 
   const handleSave = async () => {
+    if (saving || !canSave) return;
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -669,7 +676,7 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
 
   const ready = backendSettings && capabilities && localPaths;
   const localOnlyTab = LOCAL_ONLY_TABS.includes(activeTab);
-  const canSave = Boolean(ready || localOnlyTab);
+  const canSave = panelSessionLoaded && !loading && Boolean(ready || localOnlyTab);
   const tabError = activeTab === "providers" ? loadErrors.ai : activeTab === "appearance" || activeTab === "tours" ? undefined : loadErrors[activeTab];
 
   return (
@@ -684,6 +691,7 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
             <button
               type="button"
               onClick={loadPanel}
+              disabled={loading || saving}
               className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-gray-400 transition-colors hover:bg-surface-overlay hover:text-gray-100"
             >
               <RefreshCw className="h-3.5 w-3.5" />

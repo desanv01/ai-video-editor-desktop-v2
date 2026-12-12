@@ -72,9 +72,11 @@ async def main():
   probe_calls=[]
   async def probe_response(request):
    assert request.url.host=='api.deepseek.com' and request.headers['Authorization']=='Bearer '+OTHER
-   assert request.url.path=='/chat/completions' and json.loads(request.content)['messages']==[{'role':'user','content':'Reply OK.'}]
+   body=json.loads(request.content)
+   assert request.url.path=='/chat/completions' and body['messages']==[{'role':'user','content':'Return only this JSON object: {"ok": true}'}]
+   assert body['response_format']=={'type':'json_object'} and body['thinking']=={'type':'disabled'}
    probe_calls.append(request.url.path)
-   return httpx.Response(200,json={'choices':[{}]})
+   return httpx.Response(200,json={'choices':[{'finish_reason':'stop','message':{'content':json.dumps({'ok':True})}}]})
   async_client=httpx.AsyncClient
   with patch('services.provider_connection.httpx.AsyncClient', side_effect=lambda **kwargs:async_client(transport=httpx.MockTransport(probe_response),**kwargs)):
    missing=await client.post('/api/v1/settings/ai/test-provider',headers=auth,json={'provider_id':'openai'})

@@ -22,7 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from db.models import Video, Transcript, Segment
 from services.ffmpeg import ffmpeg_service
-from services.llm import llm_service
+from services.llm import StructuredBatchAnalysis, is_unit_score, llm_service
+from services.progress import report_activity, warn_analysis
 from providers import ProviderKind
 from config import settings
 from desktop_native.agent_transactions import commit_native, fresh_read, snapshot
@@ -201,20 +202,22 @@ async def _run_fluency_agent(video_id: str, db: AsyncSession) -> dict:
     # ── Step 3: Linguistic filler detection via LLM ──
     total_fillers = 0
     total_pause_duration = sum(p.get("duration", 0) for p in pauses)
-    batches_attempted = 0
-    batches_failed = 0
-    fallback_segments = 0
+    analysis = StructuredBatchAnalysis("segments")
+    provider = llm_service.provider_id_for_kind(ProviderKind.CHAT)
+    by_index = {seg.segment_index: seg for seg in segments}
+    positions = {seg.segment_index: pos for pos, seg in enumerate(segments)}
 
-    batch_size = 8  # Slightly smaller batches = more reliable JSON from LLM
-    for batch_start in range(0, len(segments), batch_size):
-        from services.progress import report_activity
-        report_activity(f"Checking delivery in sections {batch_start + 1}–{min(batch_start + batch_size, len(segments))} of {len(segments)}",
-                        fraction=batch_start / len(segments))
-        batch = segments[batch_start:batch_start + batch_size]
-        batches_attempted += 1
+    async def request(indices: list[int], retry: bool) -> dict:
+        verb = "Retrying" if retry else "Checking"
+        start, end = positions[indices[0]], positions[indices[-1]]
+        report_activity(
+            f"{verb} delivery in sections {start + 1}–{end + 1} of {len(segments)}",
+            fraction=start / len(segments), provider=provider, model=settings.AGENT3_MODEL,
+        )
 
         segment_texts = []
-        for seg in batch:
+        for index in indices:
+            seg = by_index[index]
             text = seg.text or ""
             # Truncate very long segments to avoid token overflow
             if len(text) > 1500:
@@ -225,56 +228,38 @@ async def _run_fluency_agent(video_id: str, db: AsyncSession) -> dict:
 
         messages = [
             {"role": "system", "content": FILLER_DETECTION_PROMPT},
-            {"role": "user", "content": "\n\n".join(segment_texts) + "\n\nReturn JSON only."}
+            {"role": "user", "content": "\n\n".join(segment_texts)
+             + f"\n\nReturn one complete JSON entry per listed segment. Match exactly these segment_index values: {indices}."},
         ]
+        return await llm_service.chat_json(messages, model=settings.AGENT3_MODEL, temperature=0.1, max_tokens=2048)
 
-        try:
-            response = await llm_service.chat_json(
-                messages,
-                model=settings.AGENT3_MODEL,
-                temperature=0.1,
-                max_tokens=2048,
-            )
-            filler_results = response.get("segments", [])
-            if not isinstance(filler_results, list):
-                raise ValueError("Invalid delivery analysis")
-            for entry in filler_results:
-                int(entry.get("filler_count", 0))
-                float(entry.get("fluency_score", 1.0))
-            logger.info(f"  Batch {batch_start//batch_size + 1}: analyzed {len(filler_results)} segments")
-        except Exception as e:
-            batches_failed += 1
-            logger.warning(f"  Batch {batch_start//batch_size + 1} failed: {e}")
-            filler_results = []
+    indices = list(by_index)
+    batch_size = 8
+    for batch_start in range(0, len(indices), batch_size):
+        await analysis.collect(indices[batch_start:batch_start + batch_size], request, _valid_fluency_entry)
 
-        # ── Step 4: Merge results ──
-        for seg in batch:
-            # Match LLM results to segment
-            filler_data = next(
-                (f for f in filler_results if f.get("segment_index") == seg.segment_index),
-                {}
-            )
-            if not filler_data:
-                filler_data = _fallback_fluency_analysis(seg)
-                fallback_segments += 1
+    summary = analysis.summary(len(segments))
+    if summary["fallback_segments"]:
+        warn_analysis("Some delivery suggestions used local rules. Review them before editing.")
+        logger.warning("Agent 3 used local fluency rules for %d sections", summary["fallback_segments"])
 
-            seg.filler_count = int(filler_data.get("filler_count", 0))
-            seg.filler_words = filler_data.get("filler_words", [])
-            seg.has_repetition = bool(filler_data.get("has_repetition", False))
-            seg.fluency_score = min(1.0, max(0.0, float(filler_data.get("fluency_score", 1.0))))
+    # ── Step 4: Merge results ──
+    for seg in segments:
+        filler_data = analysis.results.get(seg.segment_index) or _fallback_fluency_analysis(seg)
+        seg.filler_count = filler_data["filler_count"]
+        seg.filler_words = filler_data["filler_words"]
+        seg.has_repetition = filler_data["has_repetition"]
+        seg.fluency_score = float(filler_data["fluency_score"])
 
-            total_fillers += seg.filler_count
+        total_fillers += seg.filler_count
 
-            # Calculate pause duration OVERLAPPING with this segment
-            # (handles pauses that start before or end after the segment)
-            seg_pause_total = 0.0
-            for p in pauses:
-                overlap_start = max(p["start"], seg.start_time)
-                overlap_end = min(p["end"], seg.end_time)
-                overlap = max(0, overlap_end - overlap_start)
-                seg_pause_total += overlap
-
-            seg.pause_duration_total = round(seg_pause_total, 2)
+        # Count only silence overlapping the segment.
+        seg_pause_total = 0.0
+        for pause in pauses:
+            overlap_start = max(pause["start"], seg.start_time)
+            overlap_end = min(pause["end"], seg.end_time)
+            seg_pause_total += max(0, overlap_end - overlap_start)
+        seg.pause_duration_total = round(seg_pause_total, 2)
 
     if settings.is_native_desktop:
         current = await fresh_read(
@@ -315,12 +300,21 @@ async def _run_fluency_agent(video_id: str, db: AsyncSession) -> dict:
         "total_pause_duration": round(total_pause_duration, 2),
         "pauses_detected": len(pauses),
         "segments_updated": len(segments),
-        "batches_attempted": batches_attempted,
-        "batches_failed": batches_failed,
-        "fallback_segments": fallback_segments,
-        "chat_provider": llm_service.provider_id_for_kind(ProviderKind.CHAT),
+        **summary,
+        "chat_provider": provider,
         "model": settings.AGENT3_MODEL,
     }
+
+
+def _valid_fluency_entry(entry: dict) -> bool:
+    count = entry.get("filler_count")
+    words = entry.get("filler_words")
+    return (
+        type(count) is int and 0 <= count <= 1500
+        and isinstance(words, list) and all(isinstance(word, str) and word.strip() for word in words)
+        and type(entry.get("has_repetition")) is bool
+        and is_unit_score(entry.get("fluency_score"))
+    )
 
 
 def _fallback_fluency_analysis(seg: Segment) -> dict:

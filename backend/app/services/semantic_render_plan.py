@@ -89,23 +89,24 @@ def build_semantic_render_plan(
         segment = segment_by_id.get(str(playable_range.get("segment_id")))
         if not segment:
             continue
-        source_start = float(playable_range.get("source_start_time") or segment.start_time or 0.0)
-        source_end = float(playable_range.get("source_end_time") or segment.end_time or source_start)
-        output_start = float(playable_range.get("output_start_time") or 0.0)
-        output_end = float(playable_range.get("output_end_time") or output_start)
+        source_start = float(playable_range["source_start_time"])
+        source_end = float(playable_range["source_end_time"])
+        output_start = float(playable_range["output_start_time"])
+        output_end = float(playable_range["output_end_time"])
+        has_speech = playable_range.get("speech", True)
         if output_end <= output_start:
             output_end = output_start + max(0.05, source_end - source_start)
 
         boundaries = _scene_boundaries(source_start, source_end, slide_cues, cues)
         for part_start, part_end in zip(boundaries, boundaries[1:]):
-            if part_end - part_start < 0.05:
+            if round(part_end - part_start, 3) < 0.05:
                 continue
             scene_index += 1
             ratio_start = (part_start - source_start) / max(0.001, source_end - source_start)
             ratio_end = (part_end - source_start) / max(0.001, source_end - source_start)
             part_output_start = output_start + ((output_end - output_start) * ratio_start)
             part_output_end = output_start + ((output_end - output_start) * ratio_end)
-            text = _text_for_source_range(segment, transcript, part_start, part_end)
+            text = _text_for_source_range(segment, transcript, part_start, part_end) if has_speech else ""
             slide_cue = _slide_cue_at(slide_cues, part_start)
             card = _card_for_slide_cue(cards, slide_cue)
             card_id = card.id if card else ""
@@ -128,7 +129,7 @@ def build_semantic_render_plan(
             )
             scene = {
             "id": f"scene-{scene_index:04d}",
-            "source_segment_id": str(segment.id),
+            "source_segment_id": str(segment.id) if has_speech else None,
             "source_start_time": round(part_start, 3),
             "source_end_time": round(part_end, 3),
             "start_time": round(part_output_start, 3),
@@ -146,12 +147,14 @@ def build_semantic_render_plan(
             "slide_title": card.title if card else "",
             "caption_text": _caption_text(text),
             "topic_label": segment.topic_label or (card.title if card else "Lecture"),
-            "importance_score": segment.importance_score,
-            "action": _segment_action(segment),
+            "importance_score": segment.importance_score if has_speech else None,
+            "action": playable_range["action"],
             "transition": transition,
             "camera": _camera_for_layout(layout, layout_cue, card=card),
             "semantic_match": {
-                "score": round(float((slide_cue or {}).get("confidence") or (_match_score(card, text, segment) if card else 0.0)), 3),
+                "score": round(float((slide_cue or {}).get(
+                    "confidence", _match_score(card, text, segment) if card and has_speech else 0.0,
+                )), 3),
                 "strategy": str((slide_cue or {}).get("strategy") or "token_overlap_with_segment_topic"),
                 "source": card.source_filename if card else "lecturer_only_no_relevant_slide",
             },
@@ -160,7 +163,7 @@ def build_semantic_render_plan(
             previous_card_id = card_id
             previous_topic = str(segment.topic_label or "")
 
-    if not scenes:
+    if not scenes and not segment_list:
         scenes.append({
             "id": "scene-0001",
             "source_segment_id": None,
@@ -216,7 +219,7 @@ def build_semantic_render_plan(
             "source_url": f"/api/v1/videos/{video.id}/stream",
         },
         "timeline": {
-            "duration_seconds": round(max(scene["end_time"] for scene in scenes), 3),
+            "duration_seconds": round(max((scene["end_time"] for scene in scenes), default=0.0), 3),
             "scene_count": len(scenes),
             "slide_count": len(slide_payloads),
             "source_duration_seconds": duration,
@@ -326,10 +329,11 @@ def _attach_extracted_slide_paths(cards: list[SlideCard], video: Video) -> list[
     attached: list[SlideCard] = []
     for card in cards:
         image_path = card.image_path
-        page_index = max(0, int(card.reference_index or 1) - 1)
-        candidate = os.path.join(slide_dir, f"page_{page_index:03d}.png")
-        if not image_path and os.path.isfile(candidate):
-            image_path = candidate
+        if not image_path and card.reference_index is not None:
+            page_index = max(0, card.reference_index - 1)
+            candidate = os.path.join(slide_dir, f"page_{page_index:03d}.png")
+            if os.path.isfile(candidate):
+                image_path = candidate
         attached.append(SlideCard(
             id=card.id,
             title=card.title,
@@ -342,6 +346,12 @@ def _attach_extracted_slide_paths(cards: list[SlideCard], video: Video) -> list[
             keywords=card.keywords,
         ))
     return attached
+
+
+def semantic_slide_image_path(video: Video, assets: list[ProjectAsset], slide_id: str) -> str | None:
+    """Resolve a document page without building the transcript or render timeline."""
+    card = next((card for card in _slide_cards_from_assets(assets) if card.id == slide_id), None)
+    return _attach_extracted_slide_paths([card], video)[0].image_path if card else None
 
 
 def _build_slide_cues(
@@ -511,7 +521,12 @@ def _scene_boundaries(
             boundaries.add(round(cue_start, 6))
         if cue_end is not None and start < _float_value(cue_end) < end:
             boundaries.add(round(_float_value(cue_end), 6))
-    return sorted(boundaries)
+    ordered = sorted(boundaries)
+    playable = [ordered[0]]
+    for boundary in ordered[1:-1]:
+        if boundary - playable[-1] >= 0.05 and ordered[-1] - boundary >= 0.05:
+            playable.append(boundary)
+    return [*playable, ordered[-1]]
 
 
 def _slide_cue_at(cues: list[dict[str, Any]], time_seconds: float) -> dict[str, Any] | None:
@@ -542,9 +557,11 @@ def _text_for_source_range(segment: Segment, transcript: Transcript | None, star
             return " ".join(parts)
     full_text = _segment_text(segment, transcript)
     words_text = full_text.split()
-    segment_duration = max(0.001, float(segment.end_time or end) - float(segment.start_time or start))
-    first = int(len(words_text) * max(0.0, start - float(segment.start_time or 0.0)) / segment_duration)
-    last = int(len(words_text) * max(0.0, end - float(segment.start_time or 0.0)) / segment_duration)
+    segment_start = float(segment.start_time) if segment.start_time is not None else start
+    segment_end = float(segment.end_time) if segment.end_time is not None else end
+    segment_duration = max(0.001, segment_end - segment_start)
+    first = int(len(words_text) * max(0.0, start - segment_start) / segment_duration)
+    last = int(len(words_text) * max(0.0, end - segment_start) / segment_duration)
     return " ".join(words_text[first:max(first + 1, last)]) or full_text
 
 
@@ -665,7 +682,7 @@ def _scene_transition(
 
 def _layout_cue_at(cues: list[dict[str, Any]], time_seconds: float) -> dict[str, Any] | None:
     for cue in cues:
-        start = float(cue.get("start_time") or cue.get("timing", {}).get("start_time") or 0.0)
+        start = _float_value(cue.get("start_time", cue.get("timing", {}).get("start_time")))
         end_raw = cue.get("end_time", cue.get("timing", {}).get("end_time"))
         end = float(end_raw) if end_raw is not None else None
         if time_seconds >= start and (end is None or time_seconds < end):

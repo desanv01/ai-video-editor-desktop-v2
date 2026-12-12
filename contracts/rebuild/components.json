@@ -1,6 +1,6 @@
 {
   "schemaVersion": "aive.components.v1",
-  "releaseVersion": "2.1.0-rebuild.4",
+  "releaseVersion": "2.1.0-rebuild.5",
   "platform": "win32",
   "architecture": "x64",
   "components": [
@@ -33,7 +33,7 @@
       ]
     },
     {
-      "archive": "aive-engine-2.1.0-rebuild.4-win32-x64.zip",
+      "archive": "aive-engine-2.1.0-rebuild.5-win32-x64.zip",
       "entrypoints": {
         "engine": "bin/aive-engine.exe"
       },
@@ -49,7 +49,7 @@
       "requiresMsvcSupplier": true,
       "sha256": "420160e8f15e38fd1d03202bcfc1e7b33d2970bc67809043bb0ff7f87214fe61",
       "sizeBytes": 252714703,
-      "version": "2.1.0-rebuild.4"
+      "version": "2.1.0-rebuild.5"
     },
     {
       "archive": "ffmpeg-8.1.1-full_build.zip",

@@ -952,6 +952,16 @@ export async function analyzeCleanSuggestions(
   return request(`/videos/${videoId}/clean/analyze?profile=${encodeURIComponent(profile)}`);
 }
 
+export async function setCleanTimeCutActive(videoId: string, decisionId: string, active: boolean): Promise<void> {
+  const result = await request<{ status: "active" | "removed"; decision_id: string }>(
+    `/videos/${videoId}/clean/time-cuts/${encodeURIComponent(decisionId)}`,
+    { method: "PUT", body: JSON.stringify({ active }) },
+  );
+  if (result.decision_id !== decisionId || result.status !== (active ? "active" : "removed")) {
+    throw new Error("The silence trim update was not confirmed. Try again.");
+  }
+}
+
 export async function applyCleanSuggestions(
   videoId: string,
   profile: CleanProfileId | string = "moderate",
@@ -1258,8 +1268,8 @@ export async function removeLocalTranscriptionModel(
 //  DOWNLOADS
 // ═══════════════════════════════════════════
 
-export async function getVideoExports(videoId: string): Promise<VideoExports> {
-  return request(`/videos/${videoId}/exports`);
+export async function getVideoExports(videoId: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<VideoExports> {
+  return request(`/videos/${videoId}/exports`, undefined, timeoutMs);
 }
 
 export function getTranscriptExportUrl(videoId: string, format: TranscriptExportFormat = "txt"): string {

@@ -16,6 +16,7 @@ class ProviderRegistry:
             kind: {} for kind in ProviderKind
         }
         self._defaults: dict[ProviderKind, str] = {}
+        self._aliases: dict[tuple[ProviderKind, str], str] = {}
         self._processing_modes = processing_modes or ProcessingModeConfig()
 
     def register(
@@ -39,6 +40,11 @@ class ProviderRegistry:
 
         return provider
 
+    def register_alias(self, kind: ProviderKind, alias: str, provider_id: str) -> None:
+        if provider_id not in self._providers[kind]:
+            raise KeyError(f"Provider not registered for {kind.value}: {provider_id}")
+        self._aliases[kind, alias] = provider_id
+
     def get(
         self,
         kind: ProviderKind,
@@ -48,6 +54,8 @@ class ProviderRegistry:
         if not provider_key:
             raise KeyError(f"No default provider registered for {kind.value}")
 
+        if provider_key not in self._providers[kind]:
+            provider_key = self._aliases.get((kind, provider_key), provider_key)
         try:
             return self._providers[kind][provider_key]
         except KeyError as exc:
@@ -68,9 +76,7 @@ class ProviderRegistry:
         return self._defaults.get(kind)
 
     def set_default(self, kind: ProviderKind, provider_id: str) -> None:
-        if provider_id not in self._providers[kind]:
-            raise KeyError(f"Provider not registered for {kind.value}: {provider_id}")
-        self._defaults[kind] = provider_id
+        self._defaults[kind] = self.get(kind, provider_id).metadata.provider_id
 
     @property
     def processing_modes(self) -> ProcessingModeConfig:

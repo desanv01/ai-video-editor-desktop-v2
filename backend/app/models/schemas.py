@@ -474,6 +474,10 @@ class CleanSuggestionResponse(BaseModel):
 
 class CleanSummaryResponse(BaseModel):
     suggestions_total: int = 0
+    detected_total: int = 0
+    detected_filler_word_count: int = 0
+    applicable_total: int = 0
+    report_only_total: int = 0
     filler_word_count: int = 0
     dead_air_count: int = 0
     bad_take_count: int = 0
@@ -506,10 +510,26 @@ class CleanSegmentUpdateResponse(BaseModel):
     teacher_note: Optional[str] = None
 
 
+class CleanTimeCutResponse(BaseModel):
+    id: str
+    start_time: float
+    end_time: float
+    duration: float
+    status: Literal["active"]
+
+
+class CleanTimeCutUpdateRequest(BaseModel):
+    active: bool
+
+
 class CleanApplyResponse(BaseModel):
     schema_version: str
     profile: str
     summary: CleanSummaryResponse
+    applied_total: int = 0
+    applied_time_saved_seconds: float = 0.0
+    created_time_cut_count: int = 0
+    created_time_cuts: List[CleanTimeCutResponse] = Field(default_factory=list)
     created_transcript_cuts: List[TranscriptCutDecisionResponse] = Field(default_factory=list)
     updated_segments: List[CleanSegmentUpdateResponse] = Field(default_factory=list)
     suggestions: List[CleanSuggestionResponse] = Field(default_factory=list)

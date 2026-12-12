@@ -12,11 +12,11 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from api.file_response import DisconnectAwareFileResponse
 from config import settings
 from db.database import get_db
 from db.models import (
@@ -1700,19 +1700,25 @@ async def update_project_asset_metadata(
 
 
 @router.get("/{project_id}/assets/{asset_id}/download", tags=["Project Assets"])
+@router.head("/{project_id}/assets/{asset_id}/download", include_in_schema=False)
 async def download_project_asset(
     project_id: UUID,
     asset_id: UUID,
     db: AsyncSession = Depends(get_db),
 ):
     """Download or preview an uploaded project asset."""
-    asset = await db.get(ProjectAsset, asset_id)
-    if not asset or asset.project_id != project_id:
+    result = await db.execute(
+        select(ProjectAsset.file_path, ProjectAsset.mime_type, ProjectAsset.original_filename)
+        .where(ProjectAsset.id == asset_id, ProjectAsset.project_id == project_id)
+    )
+    asset = result.one_or_none()
+    await db.rollback()
+    if asset is None:
         raise HTTPException(404, "Project asset not found")
     if not asset.file_path or not os.path.exists(asset.file_path):
         raise HTTPException(404, "Project asset file not found")
 
-    return FileResponse(
+    return DisconnectAwareFileResponse(
         path=asset.file_path,
         media_type=asset.mime_type or "application/octet-stream",
         filename=asset.original_filename,

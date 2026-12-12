@@ -398,7 +398,8 @@ def build_timeline_decision_rows(
     )
     ranges_by_segment: dict[str, list[dict[str, Any]]] = {}
     for playable in sync_plan["playable_ranges"]:
-        ranges_by_segment.setdefault(str(playable["segment_id"]), []).append(playable)
+        if playable.get("speech", True):
+            ranges_by_segment.setdefault(str(playable["segment_id"]), []).append(playable)
 
     def source_span_duration(segment: Any) -> float | None:
         start = first_number(getattr(segment, "start_time", None))
