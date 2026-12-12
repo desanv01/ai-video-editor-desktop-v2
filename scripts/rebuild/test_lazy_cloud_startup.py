@@ -141,7 +141,10 @@ async def exercise():
             setattr(settings, attr, 'synthetic-rotated')
             await operation()
             assert len(constructed) == count and result['text'] == 'Bridge pattern'
-            assert calls[-2] == ('options', {'api_key': 'synthetic-rotated'})
+            assert calls[-2][0] == 'options'
+            options = calls[-2][1]
+            assert options['api_key'] == 'synthetic-rotated'
+            assert 0 < options['timeout'] <= 600 and options['max_retries'] == 1
             assert calls[-1][1]['file'].closed
             failure['request'] = True
             try:

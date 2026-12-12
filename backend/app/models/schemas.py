@@ -81,10 +81,15 @@ class ProjectAssetSyncUpdateRequest(BaseModel):
 
 
 class ProjectAssetMetadataUpdateRequest(BaseModel):
+    slide_page_mode: Optional[Literal["auto", "entire", "range"]] = None
     slide_page_start: Optional[int] = Field(default=None, ge=1, le=10000)
     slide_page_end: Optional[int] = Field(default=None, ge=1, le=10000)
 
     def validated_page_scope(self) -> tuple[int, int] | None:
+        if self.slide_page_mode in ("entire", "auto"):
+            return None
+        if self.slide_page_mode == "range" and self.slide_page_start is None:
+            raise ValueError("Enter both the first and last page")
         if self.slide_page_start is None and self.slide_page_end is None:
             return None
         if self.slide_page_start is None or self.slide_page_end is None:
@@ -1068,6 +1073,7 @@ class ReadinessIssue(BaseModel):
 
 
 class ProjectReadinessResponse(BaseModel):
+    transcription: Dict[str, Any] = Field(default_factory=dict)
     schema_version: str
     checked_at: datetime
     project_id: UUID

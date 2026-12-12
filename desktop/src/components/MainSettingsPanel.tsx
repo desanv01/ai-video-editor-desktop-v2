@@ -47,6 +47,7 @@ interface Props {
   isOpen: boolean;
   onClose: () => void;
   onManageNativeModels?: () => void;
+  onConnectionCheck?: (provider: string, passed: boolean | null) => void;
   onPreferencesSaved?: (settings: AppSettings, resetTours: boolean) => void;
 }
 
@@ -246,7 +247,7 @@ async function chooseDirectory(currentValue: string): Promise<string | null> {
   }
 }
 
-export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, onPreferencesSaved, restoreNativeModelsFocus = false, onNativeModelsFocusRestored }: Props) {
+export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManageNativeModels, onPreferencesSaved, restoreNativeModelsFocus = false, onNativeModelsFocusRestored }: Props) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>("ai");
   const manageNativeModelsButtonRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
@@ -349,6 +350,16 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, onPre
   const [saving, setSaving] = useState(false);
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
+  const keyRevision = useRef(0);
+  const invalidateChecks = (providers: string[]) => {
+    keyRevision.current += 1;
+    setProviderTests(previous => {
+      const updated = { ...previous };
+      for (const provider of providers) delete updated[provider];
+      return updated;
+    });
+    for (const provider of providers) onConnectionCheck?.(provider, null);
+  };
   const [providerTests, setProviderTests] = useState<Record<string, ProviderTestSummary>>({});
   const [resetTours, setResetTours] = useState(false);
   const [loadErrors, setLoadErrors] = useState<Partial<Record<"ai" | "models" | "export", string>>>({});
@@ -565,6 +576,7 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, onPre
         },
       });
       setBackendSettings(next);
+      invalidateChecks([provider]);
       setApiKeyDrafts(prev => ({ ...prev, [provider]: "" }));
       setNotice(`${providerLabel(provider)} key cleared.`);
     } catch (err) {
@@ -583,7 +595,11 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, onPre
     setError(null);
     setNotice(null);
     try {
+      const revision = keyRevision.current;
+      onConnectionCheck?.(provider, null);
       const result = await api.testProviderConnection(provider);
+      if (revision !== keyRevision.current) return;
+      if (result.network_tested) onConnectionCheck?.(provider, result.usable);
       setProviderTests(prev => ({
         ...prev,
         [provider]: { configured: result.configured, usable: result.usable, message: result.message },
@@ -627,6 +643,7 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, onPre
         }
 
         nextBackendSettings = await api.updateAISettings(payload);
+        if (Object.keys(apiKeys).length) invalidateChecks(Object.keys(apiKeys));
         nextDesktopSettings = {
           ...desktopSettings,
           asr_provider: capabilities.transcription.api_provider_id ?? desktopSettings.asr_provider,
@@ -636,7 +653,6 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, onPre
       await saveDesktopSettings(nextDesktopSettings);
       onPreferencesSaved?.(nextDesktopSettings, resetTours);
       setResetTours(false);
-      if (Object.values(apiKeyDrafts).some(value => value.trim())) setProviderTests({});
 
       if (nextBackendSettings) {
         setBackendSettings(nextBackendSettings);
@@ -929,7 +945,7 @@ function ProvidersTab({
                 </p>
               </div>
               <span className={`rounded px-2 py-1 text-xs font-semibold ${
-                status.has_key ? "bg-emerald-500/15 text-emerald-300" : "bg-surface-overlay text-gray-500"
+                status.has_key ? "bg-surface-overlay text-gray-200" : "bg-surface-overlay text-gray-500"
               }`}>
                 {status.has_key ? status.display_value ?? "Configured" : "Missing"}
               </span>
@@ -1349,6 +1365,19 @@ function CapabilityRow({
           Fallback
         </label>
       </div>
+      {kind === "transcription" && value.mode === "hybrid" && (
+        <label className="mb-3 grid gap-1.5 text-xs font-semibold text-gray-300">
+          Transcription priority
+          <select
+            value={value.hybrid_fallback_order?.[0] === "api" ? "api" : "local"}
+            onChange={event => onChange({ hybrid_fallback_order: event.target.value === "api" ? ["api", "local"] : ["local", "api"] })}
+            className="rounded-md border border-surface-border bg-surface-overlay px-3 py-2 text-sm text-gray-100"
+          >
+            <option value="local">Local first</option>
+            <option value="api">API first</option>
+          </select>
+        </label>
+      )}
       <div className="grid gap-3 lg:grid-cols-[1fr_1fr_1fr]">
         <label className="grid gap-1.5">
           <span className="text-xs font-semibold text-gray-400">Mode</span>

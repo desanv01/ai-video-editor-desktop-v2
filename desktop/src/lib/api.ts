@@ -750,8 +750,9 @@ export async function uploadProjectPrimaryVideo(
   }
 
   let bytesUploaded = status?.bytes_received ?? 0;
-  let lastTick = performance.now();
-  let lastBytes = bytesUploaded;
+  const startedAt = performance.now();
+  const resumedAt = bytesUploaded;
+  let transferSpeed = 0;
   callbacksSafe.onProgress?.(
     toImportProgress(
       projectId,
@@ -777,16 +778,12 @@ export async function uploadProjectPrimaryVideo(
         callbacksSafe.signal,
       );
 
-      const now = performance.now();
-      const deltaBytes = chunkResult.bytes_received - lastBytes;
-      const elapsedSeconds = Math.max((now - lastTick) / 1000, 0.001);
-      const bytesPerSecond = deltaBytes > 0 ? deltaBytes / elapsedSeconds : 0;
-      const remainingBytes = Math.max(file.size - chunkResult.bytes_received, 0);
-      const etaSeconds = bytesPerSecond > 0 ? remainingBytes / bytesPerSecond : null;
-
+      const deltaBytes = chunkResult.bytes_received - resumedAt;
+      const elapsedSeconds = Math.max((performance.now() - startedAt) / 1000, 0.001);
+      transferSpeed = Math.max(0, deltaBytes) / elapsedSeconds;
       bytesUploaded = chunkResult.bytes_received;
-      lastTick = now;
-      lastBytes = bytesUploaded;
+      const remainingBytes = Math.max(file.size - bytesUploaded, 0);
+      const etaSeconds = transferSpeed > 0 ? remainingBytes / transferSpeed : null;
 
       callbacksSafe.onProgress?.(
         toImportProgress(
@@ -795,7 +792,7 @@ export async function uploadProjectPrimaryVideo(
           chunkResult.complete ? "finalizing" : "copying",
           bytesUploaded,
           file.size,
-          bytesPerSecond,
+          transferSpeed,
           etaSeconds,
           chunkResult.complete ? "Finalizing uploaded video" : "Uploading video in resumable chunks",
           token,
@@ -812,9 +809,9 @@ export async function uploadProjectPrimaryVideo(
         "completed",
         file.size,
         file.size,
-        0,
-        0,
-        "Browser upload completed",
+        transferSpeed,
+        null,
+        "Video imported",
         token,
       ),
     );
@@ -874,8 +871,12 @@ export async function startVideoProcessing(id: string): Promise<{ status: string
   return request(`/videos/${id}/process`, { method: "POST" });
 }
 
-export async function retryVideoProcessing(id: string): Promise<{ status: string; message: string; job?: UnifiedJob | null }> {
-  return request(`/videos/${id}/process/retry`, { method: "POST" });
+export async function cancelVideoProcessing(id: string): Promise<unknown> {
+  return request(`/videos/${id}/process/cancel`, { method: "POST" });
+}
+
+export async function retryVideoProcessing(id: string, restart = false): Promise<{ status: string; message: string; job?: UnifiedJob | null }> {
+  return request(`/videos/${id}/process/retry${restart ? "?mode=restart" : ""}`, { method: "POST" });
 }
 
 export async function listVideos(): Promise<Video[]> {

@@ -30,6 +30,8 @@ import type {
 } from "../types/api";
 
 interface Props {
+  connectionChecks?: Record<string, boolean>;
+  settingsOpen?: boolean;
   onUpload: (videoId: string, filename: string) => void;
   onProjectResolved?: (project: Project) => void;
   project?: Project | null;
@@ -113,7 +115,7 @@ function sourceAssetLabel(asset: ProjectAsset) {
   return asset.source_type.replace(/_/g, " ");
 }
 
-export function UploadPanel({ onUpload, onProjectResolved, project, existingVideo }: Props) {
+export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjectResolved, project, existingVideo }: Props) {
   const [uploadingLabel, setUploadingLabel] = useState<string | null>(null);
   const [isNativeDesktopApp, setIsNativeDesktopApp] = useState(false);
   const [nativeImportProgress, setNativeImportProgress] = useState<NativeImportProgress | null>(null);
@@ -134,6 +136,7 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
   const [starting, setStarting] = useState(false);
   const [recording, setRecording] = useState<RecordingState | null>(null);
   const [studioSettings, setStudioSettings] = useState<StudioSettings>(DEFAULT_STUDIO_SETTINGS);
+  const [pageMode, setPageMode] = useState<PageMode>("auto");
   const [structurePageStart, setStructurePageStart] = useState("");
   const [structurePageEnd, setStructurePageEnd] = useState("");
   const [activeProject, setActiveProject] = useState<Project | null>(project ?? null);
@@ -147,6 +150,12 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
   useLayoutEffect(() => {
     const scope = { projectId, active: true, revision: 0 };
     sourceSyncScopeRef.current = scope;
+    setReadiness(null);
+    setIngestValidation(null);
+    setNativeImportProgress(null);
+    setPageMode("auto");
+    setStructurePageStart("");
+    setStructurePageEnd("");
     return () => { scope.active = false; };
   }, [projectId]);
   const handleSourceSyncSaved = async (assets: ProjectAsset[]) => {
@@ -274,8 +283,10 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
       if (!nativeDesktop) return;
 
       unlisten = await api.listenToNativeImportProgress(payload => {
-        if (!active) return;
-        setNativeImportProgress(payload);
+        if (!active || payload.projectId !== sourceSyncScopeRef.current?.projectId) return;
+        setNativeImportProgress(previous => payload.status === "completed" && !payload.bytesPerSecond && previous?.token === payload.token
+          ? { ...payload, bytesPerSecond: previous.bytesPerSecond }
+          : payload);
       });
     })();
 
@@ -353,8 +364,8 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
   }, [project]);
 
   useEffect(() => {
-    void refreshProjectAssets();
-  }, [refreshProjectAssets]);
+    if (!settingsOpen) void refreshProjectAssets();
+  }, [refreshProjectAssets, settingsOpen]);
 
   useEffect(() => {
     if (!activeProject?.id || uploadedVideo?.projectId === activeProject.id) return;
@@ -377,14 +388,14 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
 
   const handlePrimaryVideo = useCallback(async (file: File) => {
     if (uploading || starting) return;
+    setNativeImportProgress(null);
     const validation = validateVideoFile(file, projectAssets);
     setIngestValidation(validation);
     if (!validation.valid) {
       return;
     }
 
-    setUploadingLabel("Uploading primary video");
-    setNativeImportProgress(null);
+    setUploadingLabel("Checking and importing primary video");
     try {
       const uploadProject = await ensureProjectForUpload();
       const controller = new AbortController();
@@ -400,7 +411,8 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
     } catch (e) {
       const message = String(e);
       if (!message.toLowerCase().includes("cancel")) {
-        alert(`Upload failed: ${api.friendlyErrorMessage(e)}`);
+        setNativeImportProgress(null);
+        setIngestValidation({ ...validation, valid: false, errors: [api.friendlyErrorMessage(e)], warnings: [] });
       }
     } finally {
       browserPrimaryUploadControllerRef.current = null;
@@ -418,7 +430,8 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
     }
 
     setNativeImportProgress(null);
-    setUploadingLabel("Preparing native desktop import");
+    setIngestValidation(null);
+    setUploadingLabel("Checking and importing primary video");
     try {
       const result = await api.startNativePrimaryImport(uploadProject.id, sourcePath);
       setUploadedVideo({ id: result.videoId, filename: result.filename, projectId: result.projectId });
@@ -426,7 +439,8 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
     } catch (error) {
       const message = String(error);
       if (!message.toLowerCase().includes("cancelled")) {
-        alert(`Native import failed: ${api.friendlyErrorMessage(error)}`);
+        setNativeImportProgress(null);
+        setIngestValidation({ valid: false, errors: [api.friendlyErrorMessage(error)], warnings: [], duplicate: false, extension: "" });
       }
     } finally {
       setUploadingLabel(null);
@@ -712,7 +726,8 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
       {
         intended_use: "lecture_structure_inference",
         upload_surface: isMultiSource ? "multi_source_intake" : "single_video_upload_panel",
-        ...(structurePageStart && structurePageEnd
+        slide_page_mode: pageMode,
+        ...(pageMode === "range" && structurePageStart && structurePageEnd
           ? { slide_page_start: Number(structurePageStart), slide_page_end: Number(structurePageEnd) }
           : {}),
       },
@@ -720,9 +735,10 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
     e.target.value = "";
   };
 
-  const handleStructureScopeUpdate = async (asset: ProjectAsset, pageStart: number | null, pageEnd: number | null) => {
+  const handleStructureScopeUpdate = async (asset: ProjectAsset, mode: PageMode, pageStart: number | null, pageEnd: number | null) => {
     if (!projectId) return;
     const updated = await api.updateProjectAssetMetadata(projectId, asset.id, {
+      slide_page_mode: mode,
       slide_page_start: pageStart,
       slide_page_end: pageEnd,
     });
@@ -758,15 +774,9 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
       if (projectId) {
         const latestReadiness = await api.getProjectReadiness(projectId);
         setReadiness(latestReadiness);
-        if (latestReadiness.blockers.length > 0) {
-          setIngestValidation({
-            valid: false,
-            errors: latestReadiness.blockers.map(blocker => `${blocker.message} ${blocker.remediation}`),
-            warnings: latestReadiness.warnings.map(warning => warning.message),
-            duplicate: false,
-            extension: "",
-          });
-          return;
+        if (latestReadiness.blockers.length > 0) return;
+        if (latestReadiness.video_id && latestReadiness.video_id !== uploadedVideo.id) {
+          throw new Error("The primary video changed. Reopen this project to check the current source.");
         }
       }
       await api.startVideoProcessing(uploadedVideo.id);
@@ -810,6 +820,11 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
           />
         )}
 
+        {uploadingLabel === "Checking and importing primary video" && (
+          <p role="status" className="text-sm text-gray-300">Checking the source format, file size and media information…</p>
+        )}
+        {ingestValidation && (ingestValidation.errors.length > 0 || ingestValidation.warnings.length > 0)
+          ? <IngestFeedback validation={ingestValidation} /> : null}
         {nativeImportProgress ? (
           <NativeImportStatusCard
             progress={nativeImportProgress}
@@ -833,6 +848,8 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
           projectReady={Boolean(projectId)}
           onUpload={handleStructureAssetUpload}
           onDelete={handleDeleteProjectAsset}
+          mode={pageMode}
+          onModeChange={setPageMode}
           pageStart={structurePageStart}
           pageEnd={structurePageEnd}
           onPageStartChange={setStructurePageStart}
@@ -851,8 +868,7 @@ export function UploadPanel({ onUpload, onProjectResolved, project, existingVide
           onDelete={handleDeleteMaterial}
         />
 
-        {ingestValidation ? <IngestFeedback validation={ingestValidation} /> : null}
-        {readiness ? <ProjectPreflight readiness={readiness} /> : null}
+        {readiness && uploadingLabel !== "Checking and importing primary video" && <ProjectPreflight readiness={readiness} connectionChecks={connectionChecks} />}
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-surface-border pt-4">
           <p className="text-xs text-gray-500">
@@ -881,7 +897,7 @@ function IngestFeedback({ validation }: { validation: IngestValidation }) {
       <div className="flex items-start gap-3">
         <AlertTriangle className={`mt-0.5 h-4 w-4 shrink-0 ${validation.valid ? "text-amber-200" : "text-red-200"}`} />
         <div className="min-w-0 text-sm">
-          <p className="font-semibold text-white">Source check</p>
+          <p className="font-semibold text-gray-100">{validation.valid ? "Source advisory · You can continue" : "Import failed · Check the file or select another video"}</p>
           {validation.errors.map(error => <p key={error} className="mt-1 text-xs leading-5 text-red-100">{error}</p>)}
           {validation.warnings.map(warning => <p key={warning} className="mt-1 text-xs leading-5 text-amber-100">{warning}</p>)}
         </div>
@@ -890,33 +906,73 @@ function IngestFeedback({ validation }: { validation: IngestValidation }) {
   );
 }
 
-function ProjectPreflight({ readiness }: { readiness: ProjectReadiness }) {
-  const capabilityEntries = Object.values(readiness.capabilities).slice(0, 4);
+function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: ProjectReadiness; connectionChecks?: Record<string, boolean> }) {
+  const { source, storage, media, capabilities, transcription } = readiness;
+  const storageOk = storage.writable && storage.enough_free_space;
+  const videoInfo = [
+    media?.resolution,
+    media?.fps ? `${Number(media.fps.toFixed(2))} FPS` : null,
+    media?.duration_seconds ? formatDuration(media.duration_seconds) : null,
+    source.file_size_bytes ? formatBytes(source.file_size_bytes) : null,
+  ].filter(Boolean).join(" · ");
+  const routeName = (key: string) => {
+    if (!transcription) return "";
+    if (key === "local") {
+      const available = capabilities.local_runtime?.usable && capabilities.local_transcription?.usable;
+      return `Local Whisper ${transcription.local_model || ""}${available ? "" : " (unavailable)"}`;
+    }
+    const apiName = transcription.api_provider === "voxtral" ? "Mistral Voxtral"
+      : transcription.api_provider === "whisper" ? "OpenAI Whisper" : transcription.api_provider;
+    return `${apiName} API${capabilities.transcription_api?.configured ? "" : " (unconfigured)"}`;
+  };
   return (
-    <section className="rounded-lg border border-surface-border bg-surface-raised p-4" aria-labelledby="project-preflight-title">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h3 id="project-preflight-title" className="text-sm font-semibold text-white">Ready for the next step?</h3>
-          <p className="mt-1 text-xs text-gray-500">{readiness.workflow_label}. Source checks run locally and never expose provider keys.</p>
+    <section className="space-y-3 rounded-lg border border-surface-border bg-surface-raised p-4" aria-labelledby="project-preflight-title">
+      <h3 id="project-preflight-title" className="text-sm font-semibold text-gray-100">Processing readiness</h3>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <PreflightItem label="Primary source" ready={source.valid} state={source.valid ? "Video verified" : source.filename ? "Check source" : "Not imported"} detail={videoInfo || source.filename} />
+        <PreflightItem label="Storage" ready={storageOk} state={storageOk ? "Available" : "Needs attention"} detail={[
+          `${formatBytes(storage.free_bytes)} free`,
+          storage.estimated_work_bytes != null && `${formatBytes(storage.estimated_work_bytes)} estimated work space`,
+          `${formatBytes(storage.required_free_bytes)} minimum free`,
+        ].filter(Boolean).join(" · ")} />
+        {Object.entries(capabilities).map(([key, capability]) => {
+          const cloud = key.endsWith("_api");
+          const provider = key === "transcription_api" ? transcription?.api_provider : capability.provider;
+          const vendor = provider === "voxtral" ? "mistral" : provider === "whisper" ? "openai" : provider?.toLowerCase().split("-")[0];
+          const testResult = cloud && vendor && capability.configured ? connectionChecks[vendor] : undefined;
+          const tested = capability.status === "verified" || capability.status === "tested";
+          const ready = cloud ? tested && capability.usable : capability.usable;
+          const state = testResult !== undefined ? (testResult ? "Connection tested" : "Connection test failed")
+            : ready ? (cloud ? "Connection verified" : "Available")
+            : capability.configured ? (cloud ? "Configured" : "Configured · check required") : "Unavailable";
+          const detail = [provider, capability.model, testResult !== undefined ? "Provider test this session" : cloud && capability.configured && !tested && "Connection not checked here"].filter(Boolean).join(" · ");
+          return <PreflightItem key={key} label={capability.label} state={state} detail={detail} ready={ready} />;
+        })}
+      </div>
+      {readiness.blockers.map(issue => <p role="alert" key={issue.code} className="text-sm text-red-300">{issue.message} {issue.remediation}</p>)}
+      {readiness.warnings.map(issue => <p key={issue.code} className="text-xs leading-5 text-gray-300">{issue.message} {issue.remediation}</p>)}
+      {transcription && transcription.order.length > 0 && (
+        <div className="space-y-1 border-t border-surface-border pt-3 text-sm leading-6 text-gray-200">
+          <p><strong>Transcription</strong> · {routeName(transcription.order[0])} first
+            {transcription.fallback_enabled && transcription.order[1] ? ` · Fallback to ${routeName(transcription.order[1])}` : " · Fallback off"}
+          </p>
+          <p className="text-xs text-gray-300">Change transcription priority or test provider connections in Settings.</p>
         </div>
-        {readiness.ready ? <CheckCircle2 className="h-5 w-5 text-emerald-300" /> : <AlertTriangle className="h-5 w-5 text-amber-300" />}
-      </div>
-      <div className="mt-3 grid gap-2 sm:grid-cols-2">
-        <PreflightItem label="Primary source" ready={readiness.source.valid} detail={readiness.source.filename || "Not imported"} />
-        <PreflightItem label="Storage" ready={readiness.storage.writable && readiness.storage.enough_free_space} detail={`${Math.round(readiness.storage.free_bytes / 1024 / 1024 / 1024)} GB free`} />
-        {capabilityEntries.map(capability => <PreflightItem key={capability.id} label={capability.label} ready={capability.usable} detail={capability.usable ? "Usable" : capability.configured ? "Configured; needs validation" : "Manual mode available"} />)}
-      </div>
-      {readiness.blockers.length > 0 ? <p className="mt-3 text-xs leading-5 text-amber-100">Next: {readiness.blockers[0].remediation}</p> : readiness.warnings.length > 0 ? <p className="mt-3 text-xs leading-5 text-gray-400">AI providers are optional for source ingest and manual review.</p> : null}
+      )}
     </section>
   );
 }
 
-function PreflightItem({ label, ready, detail }: { label: string; ready: boolean; detail: string }) {
+function PreflightItem({ label, ready, state, detail }: { label: string; ready: boolean; state: string; detail?: string | null }) {
   return (
-    <div className="flex items-center gap-2 rounded-md border border-surface-border bg-surface px-2.5 py-2 text-xs">
-      <span className={`h-2 w-2 rounded-full ${ready ? "bg-emerald-400" : "bg-amber-400"}`} aria-hidden="true" />
-      <span className="min-w-0 flex-1 text-gray-300">{label}</span>
-      <span className="text-gray-500">{detail}</span>
+    <div className="min-w-0 break-words rounded-md border border-surface-border bg-surface px-3 py-2 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium text-gray-200">{label}</span>
+        <span className={ready ? "flex items-center gap-1 text-emerald-300" : "text-gray-300"}>
+          {ready && <CheckCircle2 aria-hidden className="h-3.5 w-3.5" />}{state}
+        </span>
+      </div>
+      {detail && <p className="mt-1 leading-5 text-gray-400">{detail}</p>}
     </div>
   );
 }
@@ -998,10 +1054,8 @@ function NativeImportStatusCard({
           <p className="mt-1 text-xs text-gray-300">{progress.filename}</p>
           <p className="mt-1 text-xs text-gray-400">
             {formatBytes(progress.bytesCopied)} / {formatBytes(progress.totalBytes)}
-            {" • "}
-            {progress.bytesPerSecond > 0 ? `${formatBytes(progress.bytesPerSecond)}/s` : "Calculating speed"}
-            {" • "}
-            {progress.etaSeconds != null ? `${formatDuration(progress.etaSeconds)} remaining` : "ETA pending"}
+            {progress.bytesPerSecond > 0 && ` · ${formatBytes(progress.bytesPerSecond)}/s`}
+            {progress.status === "copying" && (progress.etaSeconds != null ? ` · ${formatDuration(progress.etaSeconds)} remaining` : " · Estimating…")}
           </p>
         </div>
         {cancellable ? (
@@ -1015,9 +1069,9 @@ function NativeImportStatusCard({
           </button>
         ) : null}
       </div>
-      <div className="mt-4 h-2 overflow-hidden rounded-full bg-surface-overlay">
+      <div role="progressbar" aria-label="Video transfer" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, progress.percent))} className="mt-4 h-2 overflow-hidden rounded-full bg-surface-overlay">
         <div
-          className="h-full rounded-full bg-accent transition-[width]"
+          className="h-full rounded-full bg-accent"
           style={{ width: `${Math.max(0, Math.min(100, progress.percent))}%` }}
         />
       </div>
@@ -1387,7 +1441,7 @@ function RecordingPreview({
 
 function formatBytes(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let size = value;
   let unitIndex = 0;
   while (size >= 1024 && unitIndex < units.length - 1) {
@@ -1399,7 +1453,8 @@ function formatBytes(value: number): string {
 
 function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
-  if (seconds < 60) return `${Math.round(seconds)}s`;
+  seconds = Math.round(seconds);
+  if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
   const remainingSeconds = Math.round(seconds % 60);
   if (minutes < 60) return `${minutes}m ${remainingSeconds}s`;
@@ -1478,7 +1533,46 @@ function StudioRole({ label, active, detail }: { label: string; active: boolean;
   );
 }
 
+type PageMode = "auto" | "entire" | "range";
+
+function validPages(mode: PageMode, start: string, end: string) {
+  if (mode !== "range") return true;
+  const first = Number(start);
+  const last = Number(end);
+  return Number.isInteger(first) && Number.isInteger(last) && first >= 1 && first <= last && last <= 10000;
+}
+
+function PageScope({ mode, onModeChange, start, end, onStart, onEnd }: {
+  mode: PageMode;
+  onModeChange: (mode: PageMode) => void;
+  start: string;
+  end: string;
+  onStart: (value: string) => void;
+  onEnd: (value: string) => void;
+}) {
+  const field = "mt-1 block rounded-md border border-surface-border bg-surface px-2 py-2 text-sm text-gray-100";
+  const invalid = !validPages(mode, start, end);
+  return (
+    <div className="flex flex-wrap items-end gap-3 text-xs text-gray-300">
+      <label>Pages covered by this video
+        <select className={field} value={mode} onChange={event => onModeChange(event.target.value as PageMode)}>
+          <option value="auto">Detect automatically</option>
+          <option value="entire">Use entire document</option>
+          <option value="range">Specify page range</option>
+        </select>
+      </label>
+      {mode === "range" && <>
+        <label>Start page<input className={`${field} w-24`} type="number" min={1} max={10000} value={start} aria-invalid={invalid} onChange={event => onStart(event.target.value)} /></label>
+        <label>End page<input className={`${field} w-24`} type="number" min={1} max={10000} value={end} aria-invalid={invalid} onChange={event => onEnd(event.target.value)} /></label>
+      </>}
+      {invalid && <p role="status" className="basis-full text-amber-200">Enter whole pages from 1 to 10,000. The end must be at least the start page.</p>}
+    </div>
+  );
+}
+
 function StructureAssetsPanel({
+  mode,
+  onModeChange,
   structureAssets,
   uploadingLabel,
   busy,
@@ -1491,6 +1585,8 @@ function StructureAssetsPanel({
   onPageEndChange,
   onScopeUpdate,
 }: {
+  mode: PageMode;
+  onModeChange: (mode: PageMode) => void;
   structureAssets: ProjectAsset[];
   uploadingLabel: string | null;
   busy: boolean;
@@ -1501,12 +1597,8 @@ function StructureAssetsPanel({
   pageEnd: string;
   onPageStartChange: (value: string) => void;
   onPageEndChange: (value: string) => void;
-  onScopeUpdate: (asset: ProjectAsset, pageStart: number | null, pageEnd: number | null) => Promise<void>;
+  onScopeUpdate: (asset: ProjectAsset, mode: PageMode, pageStart: number | null, pageEnd: number | null) => Promise<void>;
 }) {
-  const unscopedAssets = structureAssets.filter(asset => {
-    const metadata = (asset.metadata_json.user_metadata || {}) as Record<string, unknown>;
-    return !metadata.slide_page_start || !metadata.slide_page_end;
-  });
   return (
     <div className="rounded-lg border border-surface-border bg-surface-raised p-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1516,7 +1608,7 @@ function StructureAssetsPanel({
         </div>
         <div className="flex flex-wrap gap-2">
           {structureUploadOptions.map((option) => {
-            const disabled = !projectReady || busy;
+            const disabled = !projectReady || busy || !validPages(mode, pageStart, pageEnd);
             const Icon = option.icon === "slides" ? Presentation : FileText;
             return (
               <label
@@ -1546,38 +1638,10 @@ function StructureAssetsPanel({
         </div>
       </div>
 
-      <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-surface-border pt-4">
-        <div>
-          <p className="text-xs font-medium text-gray-300">Pages covered by this video</p>
-          <p className="mt-1 text-xs text-gray-500">Strongly recommended when one PDF or deck is shared by multiple recordings. Overlapping ranges are allowed.</p>
-        </div>
-        <label className="text-xs text-gray-500">
-          Start page
-          <input
-            type="number"
-            min={1}
-            value={pageStart}
-            onChange={(event) => onPageStartChange(event.target.value)}
-            className="mt-1 block w-24 rounded-md border border-surface-border bg-surface-overlay px-2 py-1.5 text-xs text-gray-200"
-          />
-        </label>
-        <label className="text-xs text-gray-500">
-          End page
-          <input
-            type="number"
-            min={1}
-            value={pageEnd}
-            onChange={(event) => onPageEndChange(event.target.value)}
-            className="mt-1 block w-24 rounded-md border border-surface-border bg-surface-overlay px-2 py-1.5 text-xs text-gray-200"
-          />
-        </label>
+      <div className="mt-4 space-y-2 border-t border-surface-border pt-4">
+        <PageScope mode={mode} onModeChange={onModeChange} start={pageStart} end={pageEnd} onStart={onPageStartChange} onEnd={onPageEndChange} />
+        <p className="text-xs text-gray-400">Applies to the next upload. An optional range improves slide matching when several recordings share one deck.</p>
       </div>
-
-      {unscopedAssets.length > 0 && (
-        <div className="mt-3 rounded-md border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-200">
-          {unscopedAssets.length} structure asset{unscopedAssets.length === 1 ? " has" : "s have"} no saved page range. Agent 4 can infer it, but shared decks are substantially more accurate when this video's page range is saved.
-        </div>
-      )}
 
       {structureAssets.length === 0 ? (
         <p className="mt-4 text-xs text-gray-500">
@@ -1601,17 +1665,23 @@ function StructureAssetRow({
 }: {
   asset: ProjectAsset;
   onDelete: (asset: ProjectAsset) => void;
-  onScopeUpdate: (asset: ProjectAsset, pageStart: number | null, pageEnd: number | null) => Promise<void>;
+  onScopeUpdate: (asset: ProjectAsset, mode: PageMode, pageStart: number | null, pageEnd: number | null) => Promise<void>;
 }) {
   const userMetadata = (asset.metadata_json.user_metadata || {}) as Record<string, unknown>;
+  const [mode, setMode] = useState<PageMode>(userMetadata.slide_page_mode === "entire" ? "entire" : userMetadata.slide_page_start ? "range" : "auto");
+  const [feedback, setFeedback] = useState("");
   const [start, setStart] = useState(String(userMetadata.slide_page_start || ""));
   const [end, setEnd] = useState(String(userMetadata.slide_page_end || ""));
   const [saving, setSaving] = useState(false);
   const save = async () => {
-    if ((start && !end) || (!start && end) || (start && end && Number(end) < Number(start))) return;
+    if (!validPages(mode, start, end)) return;
     setSaving(true);
+    setFeedback("");
     try {
-      await onScopeUpdate(asset, start ? Number(start) : null, end ? Number(end) : null);
+      await onScopeUpdate(asset, mode, mode === "range" ? Number(start) : null, mode === "range" ? Number(end) : null);
+      setFeedback("Saved");
+    } catch (error) {
+      setFeedback(api.friendlyErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -1629,13 +1699,14 @@ function StructureAssetRow({
           <X className="h-4 w-4" />
         </button>
       </div>
-      <div className="mt-2 flex items-end gap-2">
-        <label className="text-xs text-gray-500">Start<input type="number" min={1} value={start} onChange={event => setStart(event.target.value)} className="mt-1 block w-20 rounded border border-surface-border bg-surface-raised px-2 py-1 text-xs text-gray-200" /></label>
-        <label className="text-xs text-gray-500">End<input type="number" min={1} value={end} onChange={event => setEnd(event.target.value)} className="mt-1 block w-20 rounded border border-surface-border bg-surface-raised px-2 py-1 text-xs text-gray-200" /></label>
-        <button type="button" onClick={() => void save()} disabled={saving} className="rounded border border-surface-border px-2 py-1 text-xs text-gray-300 hover:border-accent disabled:opacity-50">
-          {saving ? "Saving" : "Save range"}
+      <fieldset disabled={saving} className="mt-2 flex flex-wrap items-end gap-3" onChange={() => setFeedback("")}>
+        <legend className="sr-only">{asset.original_filename}</legend>
+        <PageScope mode={mode} onModeChange={setMode} start={start} end={end} onStart={setStart} onEnd={setEnd} />
+        <button type="button" onClick={() => void save()} disabled={saving || !validPages(mode, start, end)} className="rounded border border-surface-border px-3 py-2 text-sm text-gray-200 hover:border-accent disabled:opacity-50">
+          {saving ? "Saving…" : "Save pages"}
         </button>
-      </div>
+        <span role="status" className="text-xs text-gray-300">{feedback}</span>
+      </fieldset>
     </div>
   );
 }

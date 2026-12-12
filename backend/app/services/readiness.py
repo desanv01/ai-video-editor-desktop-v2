@@ -162,6 +162,7 @@ def build_project_readiness(
     video: Any | None,
     assets: list[Any] | None,
     settings: Any,
+    native_runtime: Any = None,
 ) -> dict[str, Any]:
     assets = list(assets or [])
     primary_asset = next((asset for asset in assets if getattr(asset, "is_primary", False)), None)
@@ -187,7 +188,52 @@ def build_project_readiness(
     if duration is not None and float(duration) > 24 * 60 * 60:
         warnings.append(_issue("MEDIA_LONG_SOURCE", "This source is longer than 24 hours.", "Consider splitting it into smaller project sources.", severity="warning"))
 
-    system = build_system_readiness(settings)
+    native = bool(getattr(settings, "is_native_desktop", False))
+    system = build_system_readiness(settings, native_runtime=native_runtime)
+    mode = getattr(settings, "AI_TRANSCRIPTION_MODE", "api")
+    order = [v.strip() for v in getattr(settings, "AI_TRANSCRIPTION_HYBRID_FALLBACK_ORDER", "local,api").split(",")]
+    order = [v for v in dict.fromkeys(order) if v in ("api", "local")] or ["local", "api"]
+    fallback = getattr(settings, "AI_TRANSCRIPTION_FALLBACK_ENABLED", None)
+    if fallback is None:
+        fallback = getattr(settings, "AI_PROVIDER_FALLBACK_ENABLED", True)
+    if mode != "hybrid":
+        order = [mode]
+    elif not fallback:
+        order = order[:1]
+    provider = getattr(settings, "AI_TRANSCRIPTION_API_PROVIDER_ID", "") or getattr(settings, "ASR_PROVIDER", "voxtral")
+    route = {
+        "mode": mode, "order": order, "api_provider": provider,
+        "local_model": getattr(settings, "LOCAL_TRANSCRIPTION_MODEL_ID", "small"),
+        "fallback_enabled": len(order) > 1,
+    }
+    if native:
+        # A credential for a different API cannot qualify the selected route.
+        caps = system["capabilities"]
+        caps["chat_api"]["provider"] = getattr(settings, "AI_CHAT_API_PROVIDER_ID", "") or "deepseek-chat"
+        caps["embedding_api"]["provider"] = "openai-embeddings"
+        for key, secret in (
+            ("transcription_api", "MISTRAL_API_KEY" if provider == "voxtral" else "OPENAI_API_KEY"),
+            ("chat_api", "OPENAI_API_KEY" if "openai" in str(getattr(settings, "AI_CHAT_API_PROVIDER_ID", "")) else "DEEPSEEK_API_KEY"),
+            ("embedding_api", "OPENAI_API_KEY"),
+        ):
+            configured = bool(str(getattr(settings, secret, "") or "").strip())
+            caps[key].update(configured=configured, usable=False,
+                             status="configured" if configured else "unavailable",
+                             detail="Configured. Test the connection in Settings." if configured else "No key configured.")
+        storage = system["storage"]
+        # 16 kHz mono PCM plus headroom for analysis metadata. Export is separate.
+        storage["estimated_work_bytes"] = int(max(0., float(duration or 0)) * 32000) + 128 * 1024**2
+        storage["required_free_bytes"] = max(storage["required_free_bytes"], storage["estimated_work_bytes"])
+        storage["enough_free_space"] = storage["free_bytes"] >= storage["required_free_bytes"]
+        blockers.extend(system["blockers"])
+        if not storage["enough_free_space"]:
+            blockers.append(_issue("WORK_SPACE_LOW", "Insufficient room for analysis.", "Free disk space before processing."))
+        if not caps["ffmpeg"]["usable"]:
+            blockers.append(_issue("MEDIA_TOOLS_REQUIRED", "Media tools are unavailable.", "Repair FFmpeg in Workspace setup."))
+        local_ready = caps["local_transcription"]["usable"] and caps["local_runtime"]["usable"]
+        if not (("local" in order and local_ready) or ("api" in order and caps["transcription_api"]["configured"])):
+            blockers.append(_issue("TRANSCRIPTION_REQUIRED", "No configured speech route is available.",
+                                   "Check the selected transcription mode and model in Settings."))
     warnings.extend(system["warnings"])
     workflow_state = map_legacy_status(
         video_status=getattr(video, "status", None),
@@ -219,6 +265,7 @@ def build_project_readiness(
 
     return {
         "schema_version": "phase8.project-readiness.v1",
+        "transcription": route,
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "project_id": str(getattr(project, "id", "")),
         "video_id": str(getattr(video, "id", "")) if video else None,

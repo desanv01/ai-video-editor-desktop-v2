@@ -105,7 +105,8 @@ async def exercise(case,root):
                 if case=='transcription-cancel':assert row is None
                 else:
                     video=await fresh.get(Video,vid)
-                    assert row.word_count==2 and video.audio_path.endswith('_audio.wav') and video.duration_seconds==10
+                    assert row.word_count==2 and video.audio_path.endswith('_audio.wav')
+                    assert video.duration_seconds==720 and result['duration']==10
         print('PASS',case,'external operations',calls)
     finally:
         await dispose_db()

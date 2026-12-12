@@ -692,7 +692,7 @@ async def list_projects(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/{project_id}/readiness", response_model=ProjectReadinessResponse, tags=["Workflow"])
-async def get_project_readiness(project_id: UUID, db: AsyncSession = Depends(get_db)):
+async def get_project_readiness(project_id: UUID, request: Request, db: AsyncSession = Depends(get_db)):
     """Run a non-destructive preflight for a project in either runtime mode."""
     result = await db.execute(
         select(Project)
@@ -711,6 +711,7 @@ async def get_project_readiness(project_id: UUID, db: AsyncSession = Depends(get
         project,
         video=video,
         assets=list(project.assets or []),
+        native_runtime=getattr(request.app.state, "native_runtime", None),
         settings=settings,
     )
 
@@ -1489,6 +1490,10 @@ async def list_native_project_import_orphans(
 
 
 async def _prewarm_primary_video_proxy(file_path: str) -> None:
+    # Native export creates or reuses its own proxy on demand. Eager conversion
+    # competes with the selected CPU model and can exceed the input file size.
+    if settings.is_native_desktop:
+        return
     try:
         await prewarm_render_proxy(file_path)
         logger.info("Editing proxy ready for %s", file_path)
@@ -1681,6 +1686,7 @@ async def update_project_asset_metadata(
 
     metadata_json = dict(asset.metadata_json or {})
     user_metadata = dict(metadata_json.get("user_metadata") or {})
+    user_metadata["slide_page_mode"] = request.slide_page_mode or ("range" if scope else "auto")
     if scope is None:
         user_metadata.pop("slide_page_start", None)
         user_metadata.pop("slide_page_end", None)

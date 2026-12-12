@@ -68,6 +68,7 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
   const [videoFilename, setVideoFilename] = useState<string>("");
   const [selectedVideo, setSelectedVideo] = useState<Video | null>(null);
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+  const [connectionChecks, setConnectionChecks] = useState<Record<string, boolean>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [nativeModelsOpen, setNativeModelsOpen] = useState(false);
   const [restoreNativeModelsFocus, setRestoreNativeModelsFocus] = useState(false);
@@ -274,6 +275,8 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
         )}
         {view === "upload" && (
           <UploadPanel
+            connectionChecks={connectionChecks}
+            settingsOpen={settingsOpen || nativeModelsOpen}
             project={selectedProject}
             existingVideo={selectedVideo}
             onUpload={handleUpload}
@@ -282,6 +285,9 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
         )}
         {view === "processing" && videoId && (
           <ProcessingView
+            key={videoId}
+            onOpenSettings={openSettings}
+            onBack={handleBackToDashboard}
             videoId={videoId}
             onComplete={handleProcessingComplete}
           />
@@ -299,6 +305,12 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
         isOpen={settingsOpen && !nativeModelsOpen}
         onClose={closeSettings}
         onPreferencesSaved={onPreferencesSaved}
+        onConnectionCheck={(provider, passed) => setConnectionChecks(previous => {
+          const updated = { ...previous };
+          if (passed === null) delete updated[provider];
+          else updated[provider] = passed;
+          return updated;
+        })}
         restoreNativeModelsFocus={restoreNativeModelsFocus}
         onNativeModelsFocusRestored={() => setRestoreNativeModelsFocus(false)}
         onManageNativeModels={window.aiveDesktop ? () => {

@@ -22,12 +22,14 @@ transcribed separately, and merged with corrected timestamps.
 
 import os
 import asyncio
-import json
 import logging
+import math
 import re
+import tempfile
 from typing import List, Optional
 from config import settings
 from services.tooling import ffmpeg_binary, ffprobe_binary
+from services.progress import report_activity
 from providers.defaults import get_provider_registry
 from providers.interfaces import (
     ProviderCapability,
@@ -41,19 +43,22 @@ from providers.interfaces import (
 )
 from providers.processing_modes import ProcessingMode
 from providers.whisper_cpp import (
+    WhisperCppFailure,
     WhisperCppTranscriptionProvider,
     resolve_whisper_cpp_model_selection,
 )
 
 logger = logging.getLogger(__name__)
 
-# Maximum audio duration per Voxtral API call (~25 min to stay safely under 32K tokens)
+# Maximum audio duration per API call.
 VOXTRAL_MAX_DURATION_SEC = 20 * 60
 # Maximum file size for Whisper API
 WHISPER_MAX_FILE_SIZE = 23 * 1024 * 1024
 # Chunk duration for splitting long audio
-CHUNK_DURATION_SEC = 10 * 60  # 20 minutes with 30s overlap
+CHUNK_DURATION_SEC = 10 * 60
 CHUNK_OVERLAP_SEC = 20
+API_TRANSCRIPTION_TIMEOUT = 8 * 60
+_NON_SPEECH = re.compile(r"\[(?:blank[_ ]audio|silence|no[_ ]speech|music)\]|\((?:silence|no speech|music)\)", re.I)
 DEFAULT_ASR_CONTEXT_NOTE = (
     "English software engineering lecture with occasional Malay phrases. "
     "Preserve English technical terms such as object design, design pattern, "
@@ -70,6 +75,42 @@ PROMPT_LEAK_MARKERS = (
 )
 
 WORD_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+
+
+class TranscriptionFailure(RuntimeError):
+    """Contains only app-authored messages safe to show to the user."""
+
+
+class TranscriptionConfigurationFailure(TranscriptionFailure, ValueError):
+    pass
+
+
+class NoSpeechDetected(TranscriptionFailure):
+    pass
+
+
+def _speech_text(text: str) -> bool:
+    return bool(any(character.isalnum() for character in _NON_SPEECH.sub("", text)))
+
+
+def validate_transcript(result: dict, duration: float) -> None:
+    text = result.get("text")
+    if not isinstance(text, str):
+        raise TranscriptionFailure("The transcription provider returned an invalid transcript.")
+    if not _speech_text(text):
+        raise NoSpeechDetected("No speech was detected in the recording.")
+    for field, content_key in (("segments", "text"), ("words", "word")):
+        entries = result.get(field, [])
+        if not isinstance(entries, list) or (field == "segments" and not entries):
+            raise TranscriptionFailure("The transcription provider returned no valid segment timestamps.")
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get(content_key), str):
+                raise TranscriptionFailure("The transcription provider returned an invalid transcript entry.")
+            start, end = entry.get("start"), entry.get("end")
+            if (not isinstance(start, (int, float)) or not isinstance(end, (int, float))
+                    or not math.isfinite(start) or not math.isfinite(end)
+                    or start < 0 or end < start or (duration and end > duration + 1)):
+                raise TranscriptionFailure("The transcription timestamps are outside the recording.")
 
 
 class ExistingAPITranscriptionProvider(TranscriptionProvider):
@@ -129,11 +170,14 @@ class ExistingAPITranscriptionProvider(TranscriptionProvider):
                 request.audio_path,
                 float(duration),
                 request.language,
+                request.domain_terms,
             )
         else:
             raise RuntimeError(f"Unsupported transcription provider: {self._provider_id}")
 
         transcript = dict(transcript)
+        if settings.is_native_desktop and not transcript.get("segments"):
+            transcript["segments"] = self._service._segments_from_text(transcript.get("text", ""), duration)
         transcript["provider"] = self.metadata.provider_id
         return TranscriptionResponse(
             transcript=transcript,
@@ -217,39 +261,31 @@ class TranscriptionService:
             replace=True,
         )
 
-    def _selected_transcription_provider_id(self) -> str:
-        registry = self._registry()
-        mode_config = registry.processing_mode_for(ProviderKind.TRANSCRIPTION)
-        if mode_config.mode == ProcessingMode.LOCAL:
-            return mode_config.local_provider_id or "whisper-cpp"
-
-        return (
-            mode_config.api_provider_id
-            or registry.default_provider_id(ProviderKind.TRANSCRIPTION)
-            or settings.ASR_PROVIDER.lower()
-        )
-
-    def _transcription_provider_route(self) -> list[str]:
-        mode_config = self._registry().processing_mode_for(ProviderKind.TRANSCRIPTION)
-        provider_ids: list[str] = []
-
-        for mode in mode_config.mode_order():
+    def _transcription_provider_route(self, mode_config) -> list[tuple[ProcessingMode, str]]:
+        legs = []
+        modes = mode_config.mode_order()
+        if not mode_config.fallback_enabled:
+            modes = modes[:1]
+        for mode in modes:
             if mode == ProcessingMode.LOCAL:
-                provider_ids.append(mode_config.local_provider_id or "whisper-cpp")
+                legs.append((mode, mode_config.local_provider_id or "whisper-cpp"))
             elif mode == ProcessingMode.API:
-                provider_ids.extend(
-                    self._api_transcription_provider_ids(mode_config.api_provider_id)
+                legs.extend(
+                    (mode, provider_id)
+                    for provider_id in self._api_transcription_provider_ids(mode_config.api_provider_id)
                 )
 
         if (
-            mode_config.mode == ProcessingMode.LOCAL
+            not settings.is_native_desktop
+            and mode_config.mode == ProcessingMode.LOCAL
             and mode_config.fallback_enabled
         ):
-            provider_ids.extend(
-                self._api_transcription_provider_ids(mode_config.api_provider_id)
+            legs.extend(
+                (ProcessingMode.API, provider_id)
+                for provider_id in self._api_transcription_provider_ids(mode_config.api_provider_id)
             )
 
-        return self._dedupe_provider_ids(provider_ids)
+        return list(dict.fromkeys((mode, provider_id.strip().lower()) for mode, provider_id in legs))
 
     def _api_transcription_provider_ids(
         self,
@@ -261,6 +297,8 @@ class TranscriptionService:
             or settings.ASR_PROVIDER
             or "voxtral"
         ).strip().lower()
+        if settings.is_native_desktop:
+            return [primary or "voxtral"]
         if primary == "whisper-cpp":
             primary = settings.ASR_PROVIDER.lower() if settings.ASR_PROVIDER else "voxtral"
             if primary == "whisper-cpp":
@@ -319,14 +357,16 @@ class TranscriptionService:
         }
         """
         mode_config = self._registry().processing_mode_for(ProviderKind.TRANSCRIPTION)
-        provider_route = self._transcription_provider_route()
+        provider_route = self._transcription_provider_route(mode_config)
         if not provider_route:
-            raise RuntimeError("No transcription providers are configured for the selected mode")
+            raise TranscriptionFailure("No transcription providers are configured for the selected mode.")
 
         terms = domain_terms or settings.domain_terms_list
 
         # Get audio duration to decide if chunking is needed
         duration = await self._get_audio_duration(audio_path)
+        if settings.is_native_desktop and not duration:
+            raise TranscriptionFailure("Could not determine the extracted audio duration. Check the source audio and try again.")
         request = TranscriptionRequest(
             audio_path=audio_path,
             language=language,
@@ -338,15 +378,28 @@ class TranscriptionService:
         )
 
         attempted_providers: list[str] = []
-        failures: list[tuple[str, Exception]] = []
+        failures: list[tuple[str, str]] = []
 
-        for provider_id in provider_route:
-            attempted_providers.append(provider_id)
+        for leg, provider_id in provider_route:
+            provider_label = provider_id if provider_id in {"whisper-cpp", "voxtral", "whisper"} else leg.value
+            attempted_providers.append(provider_label)
             try:
-                response = await self._get_transcription_provider(provider_id).transcribe(
-                    request
+                provider = self._get_transcription_provider(provider_id)
+                if settings.is_native_desktop and provider.metadata.is_local != (leg == ProcessingMode.LOCAL):
+                    raise TranscriptionFailure("The selected transcription provider does not match the processing mode.")
+                model = provider.metadata.default_model
+                report_activity(
+                    "Trying the configured transcription fallback" if failures else "Starting transcription",
+                    fraction=.1, provider=provider_id, model=model,
+                    processed_seconds=0, total_seconds=duration or None,
+                    step="transcribing",
                 )
+                response = await provider.transcribe(request)
                 result = dict(response.transcript)
+                if settings.is_native_desktop:
+                    validate_transcript(result, duration)
+                if duration:
+                    result["duration"] = duration
                 fallback_from = failures[-1][0] if failures else None
                 result["provider"] = self._provider_result_label(
                     response.provider_id,
@@ -355,9 +408,10 @@ class TranscriptionService:
                 result["transcription_mode"] = mode_config.mode.value
                 result["transcription_route"] = {
                     "mode": mode_config.mode.value,
-                    "fallback_enabled": mode_config.fallback_enabled,
+                    "fallback_enabled": mode_config.fallback_enabled and len(provider_route) > 1,
                     "attempted_providers": attempted_providers,
                     "selected_provider": response.provider_id,
+                    "model": response.model,
                     "fallback_from": fallback_from,
                 }
                 logger.info(
@@ -368,36 +422,63 @@ class TranscriptionService:
                     len(result.get("segments", [])),
                     len(result.get("speakers", [])),
                 )
-                return result
-            except Exception as e:
-                failures.append((provider_id, e))
-                if not mode_config.fallback_enabled:
-                    raise
-
-                if provider_id == provider_route[-1]:
-                    break
-
-                next_provider = provider_route[len(attempted_providers)]
-                logger.warning(
-                    "Transcription provider %s failed, falling back to %s: %s",
-                    provider_id,
-                    next_provider,
-                    e,
+                report_activity(
+                    "Transcription received", fraction=.97, provider=response.provider_id,
+                    model=response.model, processed_seconds=duration or None,
+                    total_seconds=duration or None, step="transcribing",
                 )
+                return result
+            except NoSpeechDetected:
+                raise
+            except Exception as e:
+                if not settings.is_native_desktop and not mode_config.fallback_enabled:
+                    raise
+                failure = self._provider_failure(e, leg)
+                failures.append((provider_label, failure))
+                if not mode_config.fallback_enabled or len(attempted_providers) == len(provider_route):
+                    break
+                logger.warning("Transcription provider %s failed: %s", provider_label, failure)
 
         failure_summary = "; ".join(
             f"{provider_id}: {error}" for provider_id, error in failures
         )
-        raise RuntimeError(
+        raise TranscriptionFailure(
             f"Transcription failed after trying {', '.join(attempted_providers)}: "
             f"{failure_summary}"
-        )
+        ) from None
+
+    @staticmethod
+    def _provider_failure(error: Exception, leg: ProcessingMode) -> str:
+        if isinstance(error, (WhisperCppFailure, TranscriptionFailure)):
+            return str(error)
+        if leg == ProcessingMode.LOCAL:
+            return "Local Whisper could not use the selected runtime or model. Check the local model settings."
+        status = getattr(error, "status_code", None)
+        if status in (401, 403):
+            return "The API rejected its credentials. Check the provider key and permissions."
+        if status in (402, 429):
+            return "The API has reached a rate or quota limit. Check the provider account."
+        if isinstance(error, TimeoutError) or type(error).__name__ == "APITimeoutError":
+            return "The API did not complete the transcription request in time."
+        if type(error).__name__ == "APIConnectionError":
+            return "Could not connect to the transcription API. Check the network and try again."
+        return "The transcription API could not process the audio."
 
     @staticmethod
     def _provider_result_label(provider_id: str, fallback_from: Optional[str]) -> str:
         if provider_id == "whisper" and fallback_from == "voxtral":
             return "whisper_fallback"
         return provider_id
+
+    async def _api_request(self, client_factory, api_key: str, kwargs: dict):
+        try:
+            async with asyncio.timeout(API_TRANSCRIPTION_TIMEOUT):
+                client = client_factory().with_options(
+                    api_key=api_key, timeout=API_TRANSCRIPTION_TIMEOUT, max_retries=1,
+                )
+                return await client.audio.transcriptions.create(**kwargs)
+        except Exception as error:
+            raise TranscriptionFailure(self._provider_failure(error, ProcessingMode.API)) from None
 
     # ═══════════════════════════════════════════
     #  VOXTRAL (Mistral API)
@@ -411,7 +492,7 @@ class TranscriptionService:
         domain_terms: Optional[List[str]],
     ) -> dict:
         """Route to single-call or chunked transcription based on duration."""
-        if duration <= VOXTRAL_MAX_DURATION_SEC:
+        if duration <= VOXTRAL_MAX_DURATION_SEC and os.path.getsize(audio_path) <= WHISPER_MAX_FILE_SIZE:
             return await self._voxtral_single(audio_path, language, domain_terms)
         else:
             logger.info(f"Audio is {duration:.0f}s — splitting into chunks for Voxtral")
@@ -420,6 +501,7 @@ class TranscriptionService:
                 chunk_fn=lambda path, lang=language, terms=domain_terms: (
                     self._voxtral_single(path, lang, terms)
                 ),
+                provider="voxtral", model=settings.VOXTRAL_MODEL,
             )
 
     async def _voxtral_single(
@@ -436,9 +518,9 @@ class TranscriptionService:
               in the current Mistral API — we prioritize timestamps.
         """
         if not settings.MISTRAL_API_KEY:
-            raise ValueError("Mistral API key is required for Voxtral transcription")
+            raise TranscriptionConfigurationFailure("A Mistral API key is required to use Voxtral transcription.")
         kwargs = {
-            "model": "voxtral-mini-latest",
+            "model": settings.VOXTRAL_MODEL,
             "file": open(audio_path, "rb"),
             "response_format": "verbose_json",
             "timestamp_granularities": ["word", "segment"],
@@ -459,7 +541,7 @@ class TranscriptionService:
         #     kwargs["language"] = language
 
         try:
-            response = await self._get_mistral_client().with_options(api_key=settings.MISTRAL_API_KEY).audio.transcriptions.create(**kwargs)
+            response = await self._api_request(self._get_mistral_client, settings.MISTRAL_API_KEY, kwargs)
             return self._clean_transcription_result(self._parse_voxtral_response(response))
         finally:
             # Close file handle
@@ -523,27 +605,30 @@ class TranscriptionService:
         audio_path: str,
         duration: float,
         language: Optional[str],
+        domain_terms: Optional[List[str]] = None,
     ) -> dict:
         """Route to single or chunked Whisper transcription."""
         file_size = os.path.getsize(audio_path)
 
         if file_size <= WHISPER_MAX_FILE_SIZE and duration <= VOXTRAL_MAX_DURATION_SEC:
-            return await self._whisper_single(audio_path, language)
+            return await self._whisper_single(audio_path, language, domain_terms)
         else:
             logger.info(f"Audio is {duration:.0f}s / {file_size/1024/1024:.1f}MB — chunking for Whisper")
             return await self._transcribe_chunked(
                 audio_path, duration,
-                chunk_fn=lambda path, lang=language: self._whisper_single(path, lang),
+                chunk_fn=lambda path: self._whisper_single(path, language, domain_terms),
+                provider="whisper", model=settings.WHISPER_MODEL,
             )
 
     async def _whisper_single(
         self,
         audio_path: str,
         language: Optional[str] = None,
+        domain_terms: Optional[List[str]] = None,
     ) -> dict:
         """Single Whisper API call (file <= 25MB)."""
         if not settings.OPENAI_API_KEY:
-            raise ValueError("OpenAI API key is required for Whisper transcription")
+            raise TranscriptionConfigurationFailure("An OpenAI API key is required to use Whisper API transcription.")
         kwargs = {
             "model": settings.WHISPER_MODEL,
             "file": open(audio_path, "rb"),
@@ -554,12 +639,12 @@ class TranscriptionService:
             kwargs["language"] = language
 
         prompt_parts = [settings.ASR_CONTEXT_PROMPT or DEFAULT_ASR_CONTEXT_NOTE]
-        if settings.domain_terms_list:
-            prompt_parts.append(", ".join(settings.domain_terms_list[:100]))
+        if domain_terms:
+            prompt_parts.append(", ".join(domain_terms[:100]))
         kwargs["prompt"] = "\n".join(part for part in prompt_parts if part)
 
         try:
-            response = await self._get_openai_client().with_options(api_key=settings.OPENAI_API_KEY).audio.transcriptions.create(**kwargs)
+            response = await self._api_request(self._get_openai_client, settings.OPENAI_API_KEY, kwargs)
         finally:
             kwargs["file"].close()
 
@@ -616,7 +701,7 @@ class TranscriptionService:
             original_text = (seg.get("text") or "").strip()
             cleaned_text, leaked = self._strip_prompt_leak(original_text)
 
-            if cleaned_text and len(cleaned_text.split()) >= 3:
+            if cleaned_text:
                 cleaned = dict(seg)
                 cleaned["text"] = cleaned_text
                 if leaked:
@@ -639,14 +724,9 @@ class TranscriptionService:
             result["segments"] = cleaned_segments
             result["text"] = " ".join(s["text"] for s in cleaned_segments).strip()
 
-            last_clean_end = max(float(s.get("end", 0) or 0) for s in cleaned_segments)
-            if last_clean_end:
-                result["duration"] = min(float(result.get("duration", 0) or last_clean_end), last_clean_end)
         else:
-            cleaned_text, leaked = self._strip_prompt_leak(result.get("text", "") or "")
-            result["text"] = cleaned_text
-            if leaked:
-                result["segments"] = self._segments_from_text(cleaned_text, result.get("duration", 0))
+            result["segments"] = []
+            result["text"] = "" if leak_seen else self._strip_prompt_leak(result.get("text", "") or "")[0]
 
         result["words"] = cleaned_words
         return result
@@ -699,135 +779,72 @@ class TranscriptionService:
         audio_path: str,
         total_duration: float,
         chunk_fn,
+        *,
+        provider: str,
+        model: str,
     ) -> dict:
         """
         Split audio into overlapping chunks, transcribe each, and merge.
 
-        Uses 20-min chunks with 30s overlap. The overlap ensures no words
-        are lost at chunk boundaries. Duplicate segments in the overlap
-        region are de-duplicated during merge.
+        Prepare and upload one chunk at a time. Adjust timestamps to the
+        source clock and remove duplicate entries in the overlap.
         """
-        chunk_dir = os.path.join(settings.TEMP_PATH, f"chunks_{os.getpid()}")
-        os.makedirs(chunk_dir, exist_ok=True)
+        if not total_duration:
+            raise TranscriptionFailure("Could not determine the audio duration needed to prepare API chunks.")
+        all_words = []
+        all_segments = []
+        languages = set()
+        advance = CHUNK_DURATION_SEC - CHUNK_OVERLAP_SEC
+        count = 1 + math.ceil(max(0, total_duration - CHUNK_DURATION_SEC) / advance)
+        os.makedirs(settings.TEMP_PATH, exist_ok=True)
 
-        try:
-            # Split audio into chunks
-            chunks = await self._split_audio(
-                audio_path, chunk_dir, total_duration,
-                chunk_duration=CHUNK_DURATION_SEC,
-                overlap=CHUNK_OVERLAP_SEC,
-            )
+        with tempfile.TemporaryDirectory(prefix="asr-chunks-", dir=settings.TEMP_PATH) as directory:
+            chunk_path = os.path.join(directory, "audio.mp3")
+            for index in range(count):
+                offset = index * advance
+                actual_duration = min(CHUNK_DURATION_SEC, total_duration - offset)
+                await self._run_audio_tool([
+                    ffmpeg_binary(), "-v", "error", "-nostdin", "-ss", str(offset),
+                    "-i", audio_path, "-t", str(actual_duration), "-c:a", "libmp3lame",
+                    "-ar", "16000", "-ac", "1", "-b:a", "64k", "-y", chunk_path,
+                ], timeout=180, failure="Could not prepare audio for the transcription API.")
+                if os.path.getsize(chunk_path) > WHISPER_MAX_FILE_SIZE:
+                    raise TranscriptionFailure("The prepared audio exceeds the transcription API upload limit.")
+                report_activity(
+                    f"Transcribing audio part {index + 1} of {count}", provider=provider, model=model,
+                    total_seconds=total_duration, step="transcribing",
+                )
+                result = await chunk_fn(chunk_path)
+                text = result.get("text", "")
+                segments = result.get("segments") or self._segments_from_text(text, actual_duration)
+                if text and _speech_text(text):
+                    validate_transcript({**result, "segments": segments}, actual_duration)
+                    all_segments.extend({**s, "start": s["start"] + offset, "end": s["end"] + offset}
+                                        for s in segments)
+                    all_words.extend({**w, "start": w["start"] + offset, "end": w["end"] + offset}
+                                     for w in result.get("words", []))
+                    if result.get("language"):
+                        languages.add(result["language"])
+                processed = offset + actual_duration
+                report_activity(
+                    f"Transcribed audio part {index + 1} of {count}",
+                    fraction=.1 + .87 * (processed / total_duration), provider=provider, model=model,
+                    processed_seconds=processed, total_seconds=total_duration, step="transcribing",
+                )
 
-            # Transcribe each chunk
-            all_words = []
-            all_segments = []
-            all_text = []
-            all_speakers = {}
-
-            for chunk in chunks:
-                logger.info(f"Transcribing chunk {chunk['index']+1}/{len(chunks)} "
-                            f"(offset={chunk['offset']:.0f}s)")
-
-                result = await chunk_fn(chunk["path"])
-                offset = chunk["offset"]
-
-                all_text.append(result.get("text", ""))
-
-                # Offset timestamps and collect
-                for w in result.get("words", []):
-                    w["start"] += offset
-                    w["end"] += offset
-                    all_words.append(w)
-
-                for s in result.get("segments", []):
-                    s["start"] += offset
-                    s["end"] += offset
-                    all_segments.append(s)
-
-                for sp in result.get("speakers", []):
-                    label = sp["label"]
-                    all_speakers[label] = all_speakers.get(label, 0) + sp["segments_count"]
-
-            # De-duplicate overlapping segments
-            all_segments = self._deduplicate_segments(all_segments)
-            all_words = self._deduplicate_words(all_words)
-
-            speakers = [
-                {"label": label, "segments_count": count}
-                for label, count in sorted(all_speakers.items())
-            ]
-
-            return {
-                "text": " ".join(all_text),
-                "language": "mixed",  # Chunked mode does not reliably detect one language.
-                "duration": total_duration,
-                "words": all_words,
-                "segments": all_segments,
-                "speakers": speakers,
-            }
-
-        finally:
-            # Cleanup chunk files
-            for chunk in chunks if 'chunks' in dir() else []:
-                try:
-                    os.remove(chunk["path"])
-                except OSError:
-                    pass
-            try:
-                os.rmdir(chunk_dir)
-            except OSError:
-                pass
-
-    async def _split_audio(
-        self,
-        audio_path: str,
-        output_dir: str,
-        total_duration: float,
-        chunk_duration: float = CHUNK_DURATION_SEC,
-        overlap: float = CHUNK_OVERLAP_SEC,
-    ) -> List[dict]:
-        """Split audio into overlapping WAV chunks using ffmpeg."""
-        chunks = []
-        offset = 0.0
-        idx = 0
-        step = chunk_duration - overlap
-
-        while offset < total_duration:
-            chunk_path = os.path.join(output_dir, f"chunk_{idx:04d}.mp3")
-            actual_duration = min(chunk_duration, total_duration - offset)
-
-            cmd = [
-    ffmpeg_binary(), "-i", audio_path,
-    "-ss", str(offset),
-    "-t", str(actual_duration),
-    "-acodec", "libmp3lame",
-    "-ar", "16000",
-    "-ac", "1",
-    "-b:a", "64k",
-    "-y", chunk_path,
-]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            _, stderr = await proc.communicate()
-
-            if proc.returncode != 0:
-                logger.error(f"ffmpeg chunk split failed: {stderr.decode()[:200]}")
-                raise RuntimeError(f"Failed to split audio at offset {offset}")
-
-            chunks.append({
-                "path": chunk_path,
-                "offset": offset,
-                "duration": actual_duration,
-                "index": idx,
-            })
-
-            offset += step
-            idx += 1
-
-        logger.info(f"Split audio into {len(chunks)} chunks "
-                     f"({chunk_duration}s each, {overlap}s overlap)")
-        return chunks
+        segments = self._deduplicate_segments(all_segments)
+        speakers = {}
+        for segment in segments:
+            if speaker := segment.get("speaker"):
+                speakers[speaker] = speakers.get(speaker, 0) + 1
+        return {
+            "text": " ".join(segment["text"] for segment in segments),
+            "language": next(iter(languages)) if len(languages) == 1 else "mixed",
+            "duration": total_duration,
+            "words": self._deduplicate_words(all_words),
+            "segments": segments,
+            "speakers": [{"label": label, "segments_count": count} for label, count in sorted(speakers.items())],
+        }
 
     @staticmethod
     def _deduplicate_segments(segments: List[dict]) -> List[dict]:
@@ -851,7 +868,8 @@ class TranscriptionService:
             overlap_duration = max(0, overlap_end - overlap_start)
 
             seg_duration = seg["end"] - seg["start"]
-            if seg_duration > 0 and overlap_duration / seg_duration > 0.5:
+            if (seg_duration > 0 and overlap_duration / seg_duration > 0.5
+                    and seg["text"].strip().casefold() == prev["text"].strip().casefold()):
                 # Skip duplicate — keep the earlier one
                 continue
             deduped.append(seg)
@@ -895,6 +913,52 @@ class TranscriptionService:
     # ═══════════════════════════════════════════
 
     @staticmethod
+    async def _run_audio_tool(command: list[str], *, timeout: float, failure: str) -> bytes:
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(
+            *command, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        ))
+        process = None
+        completion = None
+        try:
+            async with asyncio.timeout(timeout):
+                process = await asyncio.shield(launch)
+                completion = asyncio.create_task(process.communicate())
+                output, _ = await asyncio.shield(completion)
+        except (asyncio.CancelledError, TimeoutError):
+            # Keep the process handle available even if cancellation raced launch.
+            async def cleanup():
+                child = process if process is not None else await launch
+                if child.returncode is None:
+                    try:
+                        child.kill()
+                    except ProcessLookupError:
+                        pass
+                if completion is None:
+                    await child.communicate()
+                else:
+                    await completion
+
+            owner = asyncio.create_task(cleanup())
+            while not owner.done():
+                try:
+                    await asyncio.shield(owner)
+                except asyncio.CancelledError:
+                    continue
+                except OSError:
+                    break
+            if not owner.cancelled():
+                owner.exception()
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            raise TranscriptionFailure(failure) from None
+        except OSError:
+            raise TranscriptionFailure(failure) from None
+        if process.returncode:
+            raise TranscriptionFailure(failure)
+        return output
+
+    @staticmethod
     async def _get_audio_duration(audio_path: str) -> float:
         """Get audio duration in seconds using ffprobe."""
         cmd = [
@@ -903,15 +967,13 @@ class TranscriptionService:
             "-of", "csv=p=0",
             audio_path,
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        stdout, _ = await proc.communicate()
-
         try:
-            return float(stdout.decode().strip())
-        except (ValueError, AttributeError):
-            logger.warning(f"Could not determine duration for {audio_path}, defaulting to 0")
+            stdout = await TranscriptionService._run_audio_tool(
+                cmd, timeout=30, failure="Could not read the extracted audio duration.",
+            )
+            duration = float(stdout.decode().strip())
+            return duration if math.isfinite(duration) and duration > 0 else 0.0
+        except (TranscriptionFailure, ValueError):
             return 0.0
 
 

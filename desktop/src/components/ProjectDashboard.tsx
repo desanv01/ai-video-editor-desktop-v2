@@ -209,7 +209,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
       return;
     }
 
-    if (BUSY_VIDEO_STATUSES.has(linkedVideo.status)) {
+    if (linkedVideo.status === "failed" || BUSY_VIDEO_STATUSES.has(linkedVideo.status)) {
       onContinue({ project, video: linkedVideo, nextView: "processing" });
       return;
     }

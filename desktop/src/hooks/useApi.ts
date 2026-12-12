@@ -18,6 +18,7 @@ export function useProcessingStatus(videoId: string | null, intervalMs = 2500, p
     if (!videoId) return;
 
     let active = true;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
 
     const poll = async () => {
       try {
@@ -33,15 +34,15 @@ export function useProcessingStatus(videoId: string | null, intervalMs = 2500, p
         if (terminal.includes(s.status) && !renderJobActive) return;
 
         // Continue polling
-        if (active) setTimeout(poll, intervalMs);
+        if (active) timeout = setTimeout(poll, intervalMs);
       } catch (e) {
         if (active) setError(api.friendlyErrorMessage(e));
-        if (active) setTimeout(poll, intervalMs * 2); // slower retry on error
+        if (active) timeout = setTimeout(poll, intervalMs * 2); // slower retry on error
       }
     };
 
     poll();
-    return () => { active = false; };
+    return () => { active = false; clearTimeout(timeout); };
   }, [videoId, intervalMs, pollKey]);
 
   return { status, error };

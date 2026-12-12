@@ -162,6 +162,7 @@ export interface ProjectAssetSyncUpdateRequest {
 }
 
 export interface ProjectAssetMetadataUpdateRequest {
+  slide_page_mode?: "entire" | "auto" | "range";
   slide_page_start: number | null;
   slide_page_end: number | null;
 }
@@ -960,6 +961,20 @@ export interface ProcessingStatus {
   current_step: string;
   current_step_label: string;
   progress_percent: number;
+  active_steps?: string[];
+  updated_at?: string | null;
+  eta_seconds?: number | null;
+  warnings?: string[];
+  step_progress?: Record<string, {
+    fraction?: number | null;
+    message?: string;
+    updated_at?: string;
+    provider?: string;
+    model?: string;
+    processed_seconds?: number;
+    total_seconds?: number;
+    elapsed_seconds?: number;
+  }>;
   steps_completed: string[];
   steps_failed: Record<string, { error: string; elapsed_seconds: number; failed_at?: string }>;
   steps_timing: Record<string, { elapsed_seconds: number; summary?: Record<string, unknown>; error?: string }>;
@@ -1001,6 +1016,7 @@ export interface ReadinessIssue {
 }
 
 export interface ReadinessCapability {
+  provider?: string | null;
   id: string;
   label: string;
   configured: boolean;
@@ -1016,6 +1032,7 @@ export interface ReadinessStorage {
   writable: boolean;
   free_bytes: number;
   total_bytes: number;
+  estimated_work_bytes?: number;
   required_free_bytes: number;
   enough_free_space: boolean;
 }
@@ -1033,6 +1050,13 @@ export interface ProductReadiness {
 }
 
 export interface ProjectReadiness extends ProductReadiness {
+  transcription?: {
+    mode: string;
+    order: string[];
+    local_model: string;
+    api_provider: string;
+    fallback_enabled: boolean;
+  };
   project_id: string;
   video_id: string | null;
   workflow_state: WorkflowState;
