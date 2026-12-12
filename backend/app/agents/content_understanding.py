@@ -20,7 +20,8 @@ import uuid
 import logging
 from typing import List
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, delete
+from services.progress import report_activity, warn_analysis
 from db.models import Video, Transcript, Segment, SegmentType, VideoStatus
 from services.llm import llm_service
 from providers import ProviderKind
@@ -122,16 +123,21 @@ async def _run_content_understanding_agent(video_id: str, db: AsyncSession) -> d
     batch_size = 5
 
     for batch_start in range(0, len(chunks), batch_size):
+        report_activity(f"Analyzing sections {batch_start + 1}–{min(batch_start + batch_size, len(chunks))} of {len(chunks)}",
+                        fraction=batch_start / len(chunks))
         batch = chunks[batch_start:batch_start + batch_size]
 
         # RAG: retrieve relevant course materials for this batch
         batch_query = " ".join([c["text"][:150] for c in batch])
-        rag_results = await rag_service.search(
-            query=batch_query[:500],
-            top_k=4,
-            source_type="course_material",
-            score_threshold=0.3,
-        )
+        try:
+            rag_results = await rag_service.search(
+                query=batch_query[:500], top_k=4, source_type="course_material", score_threshold=0.3,
+            )
+        except Exception:
+            if not settings.is_native_desktop:
+                raise
+            warn_analysis("Course material search failed. Content analysis used the transcript alone.")
+            rag_results = []
 
         if rag_results:
             context_parts = []
@@ -174,9 +180,16 @@ async def _run_content_understanding_agent(video_id: str, db: AsyncSession) -> d
                 max_tokens=4096,
             )
             analyzed = response.get("segments", [])
+            if not isinstance(analyzed, list) or not all(isinstance(a, dict) for a in analyzed):
+                raise ValueError("Invalid content result")
+            for entry in analyzed:
+                float(entry.get("importance_score", 0.5))
+                if not isinstance(entry.get("segment_type", ""), str):
+                    raise ValueError("Invalid segment type")
             all_analyzed.extend(analyzed)
             logger.info(f"  Batch {batch_start//batch_size + 1}: analyzed {len(analyzed)} segments")
         except Exception as e:
+            warn_analysis("Some sections used local content rules. Check the topic labels.")
             logger.warning(f"  Batch {batch_start//batch_size + 1} failed: {e}")
             for i, chunk in enumerate(batch):
                 all_analyzed.append(_fallback_content_analysis(batch_start + i, chunk))
@@ -187,6 +200,13 @@ async def _run_content_understanding_agent(video_id: str, db: AsyncSession) -> d
         video = current.scalar_one_or_none()
         if not video:
             raise ValueError(f"Video {video_id} not found")
+        # An interrupted attempt may already have committed its segments. Replace
+        # only unreviewed generated rows within this same writer transaction.
+        existing = (await db.execute(select(Segment).where(Segment.video_id == video_id))).scalars().all()
+        if any(seg.is_teacher_modified or seg.teacher_note or seg.teacher_action for seg in existing):
+            raise ValueError("This project has saved decisions. Reopen the saved review before regenerating sections.")
+        if existing:
+            await db.execute(delete(Segment).where(Segment.video_id == video_id))
     type_map = {
         "core_content": SegmentType.CORE_CONTENT,
         "example": SegmentType.EXAMPLE,
@@ -203,7 +223,7 @@ async def _run_content_understanding_agent(video_id: str, db: AsyncSession) -> d
         meta = chunk.get("metadata", {})
         analysis = next(
             (a for a in all_analyzed if a.get("segment_index") == i),
-            {}
+            _fallback_content_analysis(i, chunk)
         )
 
         # Extract speaker from chunk metadata

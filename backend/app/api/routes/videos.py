@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import List, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, BackgroundTasks
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, BackgroundTasks, Request
 from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -115,7 +115,9 @@ from services.render_jobs import (
     get_latest_render_job,
     request_render_cancel,
 )
-from services.job_adapter import pipeline_job, render_job as normalize_render_job
+from desktop_native.jobs import ACTIVE_JOB_STATUSES
+from services.analysis_jobs import snapshot_analysis_progress
+from services.job_adapter import analysis_job, pipeline_job, render_job as normalize_render_job
 from services.readiness import build_project_readiness
 from services.product_workflow import map_legacy_status, workflow_label
 from services.upload_limits import max_upload_size_bytes, upload_limit_label
@@ -289,10 +291,62 @@ async def upload_video(
 async def start_video_processing(
     video_id: str,
     background_tasks: BackgroundTasks,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    if settings.is_native_desktop:
+        return await _start_native_analysis(video_id, request, db, resume=True)
     async with _PROCESSING_START_LOCK:
         return await _start_video_processing(video_id, background_tasks, db)
+
+
+def _native_analysis(request: Request):
+    runtime = getattr(request.app.state, "native_runtime", None)
+    return getattr(runtime, "analysis_jobs", None)
+
+
+async def _start_native_analysis(video_id: str, request: Request, db: AsyncSession, *, resume: bool):
+    service = _native_analysis(request)
+    if service is None:
+        raise HTTPException(503, "The native analysis service is not ready.")
+    async with _PROCESSING_START_LOCK:
+        video = await db.get(Video, video_id)
+        if video is None:
+            raise HTTPException(404, "Video not found")
+        video_id = str(video.id)
+        status = video.status.value
+        attempt = await service.latest(video_id)
+        if attempt and attempt["status"] in ACTIVE_JOB_STATUSES:
+            status = "processing"
+            message = "Processing is already running."
+        elif status in {"awaiting_review", "completed", "rendering"}:
+            message = "Rendering is already running." if status == "rendering" else "This video has already been processed."
+        elif get_active_render_job(video_id):
+            status = "rendering"
+            message = "Rendering is already running."
+        else:
+            await load_and_apply_persisted_ai_settings(db)
+            if _local_transcription_preflight_error():
+                raise HTTPException(409, "Local transcription is selected but the runtime or model is unavailable. Check AI Settings or select an available provider.")
+            await db.commit()
+            disposition, attempt = await service.start(video_id, resume=resume)
+            if disposition == "missing":
+                raise HTTPException(404, "Video not found")
+            if disposition == "unavailable":
+                raise HTTPException(503, "The native analysis service is shutting down.")
+            status = "processing" if disposition == "already_running" else disposition
+            message = {
+                "processing": "Processing started.",
+                "already_running": "Processing is already running.",
+                "rendering": "Rendering is already running.",
+            }.get(disposition, "This video has already been processed.")
+    return {
+        "status": status,
+        "video_id": video_id,
+        "message": message,
+        "workflow_state": map_legacy_status(video_status=status).value,
+        "job": analysis_job(attempt) if attempt else pipeline_job(video_id, legacy_status=status),
+    }
 
 
 async def _start_video_processing(
@@ -357,10 +411,34 @@ async def _start_video_processing(
 async def retry_video_processing(
     video_id: str,
     background_tasks: BackgroundTasks,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    mode: Literal["resume", "restart"] = "resume",
 ):
-    """Retry a failed analysis using the existing idempotent process route."""
-    return await start_video_processing(video_id, background_tasks, db)
+    """Retry on the original project, optionally starting without saved stage checkpoints."""
+    if settings.is_native_desktop:
+        return await _start_native_analysis(video_id, request, db, resume=mode == "resume")
+    return await start_video_processing(video_id, background_tasks, request, db)
+
+
+@router.post("/videos/{video_id}/process/cancel", tags=["Videos"])
+async def cancel_video_processing(video_id: str, request: Request, db: AsyncSession = Depends(get_db)):
+    service = _native_analysis(request)
+    if service is None:
+        raise HTTPException(409, "Analysis cancellation is available in the native desktop engine.")
+    video = await db.get(Video, video_id)
+    if video is None:
+        raise HTTPException(404, "Video not found")
+    video_id = str(video.id)
+    attempt = await service.cancel(video_id)
+    if attempt is None:
+        raise HTTPException(409, "No active analysis attempt to cancel.")
+    return {
+        "status": "cancel_requested",
+        "video_id": video_id,
+        "message": "Stopping processing safely.",
+        "job": analysis_job(attempt),
+    }
 
 
 @router.get("/videos", response_model=List[VideoResponse], tags=["Videos"])
@@ -394,7 +472,7 @@ async def get_video(video_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/videos/{video_id}/status", tags=["Videos"])
-async def get_processing_status(video_id: str, db: AsyncSession = Depends(get_db)):
+async def get_processing_status(video_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """
     Get processing status — used by the desktop app for polling.
 
@@ -410,8 +488,19 @@ async def get_processing_status(video_id: str, db: AsyncSession = Depends(get_db
     if not video:
         raise HTTPException(404, "Video not found")
 
-    # Get live pipeline/render progress (in-memory, detailed)
-    progress = get_pipeline_progress(str(video_id))
+    video_id = str(video.id)
+    analysis = _native_analysis(request)
+    attempt = await analysis.latest(video_id) if analysis else None
+    attempt_state = attempt["status"] if attempt else None
+    analysis_active = attempt_state in ACTIVE_JOB_STATUSES
+    if analysis_active:
+        progress = snapshot_analysis_progress(video_id)
+        if progress.get("current_step") == "unknown":
+            progress = attempt["result"].get("progress", {})
+    elif attempt:
+        progress = attempt["result"].get("progress", {})
+    else:
+        progress = {} if settings.is_native_desktop else get_pipeline_progress(video_id)
     render_job = get_latest_render_job(str(video_id))
     render_active = bool(render_job and render_job.get("status") in {"queued", "running", "cancel_requested"})
     if video.status == VideoStatus.RENDERING and not render_active:
@@ -427,10 +516,28 @@ async def get_processing_status(video_id: str, db: AsyncSession = Depends(get_db
             )
         await db.commit()
         await db.refresh(video)
-    current_step = progress.get("current_step", video.status.value)
-    current_step_label = progress.get("current_step_label", video.status.value)
+    status = video.status.value
+    error = video.error_message
+    if analysis_active:
+        status = status if status in {"processing", "transcribing", "analyzing", "planning"} else "processing"
+        error = None
+    elif attempt_state == "completed" and status in {"processing", "transcribing", "analyzing", "planning"}:
+        status = "awaiting_review"
+        error = None
+    elif attempt_state in {"failed", "cancelled", "interrupted"} and not render_active:
+        status = "failed"
+        error = attempt["error"]
+    managed_job = analysis_job(attempt, progress=progress) if attempt else None
+    current_step = progress.get("current_step", status)
+    current_step_label = progress.get("current_step_label", status)
     progress_percent = progress.get("progress_percent", 0)
     total_elapsed_seconds = progress.get("total_elapsed_seconds", 0)
+    if managed_job:
+        progress_percent = managed_job["progress_percent"]
+        if attempt_state != "running":
+            current_step_label = managed_job["message"]
+        if attempt_state == "completed":
+            current_step = "awaiting_review"
     if render_active or video.status == VideoStatus.RENDERING:
         current_step = "rendering"
         current_step_label = (render_job or {}).get("phase_label") or "Rendering final video..."
@@ -438,24 +545,27 @@ async def get_processing_status(video_id: str, db: AsyncSession = Depends(get_db
         total_elapsed_seconds = (render_job or {}).get("elapsed_seconds", total_elapsed_seconds)
 
     unified_render_job = normalize_render_job(render_job, video_id=video_id)
-    unified_job = unified_render_job or pipeline_job(
+    use_analysis = attempt and (analysis_active or not unified_render_job or (
+        attempt_state in {"failed", "cancelled", "interrupted"} and not render_active
+    ))
+    unified_job = (managed_job if use_analysis else unified_render_job) or pipeline_job(
         video_id,
-        legacy_status=video.status.value,
+        legacy_status=status,
         progress=progress,
-        error=video.error_message,
+        error=error,
     )
     workflow_state = map_legacy_status(
-        video_status=video.status.value,
+        video_status=status,
         has_source=True,
         has_edit_plan=video.edit_plan is not None,
         has_render_output=bool(video.processed_video_path),
     )
     return {
         "video_id": str(video.id),
-        "status": video.status.value,
+        "status": status,
         "workflow_state": workflow_state.value,
         "workflow_label": workflow_label(workflow_state),
-        "error_message": video.error_message,
+        "error_message": error,
         # Live pipeline progress
         "current_step": current_step,
         "current_step_label": current_step_label,
@@ -464,13 +574,18 @@ async def get_processing_status(video_id: str, db: AsyncSession = Depends(get_db
         "steps_failed": progress.get("steps_failed", {}),
         "steps_timing": progress.get("steps_timing", {}),
         "total_elapsed_seconds": total_elapsed_seconds,
+        "step_progress": progress.get("step_progress", {}),
+        "active_steps": progress.get("active_steps", []) if analysis_active or not attempt else [],
+        "updated_at": progress.get("updated_at") or (managed_job or {}).get("updated_at"),
+        "eta_seconds": progress.get("eta_seconds") if attempt_state == "running" or not attempt else None,
+        "warnings": progress.get("warnings", []),
         "render_job": render_job,
         "job": unified_job,
     }
 
 
 @router.get("/videos/{video_id}/readiness", tags=["Workflow"])
-async def get_video_readiness(video_id: str, db: AsyncSession = Depends(get_db)):
+async def get_video_readiness(video_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Return the same preflight contract for legacy videos without a project UI."""
     result = await db.execute(
         select(Video)
@@ -493,6 +608,7 @@ async def get_video_readiness(video_id: str, db: AsyncSession = Depends(get_db))
         video=video,
         assets=list(project.assets or []),
         settings=settings,
+        native_runtime=getattr(request.app.state, "native_runtime", None),
     )
 
 
@@ -1777,25 +1893,38 @@ async def test_provider_connection(
 ):
     """Check the selected provider through the authenticated API boundary.
 
-    Provider ``health`` checks are deliberately non-destructive and do not
-    send user content.  The response says whether a provider is configured and
-    usable; no key material is returned.
+    Desktop cloud cards make an explicit connection test with no project content.
+    Other provider IDs keep their existing local health behavior.
     """
     await load_and_apply_persisted_ai_settings(db)
     registry = get_provider_registry()
+    from services.provider_connection import PROVIDER_CARD_ROUTES, check_cloud_connection
+
+    native = settings.is_native_desktop
+    provider_id = PROVIDER_CARD_ROUTES.get(request.provider_id, request.provider_id) if native else request.provider_id
     provider = None
     for candidate in registry.list():
-        if candidate.metadata.provider_id == request.provider_id:
+        if candidate.metadata.provider_id == provider_id:
             provider = candidate
             break
     if provider is None:
         raise HTTPException(404, f"Provider '{request.provider_id}' is not registered")
+    family = provider.metadata.provider_name
+    model = request.model or provider.metadata.default_model
+    if native and family in PROVIDER_CARD_ROUTES:
+        return {
+            "schema_version": "phase8.provider-test.v1",
+            "provider_id": provider.metadata.provider_id,
+            "kind": provider.metadata.kind.value,
+            "model": model,
+            **await check_cloud_connection(settings, family, model),
+        }
     health = await provider.health()
     return {
         "schema_version": "phase8.provider-test.v1",
         "provider_id": provider.metadata.provider_id,
         "kind": provider.metadata.kind.value,
-        "model": request.model or provider.metadata.default_model,
+        "model": model,
         "status": health.status.value,
         "configured": health.status.value != "not_configured",
         "usable": health.status.value == "available",
@@ -2407,7 +2536,7 @@ def _local_transcription_preflight_error() -> str | None:
         for item in (settings.AI_TRANSCRIPTION_HYBRID_FALLBACK_ORDER or "").split(",")
         if item.strip()
     ]
-    local_is_required = (mode == "local" and not bool(fallback_enabled)) or (
+    local_is_required = (mode == "local" and (settings.is_native_desktop or not fallback_enabled)) or (
         mode == "hybrid"
         and not bool(fallback_enabled)
         and (not fallback_order or fallback_order[0] == "local")

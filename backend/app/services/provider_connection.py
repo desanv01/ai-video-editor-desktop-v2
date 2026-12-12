@@ -1,0 +1,74 @@
+"""Explicit tests of the cloud connections configured for Desktop Settings."""
+
+from urllib.parse import urlsplit
+
+import httpx
+
+
+PROVIDER_CARD_ROUTES = {
+    "mistral": "voxtral",
+    "openai": "openai-embeddings",
+    "deepseek": "deepseek-v4-flash",
+    "alibaba": "qwen-3.7-plus",
+}
+
+
+async def check_cloud_connection(settings, family: str, model: str | None) -> dict:
+    settings_fields = {
+        "mistral": (settings.MISTRAL_API_KEY, settings.MISTRAL_BASE_URL),
+        "openai": (settings.OPENAI_API_KEY, "https://api.openai.com/v1"),
+        "deepseek": (settings.DEEPSEEK_API_KEY, settings.DEEPSEEK_BASE_URL),
+        "alibaba": (settings.ALIBABA_API_KEY, settings.ALIBABA_BASE_URL),
+    }
+    key, base = settings_fields[family]
+    configured = bool(key)
+
+    def result(code: str, message: str, *, contacted: bool = True) -> dict:
+        return {
+            "status": code, "configured": configured, "usable": code == "available",
+            "network_tested": contacted, "message": message, "details": {},
+        }
+
+    if not configured:
+        return result("not_configured", "Save a provider key, then test the connection.", contacted=False)
+    url = urlsplit(base)
+    if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
+        return result("invalid_endpoint", "The configured provider endpoint is invalid.", contacted=False)
+
+    # Use the chat endpoint for compatible deployments where model aliases can be
+    # callable even when they are absent from the vendor's catalog.
+    chat = family in {"deepseek", "alibaba"}
+    try:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=False) as client:
+            headers = {"Authorization": f"Bearer {key}"}
+            if chat:
+                response = await client.post(base.rstrip("/") + "/chat/completions", headers=headers, json={
+                    "model": model, "messages": [{"role": "user", "content": "Reply OK."}], "max_tokens": 16,
+                })
+            else:
+                response = await client.get(base.rstrip("/") + "/models", headers=headers)
+    except httpx.RequestError:
+        return result("network_error", "Could not reach the provider. Check your connection and try again.")
+
+    if response.status_code in {401, 403}:
+        return result("authentication_failed", "The provider rejected this key or its permissions.")
+    if response.status_code in {400, 404, 422}:
+        return result("model_unavailable", "The provider did not accept the configured model or endpoint.")
+    if response.status_code in {402, 429}:
+        return result("limited", "The provider reported a quota, billing, or rate limit.")
+    if not response.is_success:
+        return result("unavailable", "The provider could not complete the connection test.")
+
+    try:
+        payload = response.json()
+        entries = payload.get("choices" if chat else "data") if isinstance(payload, dict) else None
+    except ValueError:
+        entries = None
+    if not isinstance(entries, list) or (chat and not entries):
+        return result("unexpected_response", "The provider returned an unexpected response.")
+    if not chat and model and not any(
+        isinstance(item, dict) and (item.get("id") == model or model in (item.get("aliases") or []))
+        for item in entries
+    ):
+        return result("model_unavailable", "The key was accepted, but the configured model was not in its catalog.")
+    return result("available", "The provider accepted the connection test.")

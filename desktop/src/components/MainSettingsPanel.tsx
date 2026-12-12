@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import * as api from "../lib/api";
+import { defaultAppSettings, readWorkspacePreferences, storeWorkspacePreferences } from "../workspacePreferences";
 import type {
   AICapabilitySettings,
   AIProcessingMode,
@@ -46,6 +47,8 @@ interface Props {
   isOpen: boolean;
   onClose: () => void;
   onManageNativeModels?: () => void;
+  onConnectionCheck?: (provider: string, passed: boolean | null) => void;
+  onPreferencesSaved?: (settings: AppSettings, resetTours: boolean) => void;
 }
 
 type SettingsTabId = "ai" | "providers" | "export" | "appearance" | "models" | "tours";
@@ -205,51 +208,31 @@ function formatModelState(model: LocalTranscriptionModel): string {
   return model.downloaded ? "Ready" : "Not downloaded";
 }
 
-function localStorageSettings(): AppSettings {
-  const raw = window.localStorage.getItem("ai-video-editor.settings");
-  if (raw) {
-    try {
-      return { ...defaultAppSettings(), ...JSON.parse(raw) };
-    } catch {
-      return defaultAppSettings();
-    }
-  }
-  return defaultAppSettings();
-}
-
-function defaultAppSettings(): AppSettings {
-  return {
-    backend_url: "http://localhost:8000",
-    asr_provider: "voxtral",
-    domain_terms: [],
-    auto_accept_threshold: 0.85,
-    export_folder: null,
-    appearance_theme: "dark",
-    interface_density: "comfortable",
-    guided_tours_enabled: true,
-    guided_hints_enabled: true,
-  };
-}
-
 async function loadDesktopSettings(): Promise<AppSettings> {
+  if (window.aiveDesktop) return readWorkspacePreferences();
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     return { ...defaultAppSettings(), ...(await invoke<AppSettings>("load_settings")) };
   } catch {
-    return localStorageSettings();
+    return readWorkspacePreferences();
   }
 }
 
 async function saveDesktopSettings(settings: AppSettings): Promise<void> {
+  if (window.aiveDesktop) {
+    storeWorkspacePreferences(settings);
+    return;
+  }
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke("save_settings", { settings });
   } catch {
-    window.localStorage.setItem("ai-video-editor.settings", JSON.stringify(settings));
+    storeWorkspacePreferences(settings);
   }
 }
 
 async function chooseDirectory(currentValue: string): Promise<string | null> {
+  if (window.aiveDesktop) return window.aiveDesktop.chooseExportFolder(currentValue || null);
   try {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
@@ -264,7 +247,7 @@ async function chooseDirectory(currentValue: string): Promise<string | null> {
   }
 }
 
-export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, restoreNativeModelsFocus = false, onNativeModelsFocusRestored }: Props) {
+export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManageNativeModels, onPreferencesSaved, restoreNativeModelsFocus = false, onNativeModelsFocusRestored }: Props) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>("ai");
   const manageNativeModelsButtonRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
@@ -367,7 +350,19 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
   const [saving, setSaving] = useState(false);
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
+  const keyRevision = useRef(0);
+  const invalidateChecks = (providers: string[]) => {
+    keyRevision.current += 1;
+    setProviderTests(previous => {
+      const updated = { ...previous };
+      for (const provider of providers) delete updated[provider];
+      return updated;
+    });
+    for (const provider of providers) onConnectionCheck?.(provider, null);
+  };
   const [providerTests, setProviderTests] = useState<Record<string, ProviderTestSummary>>({});
+  const [resetTours, setResetTours] = useState(false);
+  const [loadErrors, setLoadErrors] = useState<Partial<Record<"ai" | "models" | "export", string>>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -382,31 +377,47 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
   );
 
   const loadPanel = async () => {
+    const session = panelSessionRef.current;
     setLoading(true);
     setError(null);
+    setLoadErrors({});
     try {
       const nextDesktopSettings = await loadDesktopSettings();
+      if (panelSessionRef.current !== session) return;
       setDesktopSettings(nextDesktopSettings);
+      setResetTours(false);
 
-      const [nextBackendSettings, nextCatalog, nextExportCatalog] = await Promise.all([
+      const [ai, models, presets] = await Promise.allSettled([
         api.getAISettings(),
         api.getLocalTranscriptionModels(),
         api.getExportPresets(),
       ]);
 
-      setBackendSettings(nextBackendSettings);
+      if (panelSessionRef.current !== session) return;
+      const nextCatalog = models.status === "fulfilled" ? models.value : null;
       setCatalog(nextCatalog);
-      setExportCatalog(nextExportCatalog);
-      setPreferredMode(nextBackendSettings.preferred_processing_mode);
-      setFallbackEnabled(nextBackendSettings.fallback_enabled);
-      setCapabilities(normalizeCapabilities(nextBackendSettings));
-      setLocalPaths(normalizeLocalPaths(nextBackendSettings));
-      setSelectedModelId(selectedModelIdFrom(nextBackendSettings, nextCatalog));
+      setExportCatalog(presets.status === "fulfilled" ? presets.value : null);
+      if (ai.status === "fulfilled") {
+        const nextSettings = ai.value;
+        setBackendSettings(nextSettings);
+        setPreferredMode(nextSettings.preferred_processing_mode);
+        setFallbackEnabled(nextSettings.fallback_enabled);
+        setCapabilities(normalizeCapabilities(nextSettings));
+        setLocalPaths(normalizeLocalPaths(nextSettings));
+        if (nextCatalog) setSelectedModelId(selectedModelIdFrom(nextSettings, nextCatalog));
+      } else {
+        setBackendSettings(null);
+      }
+      setLoadErrors({
+        ai: ai.status === "rejected" ? api.friendlyErrorMessage(ai.reason) : undefined,
+        models: models.status === "rejected" ? api.friendlyErrorMessage(models.reason) : undefined,
+        export: presets.status === "rejected" ? api.friendlyErrorMessage(presets.reason) : undefined,
+      });
       setApiKeyDrafts({});
     } catch (err) {
-      setError(api.friendlyErrorMessage(err));
+      if (panelSessionRef.current === session) setError(api.friendlyErrorMessage(err));
     } finally {
-      setLoading(false);
+      if (panelSessionRef.current === session) setLoading(false);
     }
   };
 
@@ -515,9 +526,12 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
   };
 
   const handleChooseExportFolder = async () => {
-    const selected = await chooseDirectory(desktopSettings.export_folder ?? "");
-    if (selected !== null) {
-      setDesktopSettings(prev => ({ ...prev, export_folder: selected.trim() || null }));
+    setError(null);
+    try {
+      const selected = await chooseDirectory(desktopSettings.export_folder ?? "");
+      if (selected !== null) setDesktopSettings(prev => ({ ...prev, export_folder: selected || null }));
+    } catch (err) {
+      setError(api.friendlyErrorMessage(err));
     }
   };
 
@@ -527,7 +541,8 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
       guided_tours_enabled: true,
       guided_hints_enabled: true,
     }));
-    setNotice("Tour preferences reset.");
+    setResetTours(true);
+    setNotice("Save Settings to reset tour history.");
   };
 
   const handleUseEnvKey = async (provider: string, status: APIKeyStatus) => {
@@ -561,6 +576,7 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
         },
       });
       setBackendSettings(next);
+      invalidateChecks([provider]);
       setApiKeyDrafts(prev => ({ ...prev, [provider]: "" }));
       setNotice(`${providerLabel(provider)} key cleared.`);
     } catch (err) {
@@ -571,11 +587,19 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
   };
 
   const handleTestProvider = async (provider: string) => {
+    if (apiKeyDrafts[provider]?.trim()) {
+      setProviderTests(prev => ({ ...prev, [provider]: { configured: false, usable: false, message: "Save Settings first to test this key." } }));
+      return;
+    }
     setTestingProvider(provider);
     setError(null);
     setNotice(null);
     try {
+      const revision = keyRevision.current;
+      onConnectionCheck?.(provider, null);
       const result = await api.testProviderConnection(provider);
+      if (revision !== keyRevision.current) return;
+      if (result.network_tested) onConnectionCheck?.(provider, result.usable);
       setProviderTests(prev => ({
         ...prev,
         [provider]: { configured: result.configured, usable: result.usable, message: result.message },
@@ -596,12 +620,8 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
       let nextBackendSettings: BackendAISettings | null = null;
       let nextDesktopSettings: AppSettings = desktopSettings;
 
-      if (backendSettings && capabilities && localPaths && catalog) {
-        const selected = catalog.models.find(model => model.model_id === selectedModelId);
-        const localModelPaths = {
-          ...localPaths,
-          transcription: window.aiveDesktop ? backendSettings.local_model_paths.transcription : selected?.file_path ?? localPaths.transcription,
-        };
+      if (backendSettings && capabilities && localPaths) {
+        const selected = catalog?.models.find(model => model.model_id === selectedModelId);
         const apiKeys = Object.fromEntries(
           Object.entries(apiKeyDrafts)
             .map(([provider, value]) => [provider, window.aiveDesktop ? value : value.trim()] as const)
@@ -612,17 +632,18 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
           preferred_processing_mode: preferredMode,
           fallback_enabled: fallbackEnabled,
           capabilities,
-          local_model_paths: localModelPaths,
-          local_model_ids: {
-            transcription: window.aiveDesktop ? "small" : selectedModelId,
-          },
           domain_terms: desktopSettings.domain_terms,
         };
+        if (!window.aiveDesktop && catalog) {
+          payload.local_model_paths = { ...localPaths, transcription: selected?.file_path ?? localPaths.transcription };
+          payload.local_model_ids = { transcription: selectedModelId };
+        }
         if (Object.keys(apiKeys).length > 0) {
           payload.api_keys = apiKeys;
         }
 
         nextBackendSettings = await api.updateAISettings(payload);
+        if (Object.keys(apiKeys).length) invalidateChecks(Object.keys(apiKeys));
         nextDesktopSettings = {
           ...desktopSettings,
           asr_provider: capabilities.transcription.api_provider_id ?? desktopSettings.asr_provider,
@@ -630,6 +651,8 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
       }
 
       await saveDesktopSettings(nextDesktopSettings);
+      onPreferencesSaved?.(nextDesktopSettings, resetTours);
+      setResetTours(false);
 
       if (nextBackendSettings) {
         setBackendSettings(nextBackendSettings);
@@ -647,10 +670,11 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
   const ready = backendSettings && capabilities && localPaths;
   const localOnlyTab = LOCAL_ONLY_TABS.includes(activeTab);
   const canSave = Boolean(ready || localOnlyTab);
+  const tabError = activeTab === "providers" ? loadErrors.ai : activeTab === "appearance" || activeTab === "tours" ? undefined : loadErrors[activeTab];
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/50">
-      <aside ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={dialogHeadingId} tabIndex={-1} className="flex h-full w-full max-w-[980px] flex-col border-l border-surface-border bg-surface-raised shadow-2xl">
+      <aside ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={dialogHeadingId} tabIndex={-1} className="workspace-settings flex h-full w-full max-w-[980px] flex-col border-l border-surface-border bg-surface-raised shadow-2xl">
         <div className="flex items-center justify-between border-b border-surface-border px-5 py-4">
           <div>
             <p className="text-xs uppercase tracking-wide text-gray-500">Workspace Settings</p>
@@ -719,7 +743,8 @@ export function MainSettingsPanel({ isOpen, onClose, onManageNativeModels, resto
               </div>
             </nav>
 
-            <div className="min-w-0 flex-1 overflow-y-auto p-5">
+            <div className="workspace-settings-content min-w-0 flex-1 overflow-y-auto p-5">
+              {tabError && <div role="alert" className="mb-5 text-sm text-gray-200">{tabError} Try Refresh.</div>}
               {(error || notice) && (
                 <div className="mb-5 space-y-2">
                   {error && (
@@ -920,7 +945,7 @@ function ProvidersTab({
                 </p>
               </div>
               <span className={`rounded px-2 py-1 text-xs font-semibold ${
-                status.has_key ? "bg-emerald-500/15 text-emerald-300" : "bg-surface-overlay text-gray-500"
+                status.has_key ? "bg-surface-overlay text-gray-200" : "bg-surface-overlay text-gray-500"
               }`}>
                 {status.has_key ? status.display_value ?? "Configured" : "Missing"}
               </span>
@@ -972,7 +997,7 @@ function ProvidersTab({
             </div>
             {providerTests[provider] && (
               <p className={`mt-2 text-xs ${providerTests[provider].usable ? "text-emerald-300" : "text-yellow-200"}`} role="status">
-                {providerTests[provider].usable ? "Usable" : providerTests[provider].configured ? "Configured but unavailable" : "Not configured"}: {providerTests[provider].message}
+                {providerTests[provider].message}
               </p>
             )}
           </div>
@@ -1192,6 +1217,7 @@ function ExportTab({
           <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
             <input
               value={desktopSettings.export_folder ?? ""}
+              readOnly={Boolean(window.aiveDesktop)}
               onChange={event => onDesktopSettingsChange({ ...desktopSettings, export_folder: event.target.value || null })}
               placeholder="Choose an export folder"
               className="min-w-0 rounded-md border border-surface-border bg-surface-overlay px-3 py-2 text-sm text-gray-100 outline-none focus:border-accent"
@@ -1206,6 +1232,11 @@ function ExportTab({
             </button>
           </div>
         </label>
+        {desktopSettings.export_folder && (
+          <button type="button" className="mt-2 text-sm text-accent" onClick={() => onDesktopSettingsChange({ ...desktopSettings, export_folder: null })}>
+            Reset to default folder
+          </button>
+        )}
       </div>
       <SectionHeader title="Export Defaults" icon={Download} />
       {defaultPresets.length > 0 ? (
@@ -1334,6 +1365,19 @@ function CapabilityRow({
           Fallback
         </label>
       </div>
+      {kind === "transcription" && value.mode === "hybrid" && (
+        <label className="mb-3 grid gap-1.5 text-xs font-semibold text-gray-300">
+          Transcription priority
+          <select
+            value={value.hybrid_fallback_order?.[0] === "api" ? "api" : "local"}
+            onChange={event => onChange({ hybrid_fallback_order: event.target.value === "api" ? ["api", "local"] : ["local", "api"] })}
+            className="rounded-md border border-surface-border bg-surface-overlay px-3 py-2 text-sm text-gray-100"
+          >
+            <option value="local">Local first</option>
+            <option value="api">API first</option>
+          </select>
+        </label>
+      )}
       <div className="grid gap-3 lg:grid-cols-[1fr_1fr_1fr]">
         <label className="grid gap-1.5">
           <span className="text-xs font-semibold text-gray-400">Mode</span>

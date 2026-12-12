@@ -207,6 +207,9 @@ async def _run_fluency_agent(video_id: str, db: AsyncSession) -> dict:
 
     batch_size = 8  # Slightly smaller batches = more reliable JSON from LLM
     for batch_start in range(0, len(segments), batch_size):
+        from services.progress import report_activity
+        report_activity(f"Checking delivery in sections {batch_start + 1}–{min(batch_start + batch_size, len(segments))} of {len(segments)}",
+                        fraction=batch_start / len(segments))
         batch = segments[batch_start:batch_start + batch_size]
         batches_attempted += 1
 
@@ -233,6 +236,11 @@ async def _run_fluency_agent(video_id: str, db: AsyncSession) -> dict:
                 max_tokens=2048,
             )
             filler_results = response.get("segments", [])
+            if not isinstance(filler_results, list):
+                raise ValueError("Invalid delivery analysis")
+            for entry in filler_results:
+                int(entry.get("filler_count", 0))
+                float(entry.get("fluency_score", 1.0))
             logger.info(f"  Batch {batch_start//batch_size + 1}: analyzed {len(filler_results)} segments")
         except Exception as e:
             batches_failed += 1

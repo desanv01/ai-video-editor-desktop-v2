@@ -74,13 +74,14 @@ class NativeVisualInputs:
     slide_asset_id: Any | None
 
 
-def _native_asset_page_scope(asset: Any) -> tuple[Any, Any]:
+def _native_asset_page_scope(asset: Any) -> tuple[Any, Any, Any]:
     """The same effective page bounds consumed by _page_scope_from_asset."""
     metadata = dict(asset.metadata_json or {})
     user_metadata = metadata.get("user_metadata")
     if isinstance(user_metadata, dict):
         metadata = {**metadata, **user_metadata}
     return (
+        metadata.get("slide_page_mode"),
         metadata.get("slide_page_start", metadata.get("page_start")),
         metadata.get("slide_page_end", metadata.get("page_end")),
     )
@@ -88,6 +89,8 @@ def _native_asset_page_scope(asset: Any) -> tuple[Any, Any]:
 
 async def run_visual_structure_agent(video_id: str, db: AsyncSession) -> dict:
     """Detect slide/scene changes without letting local CV stall processing."""
+    from services.progress import report_activity
+    report_activity("Inspecting visual sources")
     if settings.is_native_desktop:
         try:
             return await _run_native_visual_structure_agent(video_id, db)
@@ -449,6 +452,8 @@ async def _run_slide_alignment(
     is_pptx = file_path.lower().endswith(".pptx")
 
     # 2. Extract pages (PDF or PPTX) ----------------------------------------
+    from services.progress import report_activity
+    report_activity("Extracting lecture pages", fraction=.1)
     output_dir = os.path.join(settings.VIDEO_STORAGE_PATH, f"slides_{video.id}")
     os.makedirs(output_dir, exist_ok=True)
 
@@ -470,6 +475,7 @@ async def _run_slide_alignment(
         return None
 
     ext_label = "PPTX" if is_pptx else "PDF"
+    report_activity(f"Matching {len(pages)} lecture pages to speech", fraction=.4)
     document_preflight = _document_preflight(pages, document_format=ext_label.lower())
     if document_preflight["status"] != "ready":
         logger.warning("Agent 4: %s preflight warning for %s: %s", ext_label, file_path, document_preflight)
@@ -525,6 +531,7 @@ async def _run_slide_alignment(
         )
         if llm_result and isinstance(llm_result.get("slide_timeline"), list) and len(llm_result["slide_timeline"]) > 0:
             resolved_scope = manual_scope or _scope_from_llm_result(llm_result, len(pages))
+            report_activity("Validating slide matches", fraction=.85)
             timeline = _normalize_llm_slide_timeline(
                 llm_result["slide_timeline"],
                 duration=max(float(segment.end_time or 0.0) for segment in segments),
@@ -1432,6 +1439,10 @@ def _page_scope_from_asset(asset: Any, slide_count: int) -> tuple[int, int] | No
     user_metadata = metadata.get("user_metadata")
     if isinstance(user_metadata, dict):
         metadata = {**metadata, **user_metadata}
+    if metadata.get("slide_page_mode") == "entire" and slide_count > 0:
+        return 0, slide_count - 1
+    if metadata.get("slide_page_mode") == "auto":
+        return None
     raw_start = metadata.get("slide_page_start", metadata.get("page_start"))
     raw_end = metadata.get("slide_page_end", metadata.get("page_end"))
     if raw_start in (None, "") or raw_end in (None, ""):
@@ -1653,14 +1664,32 @@ def _semantic_terms(value: Any) -> set[str]:
 
 
 async def _detect_scenes_with_timeout(video_path: str) -> tuple[List[Tuple], bool]:
+    from threading import Event
+
     timeout_seconds = max(1.0, float(getattr(settings, "AGENT4_SCENE_DETECTION_TIMEOUT_SECONDS", 90.0) or 90.0))
+    if not getattr(settings, "is_native_desktop", False):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_detect_scenes, video_path), timeout_seconds), False
+        except asyncio.TimeoutError:
+            logger.warning("Agent 4: Scene detection timed out after %.1fs for %s", timeout_seconds, video_path)
+            return [], True
+
+    stop = Event()
+    owner = asyncio.create_task(asyncio.to_thread(_detect_scenes, video_path, stop))
     try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(_detect_scenes, video_path),
-            timeout=timeout_seconds,
-        ), False
-    except asyncio.TimeoutError:
-        logger.warning("Agent 4: Scene detection timed out after %.1fs for %s", timeout_seconds, video_path)
+        return await asyncio.wait_for(asyncio.shield(owner), timeout_seconds), False
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        stop.set()
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        while not owner.done():
+            try:
+                await asyncio.shield(owner)
+            except asyncio.CancelledError:
+                cancelled = True
+        owner.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        logger.warning("Agent 4: Scene detection reached its time limit of %.1fs", timeout_seconds)
         return [], True
 
 
@@ -1799,40 +1828,41 @@ async def _mark_segments_for_scenes(
     return segments_with_changes
 
 
-def _detect_scenes(video_path: str) -> List[Tuple]:
+def _detect_scenes(video_path: str, stop=None) -> List[Tuple]:
     """Run PySceneDetect locally and return scene boundaries."""
-    from scenedetect import AdaptiveDetector, ContentDetector, detect
+    from scenedetect import AdaptiveDetector, ContentDetector, SceneManager, detect, open_video
+
+    def detect_pass(detector, **options):
+        if stop is None:
+            return detect(video_path, detector(**options))
+        if stop.is_set():
+            return []
+
+        manager = SceneManager()
+
+        class CancellableDetector(detector):
+            def process_frame(self, *args, **kwargs):
+                if stop.is_set():
+                    manager.stop()
+                    return []
+                return super().process_frame(*args, **kwargs)
+
+        manager.add_detector(CancellableDetector(**options))
+        manager.detect_scenes(video=open_video(video_path))
+        return [] if stop.is_set() else manager.get_scene_list()
 
     try:
-        scene_list = detect(
-            video_path,
-            AdaptiveDetector(
-                adaptive_threshold=3.0,
-                min_scene_len=30,
-            ),
-        )
+        scene_list = detect_pass(AdaptiveDetector, adaptive_threshold=3.0, min_scene_len=30)
         logger.info("Agent 4: AdaptiveDetector found %s scenes", len(scene_list))
-        if len(scene_list) >= 2:
+        if len(scene_list) >= 2 or (stop is not None and stop.is_set()):
             return scene_list
 
-        scene_list = detect(
-            video_path,
-            ContentDetector(
-                threshold=25.0,
-                min_scene_len=30,
-            ),
-        )
+        scene_list = detect_pass(ContentDetector, threshold=25.0, min_scene_len=30)
         logger.info("Agent 4: ContentDetector threshold 25 found %s scenes", len(scene_list))
-        if len(scene_list) >= 2:
+        if len(scene_list) >= 2 or (stop is not None and stop.is_set()):
             return scene_list
 
-        scene_list = detect(
-            video_path,
-            ContentDetector(
-                threshold=15.0,
-                min_scene_len=15,
-            ),
-        )
+        scene_list = detect_pass(ContentDetector, threshold=15.0, min_scene_len=15)
         logger.info("Agent 4: ContentDetector threshold 15 found %s scenes", len(scene_list))
         return scene_list
     except Exception as exc:

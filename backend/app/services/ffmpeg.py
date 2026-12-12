@@ -195,10 +195,13 @@ class FFmpegService:
         }
 
     @staticmethod
-    async def extract_audio(video_path: str, output_path: str, format: str = "wav") -> str:
+    async def extract_audio(
+        video_path: str, output_path: str, format: str = "wav", *,
+        on_progress: Callable[[float], None] | None = None, timeout: float | None = None,
+    ) -> str:
         """Extract audio track from video file."""
         cmd = [
-            ffmpeg_binary(), "-i", video_path,
+            ffmpeg_binary(), "-nostdin", "-v", "error", "-progress", "pipe:1", "-i", video_path,
             "-vn",                          # no video
             "-acodec", "pcm_s16le" if format == "wav" else "libmp3lame",
             "-ar", "16000",                 # 16kHz — optimal for Whisper
@@ -206,13 +209,55 @@ class FFmpegService:
             "-y",                           # overwrite
             output_path
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        _, stderr = await proc.communicate()
+        async def drain_progress(proc):
+            async for line in proc.stdout:
+                if on_progress and line.startswith(b"out_time_us="):
+                    value = line.partition(b"=")[2].strip()
+                    if value.isdigit():
+                        on_progress(int(value) / 1_000_000)
+            await proc.wait()
 
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        ))
+        proc = None
+        drain = None
+        try:
+            async with asyncio.timeout(timeout):
+                proc = await asyncio.shield(launch)
+                drain = asyncio.create_task(drain_progress(proc))
+                await asyncio.shield(drain)
+        except (asyncio.CancelledError, Exception) as error:
+            async def cleanup():
+                child = proc if proc is not None else await launch
+                if child.returncode is None:
+                    try:
+                        child.kill()
+                    except ProcessLookupError:
+                        pass
+                if drain is None or drain.done():
+                    await child.communicate()
+                else:
+                    await drain
+
+            owner = asyncio.create_task(cleanup())
+            while not owner.done():
+                try:
+                    await asyncio.shield(owner)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not owner.cancelled():
+                owner.exception()
+            if isinstance(error, asyncio.CancelledError) or asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            if isinstance(error, TimeoutError):
+                raise RuntimeError("Audio extraction reached its time limit.") from None
+            raise RuntimeError("Could not extract audio from the source video.") from None
         if proc.returncode != 0:
-            raise RuntimeError(f"Audio extraction failed: {stderr.decode()}")
+            raise RuntimeError("Could not extract audio from the source video.")
 
         return output_path
 
@@ -224,14 +269,42 @@ class FFmpegService:
     ) -> List[dict]:
         """Detect silent regions using ffmpeg silencedetect filter."""
         cmd = [
-            ffmpeg_binary(), "-i", audio_path,
+            ffmpeg_binary(), "-nostdin", "-i", audio_path,
             "-af", f"silencedetect=noise={threshold_db}dB:d={min_duration}",
             "-f", "null", "-"
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        _, stderr = await proc.communicate()
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        ))
+        communicate = None
+        try:
+            proc = await asyncio.shield(launch)
+            communicate = asyncio.create_task(proc.communicate())
+            _, stderr = await asyncio.shield(communicate)
+        except asyncio.CancelledError:
+            async def cleanup():
+                proc = await launch
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                if communicate is None:
+                    await proc.communicate()
+                else:
+                    await communicate
+
+            owner = asyncio.create_task(cleanup())
+            while not owner.done():
+                try:
+                    await asyncio.shield(owner)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not owner.cancelled():
+                owner.exception()
+            raise
 
         output = stderr.decode()
         silences = []

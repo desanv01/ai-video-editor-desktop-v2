@@ -1,36 +1,87 @@
-import { ArrowRight, CheckCircle2, Clock, Loader2, RefreshCw, XCircle } from "lucide-react";
-import { useState } from "react";
+import { SkipForward, ArrowRight, CheckCircle2, Clock, Loader2, RefreshCw, XCircle } from "lucide-react";
+import { useEffect, useState } from "react";
 import * as api from "../lib/api";
 import { useProcessingStatus } from "../hooks/useApi";
 
 interface Props {
   videoId: string;
   onComplete: () => void;
+  onOpenSettings?: () => void;
+  onBack?: () => void;
 }
 
 const STEP_ORDER = [
+  { key: "queued", label: "Preparing video" },
+  { key: "extracting_audio", label: "Extracting audio" },
   { key: "transcribing", label: "Transcribing speech" },
   { key: "embedding_transcript", label: "Building knowledge base" },
   { key: "analyzing_content", label: "Analyzing content (Agent 2)" },
   { key: "analyzing_fluency", label: "Analyzing delivery signals (Agent 3)" },
   { key: "analyzing_visual", label: "Detecting slides (Agent 4)" },
   { key: "planning_edits", label: "Generating edit plan (Agent 5)" },
-  { key: "awaiting_review", label: "Ready for review" },
+  { key: "awaiting_review", label: "Preparing editor" },
 ];
 
-export function ProcessingView({ videoId, onComplete }: Props) {
-  const { status, error } = useProcessingStatus(videoId, 2000);
-  const [retrying, setRetrying] = useState(false);
+type Action = "retry" | "restart" | "cancel";
 
-  const completedSteps = status?.steps_completed ?? [];
-  const failedSteps = status?.steps_failed ?? {};
-  const currentStep = status?.current_step ?? "queued";
-  const progressPct = status?.progress_percent ?? 0;
-  const elapsedSeconds = status?.total_elapsed_seconds ?? 0;
-  const estimatedRemainingSeconds = estimateRemainingSeconds(progressPct, elapsedSeconds);
-  const timing = status?.steps_timing ?? {};
+export function ProcessingView(props: Props) {
+  const [attempt, setAttempt] = useState(0);
+  return <Attempt key={attempt} {...props} reload={() => setAttempt(previous => previous + 1)} />;
+}
+
+function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props & { reload: () => void }) {
+  const { status, error } = useProcessingStatus(videoId, 2000);
+  const [action, setAction] = useState<Action | null>(null);
+  const [cancelSent, setCancelSent] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [now, setNow] = useState(Date.now);
+  const job = status?.job;
   const isFailed = status?.status === "failed";
-  const isReady = status?.status === "awaiting_review";
+  const isReady = status?.status === "awaiting_review" || status?.status === "completed";
+  const running = !isFailed && !isReady;
+  const cancelling = running && (cancelSent || job?.state === "cancel_requested" || action === "cancel");
+  const interrupted = job?.state === "interrupted";
+  const cancelled = job?.state === "cancelled";
+  const updated = Date.parse(status?.updated_at || job?.updated_at || "");
+  const age = Number.isFinite(updated) ? Math.max(0, Math.floor((now - updated) / 1000)) : null;
+  const quiet = running && age !== null && age >= 90;
+  const active = status?.active_steps?.length ? status.active_steps : status ? [status.current_step] : [];
+  const title = isReady ? "Processing complete"
+    : interrupted ? "Processing was interrupted" : cancelled ? "Processing cancelled"
+    : isFailed ? "Processing failed" : cancelling ? "Stopping processing"
+    : error ? "Reconnecting to the engine" : quiet ? "Waiting for activity"
+    : status ? "Processing video" : "Checking processing status";
+  const percent = isReady ? 100 : status && Number.isFinite(status.progress_percent) ? Math.min(99.9, Math.max(0, Math.floor(status.progress_percent * 10) / 10)) : undefined;
+  const eta = status?.eta_seconds;
+  const timing = status?.steps_timing ?? {};
+  const activeLabel = STEP_ORDER.filter(step => active.includes(step.key)).map(step => step.label).join(" · ");
+
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  async function perform(next: Action) {
+    if (action) return;
+    if (next === "restart" && !window.confirm("Start analysis from the beginning? This may repeat paid provider requests.")) return;
+    setAction(next);
+    setActionError("");
+    try {
+      if (next === "cancel") {
+        await api.cancelVideoProcessing(videoId);
+        setCancelSent(true);
+        setAction(null);
+      } else {
+        await api.retryVideoProcessing(videoId, next === "restart");
+        reload();
+      }
+    } catch (reason) {
+      setActionError(api.friendlyErrorMessage(reason));
+      setAction(null);
+    }
+  }
+
   const transcriptionSummary = timing.transcribing?.summary;
   const fluencySummary = timing.analyzing_fluency?.summary;
   const visualSummary = timing.analyzing_visual?.summary;
@@ -40,105 +91,106 @@ export function ProcessingView({ videoId, onComplete }: Props) {
     timing.analyzing_visual?.summary,
     timing.planning_edits?.summary,
   ].filter(Boolean) as Record<string, unknown>[];
-  const unifiedJob = status?.job ?? null;
-  const displayError = api.friendlyErrorMessage(unifiedJob?.error || status?.error_message || error || "");
 
+  const controls = "min-h-11 rounded-md border border-surface-border px-4 py-2 text-sm text-gray-200 hover:border-accent disabled:opacity-50";
   return (
-    <div className="h-full min-w-0 overflow-y-auto bg-surface p-4 text-gray-100 lg:p-6" aria-live="polite">
-      <div className="mx-auto w-full max-w-2xl space-y-5 py-4">
-        <div className="space-y-2 border-b border-surface-border pb-5 text-center">
-          {isFailed ? (
-            <XCircle className="mx-auto h-12 w-12 text-red-400" />
-          ) : isReady ? (
-            <CheckCircle2 className="mx-auto h-12 w-12 text-green-400" />
-          ) : (
-            <Loader2 className="mx-auto h-12 w-12 animate-spin text-accent" />
-          )}
-          <h2 className="text-xl font-semibold">
-            {isFailed ? "Processing Failed" : isReady ? "Processing Complete" : "Processing Video..."}
+    <div className="h-full min-w-0 overflow-y-auto bg-surface p-4 text-gray-100 lg:p-6">
+      <div className="mx-auto w-full max-w-2xl space-y-4 py-4">
+        <header className="space-y-2" role="status">
+          <h2 className="flex items-center gap-3 text-xl font-semibold">
+            {isReady ? <CheckCircle2 aria-hidden className="text-emerald-400" />
+              : isFailed ? <XCircle aria-hidden className="text-red-400" />
+              : quiet || error || cancelling ? <Clock aria-hidden className="text-amber-300" />
+              : <Loader2 aria-hidden className="animate-spin text-accent motion-reduce:animate-none" />}
+            {title}
           </h2>
-          {(unifiedJob?.message || status?.current_step_label) && (
-            <p className="text-sm text-gray-400">{unifiedJob?.message || status?.current_step_label}</p>
-          )}
+          {running && !error && <p className="text-sm text-gray-300">{activeLabel || "Preparing analysis"}</p>}
+          {quiet && !error && <p className="text-sm text-amber-200">No recent progress reported. The engine may still be working.</p>}
+          {error && <p className="text-sm text-amber-200">{error} Checking again automatically.</p>}
+        </header>
+        <section className="space-y-3 rounded-lg border border-surface-border bg-surface-raised p-4 tabular-nums">
+          <div className="flex items-baseline justify-between text-sm">
+            Overall progress
+            <strong className="text-xl">{percent === undefined ? "—" : `${percent}%`}</strong>
+          </div>
+          <Meter label="Video processing" percent={percent} />
+          <dl className="grid grid-cols-2 gap-3 text-xs text-gray-400 sm:grid-cols-3">
+            <div><dt>Elapsed</dt><dd className="mt-1 text-sm text-gray-100">{formatDuration(status?.total_elapsed_seconds)}</dd></div>
+            {running && <div><dt>Current stage left</dt><dd className="mt-1 text-sm text-gray-100">
+              {error || quiet || cancelling ? "—" : eta != null && eta > 0 ? `~${formatDuration(eta)}` : "Estimating…"}
+            </dd></div>}
+            <div><dt>Last activity</dt><dd className="mt-1 text-sm text-gray-100">
+              {age === null ? "—" : running ? `${formatDuration(age)} ago` : new Date(updated).toLocaleTimeString()}
+            </dd></div>
+          </dl>
+        </section>
+        {isFailed && (
+          <div role="alert" className="space-y-1 break-words rounded-lg border border-amber-400/30 bg-amber-500/10 p-4 text-sm text-gray-200">
+            <p>{job?.error || status?.error_message ? api.friendlyErrorMessage(job?.error || status?.error_message) : "Analysis stopped before the editor was ready."}</p>
+            {job?.remediation && <p>{job.remediation}</p>}
+            {job?.retryable && <p>Resume from verified work or start again using the same source video.</p>}
+          </div>
+        )}
+        {actionError && <p role="alert" className="text-sm text-red-300">{actionError}</p>}
+        {status?.warnings?.map((warning, index) => <p key={index} className="break-words text-sm text-amber-200">{warning}</p>)}
+        <div className="flex flex-wrap items-center gap-2">
+          {isReady && <button type="button" onClick={onComplete} className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-semibold text-white">Open Editor <ArrowRight aria-hidden className="h-4 w-4" /></button>}
+          {isFailed && job?.retryable !== false && <>
+            <button type="button" disabled={!!action} onClick={() => void perform("retry")} className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
+              <RefreshCw aria-hidden className="h-4 w-4" />{action === "retry" ? "Starting…" : cancelled || interrupted ? "Resume processing" : "Retry processing"}
+            </button>
+            <button type="button" disabled={!!action} onClick={() => void perform("restart")} className={controls}>{action === "restart" ? "Restarting…" : "Restart processing"}</button>
+          </>}
+          {isFailed && onOpenSettings && <button type="button" disabled={!!action} className={controls} onClick={onOpenSettings}>Change provider</button>}
+          {running && job?.cancellable && <button type="button" disabled={cancelling} className={controls} onClick={() => void perform("cancel")}>{cancelling ? "Stopping…" : "Cancel processing"}</button>}
+          {onBack && <button type="button" className={controls} onClick={onBack}>Return to Projects</button>}
         </div>
-
-        {unifiedJob ? (
-          <div className="rounded-lg border border-surface-border bg-surface-raised p-3 text-xs text-gray-300">
-            <div className="flex items-center justify-between gap-3">
-              <span className="font-semibold text-gray-100">{unifiedJob.type === "analysis" ? "Analysis job" : "Workflow job"}</span>
-              <span className="rounded-full border border-surface-border px-2 py-0.5 text-xs uppercase tracking-wide text-gray-400">{unifiedJob.state.replace(/_/g, " ")}</span>
-            </div>
-            <p className="mt-1 text-gray-500">Stage: {unifiedJob.stage.replace(/_/g, " ")}</p>
-            {unifiedJob.retryable ? <p className="mt-1 text-amber-200">This job can be retried without removing the source.</p> : null}
-          </div>
-        ) : null}
-
-        <div className="space-y-2">
-          <div className="flex justify-between text-xs text-gray-400">
-            <span>{Math.round(progressPct)}%</span>
-            {elapsedSeconds > 0 ? (
-              <span className="flex items-center gap-1">
-                <Clock className="h-3 w-3" />
-                {formatDuration(elapsedSeconds)}
-                {estimatedRemainingSeconds !== null ? ` / ~${formatDuration(estimatedRemainingSeconds)} left` : ""}
-              </span>
-            ) : null}
-          </div>
-          <div className="h-2 overflow-hidden rounded-full bg-surface-overlay" role="progressbar" aria-label="Video processing" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progressPct)}>
-            <div
-              className={`h-full rounded-full transition-colors duration-150 ${isFailed ? "bg-red-500" : "bg-accent"}`}
-              style={{ width: `${progressPct}%` }}
-            />
-          </div>
-        </div>
-
-        <div className="space-y-1">
-          {STEP_ORDER.map((step) => {
-            const isCompleted = completedSteps.includes(step.key);
-            const isCurrent = currentStep === step.key && !isCompleted;
-            const stepTiming = timing[step.key];
-            const failed = failedSteps[step.key] ?? (stepTiming?.error ? {
-              error: stepTiming.error,
-              elapsed_seconds: stepTiming.elapsed_seconds,
-            } : undefined);
-            const elapsed = stepTiming?.elapsed_seconds ?? failed?.elapsed_seconds;
-
+        <ol aria-label="Processing stages" className="space-y-1 text-sm">
+          {STEP_ORDER.map(({ key, label }) => {
+            if ((key === "queued" || key === "extracting_audio") && !active.includes(key) && !timing[key] && !status?.steps_completed.includes(key)) return null;
+            const skipReason = timing[key]?.summary?.skip_reason;
+            const detail = status?.step_progress?.[key];
+            const failure = status?.steps_failed?.[key]?.error || timing[key]?.error;
+            const done = status?.steps_completed.includes(key) || (isReady && key === "awaiting_review");
+            const current = running && active.includes(key) && !failure && !done;
+            const elapsed = timing[key]?.elapsed_seconds ?? status?.steps_failed?.[key]?.elapsed_seconds
+              ?? detail?.elapsed_seconds ?? (current && key === status?.current_step ? status.current_step_elapsed_seconds : undefined);
+            const fraction = detail?.fraction;
+            const progress = fraction != null && Number.isFinite(fraction) ? Math.max(0, Math.min(100, Math.floor(fraction * 100))) : undefined;
+            const speed = detail?.processed_seconds && elapsed && elapsed > 0 ? detail.processed_seconds / elapsed : null;
+            const provider = [detail?.provider, detail?.model].filter(Boolean).join(" · ");
             return (
-              <div
-                key={step.key}
-                className={`flex items-start justify-between gap-3 rounded-md border border-transparent px-3 py-3 text-sm transition-colors ${
-                  failed ? "border border-red-500/30 bg-red-500/10 text-red-200" :
-                  isCompleted ? "bg-surface-raised text-gray-200" :
-                  isCurrent ? "border border-accent/30 bg-accent/10 text-white" :
-                  "text-gray-500"
-                }`}
-              >
-                <div className="flex min-w-0 items-center gap-3">
-                  <span className="w-5 shrink-0 text-center">
-                    {failed ? <XCircle aria-label="Failed" className="h-4 w-4" /> : isCompleted ? <CheckCircle2 aria-label="Complete" className="h-4 w-4" /> : isCurrent ? <Loader2 aria-label="In progress" className="h-4 w-4 animate-spin" /> : <Clock aria-label="Pending" className="h-4 w-4" />}
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block break-words">{step.label}</span>
-                    {failed?.error && (
-                      <span className="mt-1 block break-words text-xs leading-5 text-red-300">
-                        {failed.error}
-                      </span>
-                    )}
-                  </span>
+              <li key={key} className={`flex items-start gap-3 rounded-md border px-3 py-2.5 ${current ? "border-accent/40 bg-accent/10" : "border-transparent"}`}>
+                {failure ? <XCircle aria-label="Failed" className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                  : skipReason ? <SkipForward aria-label="Skipped" className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />
+                  : done ? <CheckCircle2 aria-label="Complete" className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                  : current && !quiet && !error && !cancelling ? <Loader2 aria-hidden className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-accent motion-reduce:animate-none" />
+                  : <Clock aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />}
+                <div className="min-w-0 flex-1 space-y-1 break-words">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className={done || current ? "text-gray-100" : "text-gray-400"}>{label}</span>
+                    <span className="text-xs tabular-nums text-gray-300">
+                      {[current && (progress !== undefined ? `${progress}%` : "In progress"), elapsed != null && formatDuration(elapsed)].filter(Boolean).join(" · ")}
+                    </span>
+                  </div>
+                  {Boolean(skipReason) && <p className="text-xs text-gray-300">Skipped · {String(skipReason).replace(/_/g, " ")}</p>}
+                  {provider && <p className="text-xs text-gray-300">{provider}</p>}
+                  {current && detail?.message && <p className="text-xs text-gray-300">{detail.message}</p>}
+                  {failure && <p className="text-xs text-red-300">{api.friendlyErrorMessage(failure)}</p>}
+                  {current && detail?.processed_seconds != null && detail.total_seconds != null && <p className="text-xs tabular-nums text-gray-300">
+                    {formatDuration(detail.processed_seconds)} of {formatDuration(detail.total_seconds)} processed
+                    {speed ? ` · ${speed.toFixed(2)}× real time` : ""}
+                  </p>}
+                  {current && progress !== undefined && <Meter label={label} percent={progress} />}
                 </div>
-                <div className="flex shrink-0 items-center gap-2 text-xs">
-                  {elapsed !== undefined && (
-                    <span className="text-gray-400">{elapsed.toFixed(1)}s</span>
-                  )}
-                  {isCurrent && !isCompleted && !failed && (
-                    <Loader2 className="h-3 w-3 animate-spin text-accent" />
-                  )}
-                </div>
-              </div>
+              </li>
             );
           })}
-        </div>
-
+        </ol>
+        <details className="space-y-3 text-xs text-gray-300">
+          <summary className="cursor-pointer py-3 text-sm">View details</summary>
+          {job && <p className="break-words">{job.type} · {job.state.replace(/_/g, " ")} · {job.job_id}</p>}
+          {job?.message && <p className="break-words">{job.message}</p>}
         {(transcriptionSummary || fluencySummary || agentSummaries.length > 0) && (
           <div className="space-y-3 rounded-lg border border-surface-border bg-surface-raised p-4 text-xs text-gray-300">
             {transcriptionSummary && (
@@ -168,42 +220,25 @@ export function ProcessingView({ videoId, onComplete }: Props) {
           </div>
         )}
 
-        {isReady && (
-          <button
-            type="button"
-            onClick={onComplete}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 py-3 text-sm font-semibold text-white transition hover:bg-accent/90"
-          >
-            Open Editor
-            <ArrowRight className="h-4 w-4" />
-          </button>
-        )}
-
-        {(isFailed || error) && (
-          <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
-            <p>{displayError || "An unknown error occurred."}</p>
-            {unifiedJob?.remediation ? <p className="mt-2 text-xs leading-5 text-red-100">Next: {unifiedJob.remediation}</p> : null}
-          </div>
-        )}
-        {(isFailed || error) && (
-          <button
-            type="button"
-            onClick={() => {
-              setRetrying(true);
-              void api.retryVideoProcessing(videoId)
-                .catch(retryError => window.alert(`Retry could not start: ${api.friendlyErrorMessage(retryError)}`))
-                .finally(() => setRetrying(false));
-            }}
-            disabled={retrying}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 py-3 text-sm font-semibold text-white transition hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {retrying ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-            {retrying ? "Retrying…" : "Retry Processing"}
-          </button>
-        )}
+        </details>
       </div>
     </div>
   );
+}
+
+function Meter({ label, percent }: { label: string; percent?: number }) {
+  return (
+    <div className="h-2 overflow-hidden rounded-full bg-surface-overlay" role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+      <div className="h-full rounded-full bg-accent" style={{ width: `${percent ?? 0}%` }} />
+    </div>
+  );
+}
+
+function formatDuration(seconds?: number): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
+  const rounded = Math.round(seconds);
+  if (rounded < 60) return `${Number(seconds.toFixed(1))}s`;
+  return `${Math.floor(rounded / 60)}m ${String(rounded % 60).padStart(2, "0")}s`;
 }
 
 function formatTranscriptionRoute(summary: Record<string, unknown>): string {
@@ -253,20 +288,4 @@ function formatVisualSummary(summary: Record<string, unknown>): string {
   const structureCount = Number(summary.structure_reference_count ?? 0);
   const skipReason = summary.skip_reason ? `; ${String(summary.skip_reason)}` : "";
   return `${scenes} scene changes, ${structureCount} structure references, source: ${source}${skipReason}`;
-}
-
-function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds.toFixed(0)}s`;
-  const m = Math.floor(seconds / 60);
-  const s = Math.round(seconds % 60);
-  return `${m}m ${s}s`;
-}
-
-function estimateRemainingSeconds(progressPct: number, elapsedSeconds: number): number | null {
-  if (!Number.isFinite(progressPct) || !Number.isFinite(elapsedSeconds)) return null;
-  if (progressPct < 3 || progressPct >= 99 || elapsedSeconds <= 0) return null;
-  const totalEstimate = elapsedSeconds / Math.max(progressPct / 100, 0.01);
-  const remaining = totalEstimate - elapsedSeconds;
-  if (!Number.isFinite(remaining) || remaining < 0) return null;
-  return remaining;
 }

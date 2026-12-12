@@ -163,6 +163,15 @@ check(rows['ffmpeg']['sha256']=='49b28c5f16addd40239a66949973458769b7056fb7752c3
 check(rows['documents']['sha256']=='f9877032fd908beb9c0ddf06df4af5c2e85f419c42e14876c4cce5aae5fb2660' and rows['documents']['sizeBytes']==373252096 and rows['documents']['archiveFormat']=='msi-admin' and rows['documents']['expandedBytes']==1613546210,'original MSI input pins')
 for row in rows.values(): ns['validate_component'](row)
 check(True,'all actual manifest rows validate in mixed assembler')
+documents = rows['documents']
+archive_origin = documents['downloadOrigins'][0]
+for mutation in [
+    {'url': documents['url'].replace(documents['version'] + '.', '0.0.0.')},
+    {'url': documents['url'].replace('LibreOffice_', 'Other_')},
+    {'url': documents['url'].replace(archive_origin, 'https://unlisted.example'),
+     'downloadOrigins': ['https://unlisted.example']},
+]:
+ rejects(lambda:ns['validate_component']({**documents, **mutation}),'reject unrelated LibreOffice archive URL')
 release = {'componentSourceCommits':{'aive-engine':'1'*40,'whisper-small':'2'*40}}
 installer={'fileName':'Aivora-Setup.exe','sizeBytes':120,'sha256':'a'*64}
 source_archive={'fileName':'source.zip','sizeBytes':120,'sha256':'b'*64}

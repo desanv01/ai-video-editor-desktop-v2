@@ -14,7 +14,7 @@ const file = path.join(root, 'desktop/src/lib/api.ts');
 const compiled = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
   fileName:file, compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}
 }).outputText;
-function load({native, response, saveResult=true, saveError, bridgeResponse}={}) {
+function load({native, response, saveResult=true, saveError, bridgeResponse, exportFolder=null}={}) {
   const calls={save:[],fetch:[],anchors:[],timers:[],revoked:[],bridge:[],blobs:[]};
   class TestURL extends URL {
     static createObjectURL(blob){calls.blobs.push(blob);return 'blob:download-fixture';}
@@ -22,20 +22,24 @@ function load({native, response, saveResult=true, saveError, bridgeResponse}={})
   }
   const window={location:{href:native?'aive://app/index.html':'http://localhost:5173/'},
     setTimeout(fn,ms){calls.timers.push({fn,ms});return calls.timers.length;},clearTimeout(){}};
-  if(native) window.aiveDesktop={async saveResource(apiPath,name){calls.save.push({path:apiPath,name});if(saveError)throw saveError;return saveResult;}};
+  if(native) window.aiveDesktop={async saveResource(apiPath,name,folder){calls.save.push({path:apiPath,name,folder});if(saveError)throw saveError;return saveResult;}};
   const document={body:{appendChild(anchor){anchor.appended=true;}},createElement(tag){assert.equal(tag,'a');const anchor={click(){this.clicked=true;},remove(){this.removed=true;}};calls.anchors.push(anchor);return anchor;}};
   const module={exports:{}};
   const context={exports:module.exports,module,window,document,URL:TestURL,Headers,Request,Response,FormData,Blob,AbortController,DOMException,TextEncoder,Uint8Array,atob,btoa,
     fetch:async(url,options)=>{calls.fetch.push({url,options});if(!response)throw new Error('Unexpected fetch');return response();},
-    require(id){assert.equal(id,'@tauri-apps/api/core');return {invoke:async(name,payload)=>{calls.bridge.push({name,payload});return bridgeResponse;}};}};
+    require(id){
+      if(id==='../workspacePreferences')return {readWorkspacePreferences:()=>({export_folder:exportFolder})};
+      assert.equal(id,'@tauri-apps/api/core');return {invoke:async(name,payload)=>{calls.bridge.push({name,payload});return bridgeResponse;}};
+    }};
   vm.runInNewContext(compiled,context,{filename:file});return {api:module.exports,calls};
 }
 test('Electron saves all four original formats using the existing bridge without fetch or blob DOM',async()=>{
-  const {api,calls}=load({native:true});
+  const exportFolder='C:\\Exports\\Aivora';
+  const {api,calls}=load({native:true,exportFolder});
   const id='07db0367-a27b-4b27-8940-6cfd1577682a';
   for(const [format,name] of [['txt','original_transcript.txt'],['timestamped_txt','original_transcript_timestamped.txt'],['json','original_transcript.json'],['csv','original_transcript_segments.csv']]) {
     assert.equal(await api.downloadOriginalTranscript(id,format),true);
-    assert.deepEqual(calls.save.at(-1),{path:`/api/v1/videos/${id}/transcript/export?format=${format}`,name});
+    assert.deepEqual(calls.save.at(-1),{path:`/api/v1/videos/${id}/transcript/export?format=${format}`,name,folder:exportFolder});
   }
   assert.equal(calls.fetch.length,0);assert.equal(calls.anchors.length,0);assert.equal(calls.blobs.length,0);
 });

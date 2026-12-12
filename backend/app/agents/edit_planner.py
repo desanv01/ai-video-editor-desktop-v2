@@ -215,6 +215,9 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
 
         batch_size = 15  # ~15 segments per LLM call to stay within token limits
         for batch_start in range(0, len(segments), batch_size):
+            from services.progress import report_activity, warn_analysis
+            report_activity(f"Planning edits for sections {batch_start + 1}–{min(batch_start + batch_size, len(segments))} of {len(segments)}",
+                            fraction=batch_start / len(segments))
             batch = segments[batch_start:batch_start + batch_size]
             batch_end = min(batch_start + batch_size, len(segments))
 
@@ -259,6 +262,12 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
                 )
                 batch_decisions = response.get("decisions", [])
                 batch_warnings = response.get("warnings", [])
+                if not isinstance(batch_decisions, list) or not isinstance(batch_warnings, list):
+                    raise ValueError("Invalid planning result")
+                for decision in batch_decisions:
+                    if not isinstance(decision.get("action"), str):
+                        raise ValueError("Invalid edit decision")
+                    float(decision.get("confidence", 0.5))
                 all_decisions.extend(batch_decisions)
                 all_warnings.extend(batch_warnings)
                 logger.info(
@@ -268,6 +277,7 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
             except Exception as e:
                 logger.warning(f"  Batch {batch_start//batch_size + 1} LLM failed: {e}, using fallback rules")
                 fallback = _fallback_decisions(batch)
+                warn_analysis("Some edits used local planning rules. Review the suggestions.")
                 all_decisions.extend(fallback)
 
         # ── Step 3: Apply decisions to segments ──
@@ -426,7 +436,8 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
         if not native:
             chapters = _generate_chapters(segments)
 
-        video.status = VideoStatus.AWAITING_REVIEW
+        if not db.info.get("defer_review"):
+            video.status = VideoStatus.AWAITING_REVIEW
         await db.flush()
 
         plan_id = str(plan.id)
