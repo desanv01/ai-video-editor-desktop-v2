@@ -2949,7 +2949,10 @@ function RenderProgressCard({
           </div>
         </div>
         <p className="text-xs leading-5 text-gray-400">
-          {job?.message ?? "Preparing render status"}
+          {job?.phase === "composing_video" && typeof metrics?.scene_index === "number" &&
+            typeof metrics.scene_count === "number" && !metrics.retrying
+            ? `Composing scene ${metrics.scene_index} of ${metrics.scene_count}`
+            : job?.message ?? "Preparing render status"}
         </p>
         {metrics && <div className="space-y-1 text-xs text-gray-200">
           {typeof metrics.composition_percent === "number" && <p>Video composition · {Math.round(metrics.composition_percent)}%</p>}
