@@ -175,15 +175,22 @@ def build_project_readiness(
     metadata = dict(getattr(primary_asset, "metadata_json", None) or {})
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    try:
+        source_bytes = Path(str(source_path)).stat().st_size if source_path and Path(str(source_path)).is_file() else None
+    except OSError:
+        source_bytes = None
     if not source_path:
         blockers.append(_issue("SOURCE_REQUIRED", "Add a primary video source before analysis.", "Import a video or create a native import session."))
-    elif not Path(str(source_path)).is_file():
+    elif source_bytes is None:
         blockers.append(_issue("SOURCE_MISSING", "The primary source file is not available at its stored path.", "Repair the source or import it again."))
+    elif source_bytes == 0 or (file_size and int(file_size) != source_bytes):
+        blockers.append(_issue("SOURCE_CHANGED", "The source file differs from the imported copy.",
+                               "Import the source again to verify the current file."))
     if extension and extension not in SUPPORTED_VIDEO_EXTENSIONS:
         blockers.append(_issue("SOURCE_FORMAT_UNSUPPORTED", f"{extension} is not a supported video format.", f"Use one of: {', '.join(sorted(SUPPORTED_VIDEO_EXTENSIONS))}."))
     if file_size is not None and int(file_size) > max_upload_size_bytes(settings):
         blockers.append(_issue("SOURCE_TOO_LARGE", f"The source exceeds the {upload_limit_label(settings)} upload limit.", "Choose a smaller source or adjust the configured upload limit."))
-    if duration is not None and float(duration) <= 0:
+    if source_bytes and (duration is None or float(duration) <= 0):
         warnings.append(_issue("MEDIA_DURATION_UNKNOWN", "The source duration has not been detected yet.", "Run media validation before analysis.", severity="warning"))
     if duration is not None and float(duration) > 24 * 60 * 60:
         warnings.append(_issue("MEDIA_LONG_SOURCE", "This source is longer than 24 hours.", "Consider splitting it into smaller project sources.", severity="warning"))
@@ -249,7 +256,7 @@ def build_project_readiness(
         has_edit_plan=bool(getattr(video, "edit_plan", None)),
         has_render_output=bool(getattr(video, "processed_video_path", None)),
     )
-    if blockers and workflow_state not in {WorkflowState.FAILED, WorkflowState.CANCELLED}:
+    if blockers and workflow_state in {WorkflowState.SOURCE_REQUIRED, WorkflowState.VALIDATING, WorkflowState.READY_FOR_ANALYSIS}:
         workflow_state = WorkflowState.SOURCE_REQUIRED if not source_path else WorkflowState.VALIDATING
     if not blockers and source_path and workflow_state == WorkflowState.SOURCE_REQUIRED:
         workflow_state = WorkflowState.READY_FOR_ANALYSIS
@@ -270,6 +277,36 @@ def build_project_readiness(
     if len(duplicate_names) > 1:
         warnings.append(_issue("DUPLICATE_SOURCE", "A source with the same name and size is already in this project.", "Keep one copy or deliberately replace the primary source.", severity="warning"))
 
+    materials = []
+    for asset in assets:
+        details = dict(getattr(asset, "metadata_json", None) or {})
+        if not details.get("structure_inference_ready"):
+            continue
+        status = details.get("text_extraction_status") or "pending"
+        materials.append({"asset_id": str(getattr(asset, "id", "")),
+                          "filename": getattr(asset, "original_filename", None), "text_extraction_status": status})
+    if any(item["text_extraction_status"] == "failed" for item in materials):
+        warnings.append(_issue("MATERIAL_TEXT_UNAVAILABLE", "Text extraction failed for one or more materials.",
+                               "Replace those files to improve automatic section planning.", severity="warning"))
+
+    source_codes = {issue["code"] for issue in blockers if issue["code"].startswith("SOURCE_")}
+    source_advisories = {issue["code"] for issue in warnings if issue["code"] in {
+        "MEDIA_DURATION_UNKNOWN", "MEDIA_LONG_SOURCE", "DUPLICATE_SOURCE",
+    }}
+    project_status = getattr(project, "status", None)
+    if str(getattr(project_status, "value", project_status)) == "importing" and not source_bytes:
+        validation = "importing"
+    elif not source_path:
+        validation = "waiting_for_source"
+    elif source_codes & {"SOURCE_CHANGED", "SOURCE_MISSING"}:
+        validation = "revalidation_required"
+    elif source_codes:
+        validation = "blocked"
+    elif source_advisories:
+        validation = "advisory"
+    else:
+        validation = "verified"
+
     return {
         "schema_version": "phase8.project-readiness.v1",
         "transcription": route,
@@ -281,9 +318,10 @@ def build_project_readiness(
         "ready": not blockers,
         "source": {
             "required": True,
-            "valid": bool(source_path) and not any(item["code"].startswith("SOURCE_") for item in blockers),
+            "valid": bool(source_path) and not source_codes,
+            "validation_state": validation,
             "filename": filename,
-            "path_available": bool(source_path and Path(str(source_path)).is_file()),
+            "path_available": source_bytes is not None,
             "extension": extension or None,
             "file_size_bytes": file_size,
             "supported_extensions": sorted(SUPPORTED_VIDEO_EXTENSIONS),
@@ -294,6 +332,7 @@ def build_project_readiness(
             "fps": getattr(video, "fps", None) or metadata.get("fps"),
             "metadata": metadata,
         },
+        "materials": materials,
         "capabilities": system["capabilities"],
         "storage": system["storage"],
         "required_actions": required_actions,

@@ -228,9 +228,11 @@ def update_render_job(
         updates["phase_label"] = phase_label
     if message is not None:
         updates["message"] = message
-    if details:
+    if details or phase_changed:
         merged = dict(job.get("details") or {})
-        merged.update(details)
+        if phase_changed:
+            merged.update(eta_seconds=None, eta_scope=None, retrying=False)
+        merged.update(details or {})
         updates["details"] = merged
     now = time.monotonic()
     persist = phase_changed or now - float(job.get("_last_progress_save") or 0.0) >= 2

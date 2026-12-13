@@ -6,11 +6,12 @@ import json
 import math
 import os
 import csv
+import tempfile
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from services.transcript_exports import TRANSCRIPT_EXPORT_FORMATS
 from services.transcript_edit_decisions import build_synced_timeline_plan
 
@@ -55,11 +56,18 @@ MEDIA_TYPES = {
 }
 
 
-def artifact_records(artifact_paths: dict[str, str | None]) -> list[dict[str, Any]]:
+def artifact_records(artifact_paths: dict[str, str | None], *, pending: set[str] | None = None) -> list[dict[str, Any]]:
     """Return stable artifact metadata for export manifests and edit-plan JSON."""
     records: list[dict[str, Any]] = []
     for kind, path in artifact_paths.items():
-        exists = bool(path and os.path.exists(path))
+        if path and pending and kind in pending:
+            available, size = True, None
+        else:
+            try:
+                size = os.path.getsize(path) if path else None
+            except FileNotFoundError:
+                size = None
+            available = size is not None
         records.append(
             {
                 "kind": kind,
@@ -67,8 +75,8 @@ def artifact_records(artifact_paths: dict[str, str | None]) -> list[dict[str, An
                 "path": path,
                 "filename": os.path.basename(path) if path else None,
                 "media_type": media_type_for_path(path),
-                "available": exists,
-                "size_bytes": os.path.getsize(path) if exists and path else None,
+                "available": available,
+                "size_bytes": size,
             }
         )
     return records
@@ -182,6 +190,9 @@ def build_editing_evidence_artifact(
             "layout_correctness_score": evaluation_summary.get("layout_correctness_score"),
         },
         "before_after_comparison": before_after,
+        "editing_summary": dict_value(quality_report.get("transcript_edit_sync")).get("editing_summary", {}),
+        "layout_review": dict_value(plan_payload.get("metadata")).get("layout_review"),
+        "layout_review_acknowledgement": export_metadata.get("layout_review_acknowledgement"),
         "timeline_decisions": timeline_decisions,
         "editing_metrics_summary": metrics_summary,
         "evaluation_metrics": evaluation_metrics,
@@ -228,6 +239,7 @@ def build_evidence_markdown(evidence: dict[str, Any]) -> str:
     metrics = dict_value(evidence.get("metrics_summary"))
     provider = dict_value(evidence.get("provider_trace"))
     before_after = dict_value(evidence.get("before_after_comparison"))
+    editing = dict_value(evidence.get("editing_summary"))
     artifacts = list(evidence.get("artifact_manifest") or [])
     chapters = list(evidence.get("chapters") or [])
 
@@ -253,6 +265,9 @@ def build_evidence_markdown(evidence: dict[str, Any]) -> str:
         f"- Removed timeline: {format_seconds(dict_value(before_after.get('after')).get('removed_duration_seconds'))}",
         f"- Teacher overrides: {metrics.get('teacher_overrides', 0)} of {metrics.get('total_segments', 0)} segments",
         f"- Transcript cuts: {metrics.get('transcript_cut_count') or 0}",
+        f"- Silence cuts: {editing.get('silence_cut_count', 0)}",
+        f"- Whole segment cuts: {editing.get('whole_segment_cut_count', 0)}",
+        f"- Total active edits: {editing.get('total_edit_count', 0)}",
         f"- Transcription accuracy proxy: {format_score(metrics.get('transcription_accuracy_proxy_score'))}",
         f"- Processing time: {format_seconds(metrics.get('processing_time_seconds')) if metrics.get('processing_time_seconds') is not None else 'n/a'}",
         f"- Estimated cost: {format_usd(metrics.get('estimated_cost_usd'))}",
@@ -341,6 +356,7 @@ def build_before_after_comparison(
             "segments_highlighted": action_summary["segments_highlighted"],
             "transcript_cut_count": transcript_sync.get("transcript_cut_count"),
             "transcript_cut_duration_seconds": transcript_sync.get("transcript_cut_duration_seconds"),
+            "editing_summary": transcript_sync.get("editing_summary"),
         },
         "comparison": {
             "time_saved_seconds": quality_report.get("time_saved_seconds"),
@@ -550,6 +566,7 @@ def build_metrics_summary_artifact(quality_report: dict[str, Any]) -> dict[str, 
             "teacher_overrides": quality_report.get("teacher_overrides"),
             "teacher_override_rate": quality_report.get("teacher_override_rate"),
         },
+        "editing_summary": dict_value(quality_report.get("transcript_edit_sync")).get("editing_summary", {}),
         "source_metrics": metrics,
     }
 
@@ -575,20 +592,80 @@ def build_generated_evidence_index(artifact_manifest: Iterable[dict[str, Any]]) 
     }
 
 
-def create_artifact_bundle(bundle_path: str, artifacts: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """Create a ZIP bundle from available artifact records."""
+class EvidenceBundleCancelled(Exception):
+    pass
+
+
+def reusable_artifact_bundle(bundle_path: str, revision: str) -> bool:
+    try:
+        with zipfile.ZipFile(bundle_path) as bundle:
+            return bundle.comment == revision.encode("ascii") and bool(bundle.infolist())
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def create_artifact_bundle(
+    bundle_path: str, artifacts: Iterable[dict[str, Any]], *, revision: str = "",
+    on_progress: Callable[[str, int, int, str], None] | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> dict[str, Any]:
+    """Create and verify a ZIP before atomically publishing it."""
     os.makedirs(os.path.dirname(bundle_path), exist_ok=True)
-    included: list[dict[str, Any]] = []
-    with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        for artifact in artifacts:
-            if not isinstance(artifact, dict):
-                continue
-            path = artifact.get("path")
-            if not path or not os.path.exists(path):
-                continue
-            filename = artifact.get("filename") or os.path.basename(path)
-            bundle.write(path, arcname=filename)
-            included.append({**artifact, "bundle_filename": filename})
+    included = [
+        {**artifact, "bundle_filename": os.path.basename(artifact.get("filename") or artifact["path"])}
+        for artifact in artifacts
+        if isinstance(artifact, dict) and artifact.get("path") and os.path.isfile(artifact["path"])
+    ]
+    if not included:
+        return {"available": False, "included_artifacts": []}
+    expected = {artifact["bundle_filename"]: os.stat(artifact["path"]) for artifact in included}
+    if len(expected) != len(included):
+        raise ValueError("Evidence archive contains duplicate artifact filenames")
+    total = sum(stat.st_size for stat in expected.values())
+    stored_extensions = {".mp4", ".m4a", ".mp3", ".aac", ".mov", ".webm", ".mkv", ".ogg", ".opus", ".flac"}
+    chunk_size = 1024 * 1024
+    fd, temporary = tempfile.mkstemp(prefix=".evidence-", suffix=".zip", dir=os.path.dirname(bundle_path))
+    os.close(fd)
+    try:
+        processed = 0
+        with zipfile.ZipFile(temporary, "w") as bundle:
+            bundle.comment = revision.encode("ascii")
+            for artifact in included:
+                path, filename = artifact["path"], artifact["bundle_filename"]
+                info = zipfile.ZipInfo(filename)
+                info.compress_type = (zipfile.ZIP_STORED if Path(filename).suffix.lower() in stored_extensions
+                                      else zipfile.ZIP_DEFLATED)
+                with open(path, "rb") as source, bundle.open(info, "w", force_zip64=True) as destination:
+                    while data := source.read(chunk_size):
+                        if cancelled():
+                            raise EvidenceBundleCancelled()
+                        destination.write(data)
+                        processed += len(data)
+                        if on_progress:
+                            on_progress("adding", processed, total, filename)
+                actual = os.stat(path)
+                stat = expected[filename]
+                if (stat.st_size, stat.st_mtime_ns) != (actual.st_size, actual.st_mtime_ns):
+                    raise OSError(f"Artifact changed during archive creation: {filename}")
+
+        checked = 0
+        with zipfile.ZipFile(temporary) as bundle:
+            for info in bundle.infolist():
+                if info.file_size != expected[info.filename].st_size:
+                    raise OSError(f"Unexpected size for archived artifact: {info.filename}")
+                # Reading each member to EOF validates its CRC.
+                with bundle.open(info) as entry:
+                    while data := entry.read(chunk_size):
+                        if cancelled():
+                            raise EvidenceBundleCancelled()
+                        checked += len(data)
+                        if on_progress:
+                            on_progress("verifying", checked, total, info.filename)
+        if cancelled():
+            raise EvidenceBundleCancelled()
+        os.replace(temporary, bundle_path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
     return {
         "kind": "editing_evidence_bundle",

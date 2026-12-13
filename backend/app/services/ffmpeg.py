@@ -1929,23 +1929,31 @@ class FFmpegService:
         primary = FFmpegService._ass_color(style.get("primary_color"), "FFFFFF")
         outline = FFmpegService._ass_color(style.get("outline_color"), "000000")
         outline_width = int(style.get("outline_width") if style.get("outline_width") is not None else 2)
-        border_style = 3 if style.get("background") == "box" else 1
+        boxed = style.get("background") == "box"
+        border_style = 4 if boxed else 1
+        opacity = style.get("background_opacity", 0.75)
+        background_alpha = round(255 * (1 - max(0.0, min(1.0, float(opacity))))) if boxed else 255
         alignment = {
             "bottom_left": 1,
             "bottom_center": 2,
             "bottom_right": 3,
-            "top_left": 5,
-            "top_center": 6,
-            "top_right": 7,
+            "top_left": 7,
+            "top_center": 8,
+            "top_right": 9,
         }.get(str(placement or "bottom_center"), 2)
-        margin_v = 56 if alignment in {1, 2, 3} else 42
+        margin = max(0.0, min(20.0, float(style.get("safe_margin_percent", 5.0)))) / 100
+        # SRT subtitles use the default libass script resolution, 384 × 288.
+        margin_v = round(288 * margin)
+        margin_h = round(384 * margin)
         return (
             f"FontSize={int(font_size or 24)},"
             f"PrimaryColour={primary},"
             f"OutlineColour={outline},"
+            f"BackColour=&H{background_alpha:02X}000000,"
             f"Outline={max(0, min(8, outline_width))},"
             f"BorderStyle={border_style},"
             f"Alignment={alignment},"
+            f"MarginL={margin_h},MarginR={margin_h},"
             f"MarginV={margin_v}"
         )
 

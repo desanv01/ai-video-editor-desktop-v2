@@ -115,11 +115,11 @@ def build_synced_timeline_plan(
         base_duration = plan.original_duration
     if base_duration is None:
         base_duration = max((float(segment.end_time) for segment in segment_list), default=0.0)
-    playback_cuts = cut_intervals + [
+    whole_segment_cuts = [
         {"start_time": float(segment.start_time), "end_time": float(segment.end_time)}
         for segment in segment_list if _segment_final_action(segment) == "cut"
     ]
-    playback_cuts.sort(key=lambda item: item["start_time"])
+    playback_cuts = sorted([*cut_intervals, *whole_segment_cuts], key=lambda item: item["start_time"])
     playback_starts, playback_ends = _cut_index(playback_cuts)
     cut_starts, cut_ends = _cut_index(cut_intervals)
     playable_ranges: list[dict[str, Any]] = []
@@ -179,10 +179,36 @@ def build_synced_timeline_plan(
     if previous_segment is not None and source_cursor < base_duration:
         append_playable(source_cursor, base_duration, previous_segment, speech=False)
 
-    total_cut_duration = _union_duration(
-        (interval["start_time"], interval["end_time"])
-        for interval in cut_intervals
-    )
+    transcript_cuts = list_transcript_cut_decisions(plan)
+    payload = plan.plan_json if plan and isinstance(plan.plan_json, dict) else {}
+    silence_cuts = [decision for decision in payload.get("clean_cuts", [])
+                    if decision.get("kind") == "clean_time_cut" and decision.get("status") == "active"]
+
+    def removed_seconds(intervals):
+        return _union_duration((max(0, float(item["start_time"])), min(base_duration, float(item["end_time"])))
+                               for item in intervals)
+
+    segment_removed = removed_seconds(whole_segment_cuts)
+    segment_and_transcript_removed = removed_seconds([*whole_segment_cuts, *transcript_cuts])
+    total_removed = removed_seconds(playback_cuts)
+    union_count = 0
+    last_end = -1.0
+    for interval in playback_cuts:
+        if interval["start_time"] > last_end:
+            union_count += 1
+        last_end = max(last_end, interval["end_time"])
+    editing_summary = {
+        "transcript_cut_count": len(transcript_cuts),
+        "transcript_removed_seconds": round(segment_and_transcript_removed - segment_removed, 3),
+        "silence_cut_count": len(silence_cuts),
+        "silence_removed_seconds": round(total_removed - segment_and_transcript_removed, 3),
+        "whole_segment_cut_count": len(whole_segment_cuts),
+        "whole_segment_removed_seconds": round(segment_removed, 3),
+        "total_edit_count": len(transcript_cuts) + len(silence_cuts) + len(whole_segment_cuts),
+        "merged_cut_interval_count": union_count,
+        "total_removed_seconds": round(total_removed, 3),
+        "estimated_output_duration_seconds": round(cumulative_output_time, 3),
+    }
     return {
         "schema_version": TRANSCRIPT_DECISION_SCHEMA_VERSION,
         "cut_intervals": cut_intervals,
@@ -191,10 +217,11 @@ def build_synced_timeline_plan(
         "export_plan": {
             "source_duration_seconds": base_duration,
             "estimated_output_duration_seconds": round(cumulative_output_time, 3),
-            "transcript_cut_count": len(list_transcript_cut_decisions(plan)),
+            "transcript_cut_count": len(transcript_cuts),
             "merged_cut_interval_count": len(cut_intervals),
-            "transcript_cut_duration_seconds": round(total_cut_duration, 3),
+            "transcript_cut_duration_seconds": round(removed_seconds(transcript_cuts), 3),
             "playable_range_count": len(playable_ranges),
+            "editing_summary": editing_summary,
         },
     }
 

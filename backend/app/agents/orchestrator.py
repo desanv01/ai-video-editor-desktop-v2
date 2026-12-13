@@ -481,13 +481,15 @@ async def run_render_pipeline(video_id: str, db_session, render_job_id: str | No
             db=db_session,
             render_job_id=render_job_id,
         )
+        await db_session.commit()
         complete_render_job(render_job_id, video_id, result)
         complete_step(video_id, PipelineStep.RENDERING, result)
-        start_step(video_id, PipelineStep.COMPLETED)
-        complete_step(video_id, PipelineStep.COMPLETED)
+        if not result.get("range_output"):
+            start_step(video_id, PipelineStep.COMPLETED)
+            complete_step(video_id, PipelineStep.COMPLETED)
 
         logger.info(f"Render complete for {video_id}")
-        return {"status": "completed", **result}
+        return {**result, "status": "completed"}
 
     except RenderCancelled as e:
         cancel_render_job(render_job_id, video_id, str(e))
@@ -496,7 +498,7 @@ async def run_render_pipeline(video_id: str, db_session, render_job_id: str | No
         try:
             video = await db_session.get(Video, video_id)
             if video:
-                video.status = VideoStatus.AWAITING_REVIEW
+                video.status = VideoStatus.COMPLETED if video.processed_video_path else VideoStatus.AWAITING_REVIEW
                 video.error_message = "Render cancelled by user"
                 await db_session.flush()
         except Exception:
@@ -513,7 +515,8 @@ async def run_render_pipeline(video_id: str, db_session, render_job_id: str | No
         try:
             video = await db_session.get(Video, video_id)
             if video:
-                video.status = VideoStatus.FAILED
+                video.status = (VideoStatus.COMPLETED if video.processed_video_path else VideoStatus.AWAITING_REVIEW
+                                ) if db_session.info.get("selected_preset_override") else VideoStatus.FAILED
                 video.error_message = error_msg
                 await db_session.flush()
         except Exception:

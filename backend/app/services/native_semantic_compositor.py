@@ -925,7 +925,7 @@ def _scene_filter_parts(
         inset_width, inset_height = FFmpegService._pip_camera_dimensions(
             output_width, output_height, str(camera_settings.get("size") or "medium"), shape,
         )
-        margin_percent = min(12.0, max(0.0, _float(camera_settings.get("margin_percent") or 4.0)))
+        margin_percent = min(12.0, max(0.0, _float(camera_settings.get("margin_percent", 4.0))))
         margin = _even(min(output_width, output_height) * margin_percent / 100.0)
         corner = str(camera_settings.get("corner") or "top_right")
         overlay_x = margin if corner.endswith("left") else output_width - inset_width - margin
@@ -980,7 +980,7 @@ def _scene_filter_parts(
         str(camera_settings.get("size") or "medium"),
         camera_shape,
     )
-    margin_percent = min(12.0, max(0.0, _float(camera_settings.get("margin_percent") or 4.0)))
+    margin_percent = min(12.0, max(0.0, _float(camera_settings.get("margin_percent", 4.0))))
     margin = _even(min(output_width, output_height) * margin_percent / 100.0)
     corner = str(camera_settings.get("corner") or "top_right")
     overlay_x = margin if corner.endswith("left") else output_width - camera_width - margin

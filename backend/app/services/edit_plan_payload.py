@@ -101,7 +101,7 @@ def normalize_plan_payload(plan_json: Any) -> dict[str, Any]:
             "segments": list(plan_json or []) if isinstance(plan_json, list) else [],
         }
 
-    metadata = _dict_value(payload.get("metadata"))
+    metadata = dict(_dict_value(payload.get("metadata")))
     if legacy_version and legacy_version != EDIT_PLAN_SCHEMA_VERSION:
         metadata.setdefault("compatible_from_schema_version", legacy_version)
     metadata.setdefault("created_by", "ai-video-editor")
@@ -181,6 +181,7 @@ def normalize_plan_payload(plan_json: Any) -> dict[str, Any]:
     payload["export_metadata"].setdefault("artifacts", [])
     payload["export_metadata"].setdefault("target_presets", [])
     payload["export_metadata"].setdefault("updated_at", None)
+    _set_layout_review_summary(payload)
 
     return payload
 
@@ -354,16 +355,19 @@ def update_editorial_blocks(
     editorial_blocks: Iterable[dict[str, Any]],
     *,
     source: str = "teacher_editorial_override",
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     """Replace the authoritative semantic blocks and refresh compatibility cues."""
     normalized = normalize_plan_payload(payload)
+    _check_layout_revision(normalized, expected_revision)
     duration = _payload_duration_seconds(normalized)
     decisions = list(editorial_blocks or [])
     visual = dict(normalized.get("visual_analysis") or {})
     original = visual.get("editorial_blocks") or [
         block for block in normalized["editorial_blocks"] if not block.get("teacher_modified")
     ]
-    if source.startswith("teacher"):
+    previous = normalized["editorial_blocks"]
+    if source.startswith(("teacher", "manual")):
         if original and not visual.get("editorial_blocks"):
             visual["editorial_blocks"] = original
         if not visual.get("layout_baseline_cues"):
@@ -384,9 +388,13 @@ def update_editorial_blocks(
                     for candidate in original
                     if float(candidate["start_time"]) < end and float(candidate["end_time"]) > start
                 ]
-                resolved.extend(restored or [{**block, "restore_ai": False, "teacher_modified": False,
-                                             "source": "agent4_editorial_plan", "slide_id": None,
-                                             "slide_index": None, "layout_style": {}}])
+                resolved.extend(restored or [{
+                    **block, "restore_ai": False, "teacher_modified": False,
+                    "source": "agent4_editorial_plan", "slide_id": None, "slide_index": None,
+                    "slide_relation": "unrelated", "layout_style": {}, "review_required": True,
+                    "planning_status": "needs_review", "confidence": 0,
+                    "reason": "No AI recommendation covers this interval. Confirm its layout.",
+                }])
             else:
                 resolved.append(block)
         blocks = normalize_editorial_blocks(resolved, duration_seconds=duration)
@@ -396,6 +404,57 @@ def update_editorial_blocks(
             [block for block in normalized["editorial_blocks"] if block.get("teacher_modified")],
             duration_seconds=duration,
         )
+    history = dict(_dict_value(normalized.get("layout_history")))
+    if blocks != previous or not source.startswith(("teacher", "manual")):
+        history["revision"] = normalized["metadata"]["layout_review"]["revision"] + 1
+        history["undo"] = ([*history.get("undo", []), previous][-12:]
+                           if source.startswith(("teacher", "manual")) else [])
+        history["redo"] = []
+        normalized["layout_history"] = history
+    return _apply_layout_blocks(normalized, blocks, source)
+
+
+def restore_editorial_history(payload: dict, action: str, expected_revision: int | None) -> dict:
+    normalized = normalize_plan_payload(payload)
+    _check_layout_revision(normalized, expected_revision)
+    history = dict(_dict_value(normalized.get("layout_history")))
+    entries = list(history.get(action, []))
+    if not entries:
+        raise ValueError(f"No Layout change to {action}.")
+    other = "redo" if action == "undo" else "undo"
+    blocks = entries.pop()
+    history[action] = entries
+    history[other] = [*history.get(other, []), normalized["editorial_blocks"]][-12:]
+    history["revision"] = normalized["metadata"]["layout_review"]["revision"] + 1
+    normalized["layout_history"] = history
+    return _apply_layout_blocks(normalized, blocks, f"teacher_{action}")
+
+
+def _check_layout_revision(payload: dict, expected_revision: int | None) -> None:
+    if expected_revision is not None and expected_revision != payload["metadata"]["layout_review"]["revision"]:
+        raise ValueError("Layout changed. Reload the plan and try again.")
+
+
+def _set_layout_review_summary(payload: dict) -> None:
+    blocks = payload["editorial_blocks"]
+    history = _dict_value(payload.get("layout_history"))
+    outstanding = [block["id"] for block in blocks if block.get("review_required")]
+    metadata = payload["metadata"]
+    metadata["layout_review"] = {
+        "revision": history.get("revision", 0), "total": len(blocks),
+        "confirmed": len(blocks) - len(outstanding), "outstanding": len(outstanding),
+        "outstanding_block_ids": outstanding,
+        "can_undo": bool(history.get("undo")), "can_redo": bool(history.get("redo")),
+    }
+    if outstanding and isinstance(metadata.get("workflow_progress"), dict):
+        progress = dict(metadata["workflow_progress"])
+        progress["completed_steps"] = [step for step in (progress.get("completed_steps") or []) if step != "layout"]
+        metadata["workflow_progress"] = progress
+
+
+def _apply_layout_blocks(normalized: dict, blocks: list[dict], source: str) -> dict:
+    visual = _dict_value(normalized.get("visual_analysis"))
+    duration = _payload_duration_seconds(normalized)
     normalized["editorial_blocks"] = blocks
     normalized["slide_cues"] = slide_cues_from_editorial_blocks(blocks)
     normalized["layout_cues"] = layout_cues_from_editorial_blocks(
@@ -405,6 +464,7 @@ def update_editorial_blocks(
     )
     metadata = _dict_value(normalized.get("metadata"))
     metadata["editorial_planning"] = {
+        **_dict_value(metadata.get("editorial_planning")),
         "block_count": len(blocks),
         "lecturer_only_count": sum(1 for block in blocks if block.get("slide_index") is None),
         "slide_related_count": sum(1 for block in blocks if block.get("slide_index") is not None),
@@ -413,6 +473,7 @@ def update_editorial_blocks(
         "updated_at": _utc_now(),
     }
     normalized["metadata"] = metadata
+    _set_layout_review_summary(normalized)
     return normalized
 
 
@@ -462,6 +523,8 @@ def default_caption_policy() -> dict[str, Any]:
             "outline_color": "#000000",
             "outline_width": 2,
             "background": "transparent",
+            "background_opacity": 0.75,
+            "safe_margin_percent": 5.0,
             "max_chars_per_line": 80,
             "max_duration_per_cue": 5.0,
         },
@@ -1040,6 +1103,8 @@ def _normalize_caption_style(value: Any, defaults: dict[str, Any]) -> dict[str, 
         "outline_color": _hex_color(source.get("outline_color"), defaults["outline_color"]),
         "outline_width": int(_bounded_float(source.get("outline_width"), default=defaults["outline_width"], minimum=0, maximum=8)),
         "background": _choice(source.get("background"), {"transparent", "box"}, defaults["background"]),
+        "background_opacity": _bounded_float(source.get("background_opacity"), default=defaults["background_opacity"], minimum=0, maximum=1),
+        "safe_margin_percent": _bounded_float(source.get("safe_margin_percent"), default=defaults["safe_margin_percent"], minimum=0, maximum=20),
         "max_chars_per_line": int(_bounded_float(
             source.get("max_chars_per_line"),
             default=defaults["max_chars_per_line"],

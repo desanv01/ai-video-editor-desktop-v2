@@ -361,6 +361,9 @@ def _merge_adjacent_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]
         can_merge = (
             merged
             and _same_visual_decision(merged[-1], block)
+            # A separate human decision is required for each uncertain interval.
+            and not block.get("review_required")
+            and block.get("slide_relation") != "uncertain"
             and not merged[-1].get("teacher_modified")
             and not block.get("teacher_modified")
             and _float(block.get("end_time")) - _float(merged[-1].get("start_time")) <= 120.0
@@ -392,6 +395,10 @@ def _merge_adjacent_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]
 def _same_visual_decision(left: dict[str, Any], right: dict[str, Any]) -> bool:
     return (
         left.get("slide_index") == right.get("slide_index")
+        and left.get("slide_id") == right.get("slide_id")
+        and left.get("candidate_slide_index") == right.get("candidate_slide_index")
+        and left.get("source_asset_id") == right.get("source_asset_id")
+        and left.get("source_reference_index") == right.get("source_reference_index")
         and left.get("layout") == right.get("layout")
         and left.get("slide_relation") == right.get("slide_relation")
         and left.get("review_required") == right.get("review_required")

@@ -553,9 +553,10 @@ class TranscriptionService:
                     raise TranscriptionFailure("The selected transcription provider does not match the processing mode.")
                 model = provider.metadata.default_model
                 report_activity(
-                    "Trying the configured transcription fallback" if failures else "Starting transcription",
-                    fraction=.1, provider=provider_id, model=model,
-                    processed_seconds=0, total_seconds=duration or None,
+                    "Transcribing speech on this computer" if provider.metadata.is_local else
+                    "Waiting for the transcription provider to return speech results",
+                    fraction=.1 if provider.metadata.is_local else None, provider=provider_id, model=model,
+                    processed_seconds=0 if provider.metadata.is_local else None, total_seconds=duration or None,
                     step="transcribing",
                 )
                 response = await provider.transcribe(request)

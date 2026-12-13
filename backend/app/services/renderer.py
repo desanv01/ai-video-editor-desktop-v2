@@ -27,6 +27,7 @@ import os
 import uuid
 import shutil
 import logging
+import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -301,7 +302,11 @@ async def _try_render_native_semantic_timeline_clip(
     audio_bitrate = _ffmpeg_audio_bitrate(selected_preset.get("audio_bitrate"))
 
     phase = "preparing_render_assets"
-    phase_started = time.monotonic()
+    duration = float(_dict_value(render_plan.get("timeline")).get("duration_seconds") or 0)
+    speed = None
+    sample_time = time.monotonic()
+    sample_fraction = 0.0
+    composition = 0.0
     labels = {
         "preparing_render_assets": "Preparing render assets",
         "composing_video": "Composing video",
@@ -312,30 +317,57 @@ async def _try_render_native_semantic_timeline_clip(
     }
 
     def set_phase(value: str) -> None:
-        nonlocal phase, phase_started
+        nonlocal phase, sample_time, sample_fraction
         phase = value
-        phase_started = time.monotonic()
+        if phase == "composing_video":
+            sample_time, sample_fraction = time.monotonic(), composition
 
     def progress(progress_value: float, message: str) -> None:
-        elapsed = time.monotonic() - phase_started
-        eta = None
-        if phase == "composing_video" and elapsed >= 10 and 0.01 < progress_value < 0.88:
-            eta = round(elapsed * (0.88 - progress_value) / progress_value)
+        nonlocal speed, sample_time, sample_fraction, composition
+        fraction = max(0.0, min(1.0, progress_value / 0.88))
+        now = time.monotonic()
+        retrying = phase == "retrying_audio" or message.startswith("Retrying")
+        scene = re.search(r"\bscene (\d+)/(\d+)\b", message) if phase == "composing_video" else None
+        if phase == "composing_video":
+            if retrying or message.startswith("Reusing verified scene"):
+                sample_time, sample_fraction = now, fraction
+                if retrying:
+                    speed = None
+            elif now - sample_time >= 4 and fraction > sample_fraction and duration:
+                measured = duration * (fraction - sample_fraction) / (now - sample_time)
+                speed = measured if speed is None else 0.25 * measured + 0.75 * speed
+                sample_time, sample_fraction = now, fraction
+            composition = max(composition, fraction)
+        elif phase in {"assembling_video", "assembling_audio", "retrying_audio", "muxing"}:
+            composition = 1.0
+        eta = (round(duration * (1 - fraction) / speed) if speed and phase == "composing_video"
+               and 0.01 < fraction < 1 and not retrying else None)
+        phase_percent = 18 + 62 * fraction if phase == "composing_video" else {
+            "preparing_render_assets": 18, "assembling_video": 80, "assembling_audio": 82,
+            "retrying_audio": 82, "muxing": 86,
+        }[phase]
+        if phase == "assembling_audio":
+            phase_percent += 3 * max(0.0, min(1.0, (progress_value - .90) / .075))
         _render_progress(
             render_job_id,
             video_id,
-            18 + max(0.0, min(1.0, progress_value)) * 38,
+            phase_percent,
             phase,
             labels[phase],
             message,
             {
                 "renderer": "ffmpeg_native_semantic",
                 "progress": round(progress_value, 3),
-                "scene_count": _dict_value(render_plan.get("timeline")).get("scene_count", 0),
+                "scene_index": int(scene[1]) if scene else None,
+                "scene_count": int(scene[2]) if scene else _dict_value(render_plan.get("timeline")).get("scene_count", 0),
                 "hardware_acceleration": str(getattr(settings, "FFMPEG_HARDWARE_ACCELERATION", "auto") or "auto"),
                 "eta_seconds": eta,
                 "eta_scope": "video_composition" if eta is not None else None,
-                "retrying": phase == "retrying_audio" or message.startswith("Retrying"),
+                "composition_percent": round(composition * 100, 1),
+                "composed_seconds": round(duration * composition, 1),
+                "composition_duration_seconds": round(duration, 1),
+                "speed": round(speed, 2) if speed else None,
+                "retrying": retrying,
             },
         )
 
@@ -663,7 +695,8 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
         select(EditPlan).where(EditPlan.video_id == video_id)
     )
     plan = result.scalar_one_or_none()
-    if not plan or not plan.is_approved:
+    override = _dict_value(db.info.get("selected_preset_override"))
+    if not plan or (not plan.is_approved and not _selected_output_range(override)):
         raise ValueError("Edit plan not found or not yet approved")
 
     # Load segments
@@ -681,7 +714,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
     transcript = result.scalar_one_or_none()
 
     plan_payload = normalize_plan_payload(plan.plan_json)
-    selected_preset = {**_selected_export_preset(plan_payload), **_dict_value(db.info.get("selected_preset_override"))}
+    selected_preset = override or _selected_export_preset(plan_payload)
     selection = _selected_output_range(selected_preset)
     clip_dir: str | None = None
     video.status = VideoStatus.RENDERING
@@ -830,6 +863,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
         else:
             logger.warning("Renderer: skipping fast concat because layout/overlay cues require full compositor")
 
+        native_semantic_clip_path = None
         if not single_composed_clip and render_ranges:
             native_semantic_clip_path = await _try_render_native_semantic_timeline_clip(
                 video=video,
@@ -945,7 +979,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
             _render_progress(
                 render_job_id,
                 video_id,
-                58,
+                87 if native_semantic_clip_path else 58,
                 "end_cards",
                 "Rendering end cards",
                 f"Rendering {len(enabled_end_cards)} end card clips",
@@ -1004,7 +1038,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
         _render_progress(
             render_job_id,
             video_id,
-            64,
+            89 if native_semantic_clip_path else 64,
             "concatenating",
             "Concatenating clips",
             f"Combining {len(clip_paths)} clips into the final video",
@@ -1068,7 +1102,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
         _render_progress(
             render_job_id,
             video_id,
-            72,
+            92 if native_semantic_clip_path else 72,
             "captions_overlays",
             "Rendering captions and overlays",
             "Generating sidecar captions and burn-in overlays",
@@ -1149,7 +1183,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
 
         _check_render_cancel(render_job_id, video_id)
         _render_progress(
-            render_job_id, video_id, 82, "verifying", "Verifying exported MP4",
+            render_job_id, video_id, 95 if native_semantic_clip_path else 82, "verifying", "Verifying exported MP4",
             "Checking stream presence and comparing audio and video durations",
         )
         metadata = await ffmpeg_service.get_video_metadata(output_path)
@@ -1166,13 +1200,13 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
             settings.VIDEO_STORAGE_PATH, f"{video.id}_{'sample' if selection else 'edited'}.mp4"
         )
         _render_progress(
-            render_job_id, video_id, 83, "writing_output", "Writing verified output",
+            render_job_id, video_id, 96 if native_semantic_clip_path else 83, "writing_output", "Writing verified output",
             "Publishing verified MP4",
         )
         await _publish_rendered_file(output_path, final_path, _cancel_check_callback(render_job_id, video_id))
         output_path = final_path
         if selection:
-            video.status = VideoStatus.AWAITING_REVIEW
+            video.status = VideoStatus.COMPLETED if video.processed_video_path else VideoStatus.AWAITING_REVIEW
             video.error_message = None
             await db.flush()
             return {
@@ -1186,7 +1220,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
         _render_progress(
             render_job_id,
             video_id,
-            84,
+            97 if native_semantic_clip_path else 84,
             "exporting_artifacts",
             "Writing export artifacts",
             "Writing chapters and reproducible edit plan JSON",
@@ -1296,7 +1330,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
         _render_progress(
             render_job_id,
             video_id,
-            94,
+            99 if native_semantic_clip_path else 94,
             "finalizing",
             "Finalizing render",
             "Updating the project record",
@@ -1330,8 +1364,8 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
         _render_progress(
             render_job_id,
             video_id,
-            100,
-            "completed",
+            99,
+            "finalizing",
             "Render complete",
             "Export files are ready",
         )
@@ -2370,8 +2404,8 @@ async def _render_audio_only_export(
         _render_progress(
             render_job_id,
             video_id,
-            100,
-            "completed",
+            99,
+            "finalizing",
             "Audio export complete",
             "Podcast audio and transcript files are ready",
             {"output_kind": "audio_only"},
@@ -3902,10 +3936,9 @@ async def _write_evaluation_artifacts(
     if metrics_summary_path:
         write_json_artifact(metrics_summary_path, build_metrics_summary_artifact(quality_report))
 
-    manifest = artifact_records(artifact_paths)
-    if evidence_index_path:
-        write_json_artifact(evidence_index_path, build_generated_evidence_index(manifest))
-        manifest = artifact_records(artifact_paths)
+    final_manifest = artifact_records(artifact_paths, pending={
+        "plan_json", "generated_evidence_index_json", "editing_evidence_json", "editing_evidence_markdown",
+    })
     evidence = build_editing_evidence_artifact(
         video=video,
         plan=plan,
@@ -3913,7 +3946,7 @@ async def _write_evaluation_artifacts(
         transcript=transcript,
         plan_payload=plan_payload,
         quality_report=quality_report,
-        artifact_manifest=manifest,
+        artifact_manifest=final_manifest,
         render_metadata=render_metadata,
     )
     if evidence_json_path:
@@ -3921,16 +3954,8 @@ async def _write_evaluation_artifacts(
     if evidence_markdown_path:
         write_text_artifact(evidence_markdown_path, build_evidence_markdown(evidence))
 
-    final_manifest = artifact_records(artifact_paths)
     if evidence_index_path:
         write_json_artifact(evidence_index_path, build_generated_evidence_index(final_manifest))
-        final_manifest = artifact_records(artifact_paths)
-    evidence["artifact_manifest"] = final_manifest
-    evidence["generated_evidence_files"] = build_generated_evidence_index(final_manifest)
-    if evidence_json_path:
-        write_json_artifact(evidence_json_path, evidence)
-    if evidence_markdown_path:
-        write_text_artifact(evidence_markdown_path, build_evidence_markdown(evidence))
 
     plan_payload = update_export_metadata(
         plan_export.get("edit_plan_payload", {}),

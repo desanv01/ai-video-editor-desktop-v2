@@ -352,6 +352,9 @@ class TranscriptTimelineResponse(BaseModel):
     asr_provider: Optional[str] = None
     duration_seconds: Optional[float] = None
     word_count: int = 0
+    asr_reported_word_count: Optional[int] = None
+    word_count_basis: Literal["editor_timeline"] = "editor_timeline"
+    estimated_word_count: int = 0
     words: List[TranscriptTimelineWord] = Field(default_factory=list)
     segments: List[TranscriptTimelineSegment] = Field(default_factory=list)
 
@@ -435,6 +438,7 @@ class EditDecisionExportPlanResponse(BaseModel):
     merged_cut_interval_count: int = 0
     transcript_cut_duration_seconds: float = 0.0
     playable_range_count: int = 0
+    editing_summary: Dict[str, Any] = Field(default_factory=dict)
 
 
 class EditDecisionSyncResponse(BaseModel):
@@ -488,6 +492,8 @@ class CleanSummaryResponse(BaseModel):
     repeated_explanation_count: int = 0
     repetition_suggestion_count: int = 0
     estimated_time_saved_seconds: float = 0.0
+    applied_total: int = 0
+    applied_time_saved_seconds: float = 0.0
 
 
 class CleanAnalyzeResponse(BaseModel):
@@ -805,7 +811,15 @@ class EditPlanResponse(BaseModel):
     @computed_field
     @property
     def clean_summary(self) -> Dict[str, Any]:
-        return self._payload().get("clean_summary", {})
+        from services.clean_tools import saved_automatic_clean_summary
+
+        payload = self._payload()
+        summary = payload.get("clean_summary") or {}
+        saved = saved_automatic_clean_summary(payload)
+        if not summary and not saved["applied"] and not payload.get("automatic_clean_redo"):
+            return {}
+        return {**summary, **saved, "status": "applied" if saved["applied"] else "suggested",
+                "can_redo": bool(payload.get("automatic_clean_redo"))}
 
     @computed_field
     @property
@@ -862,7 +876,8 @@ class EditPlanResponse(BaseModel):
     def visual_analysis(self) -> Dict[str, Any]:
         visual = self._payload().get("visual_analysis") or {}
         return {key: visual[key] for key in ("analysis_source", "vision_provider", "planning_status",
-                                             "planning_warnings", "visual_evidence", "document_compatibility")
+                                             "planning_warnings", "visual_evidence", "document_compatibility",
+                                             "editorial_blocks")
                 if key in visual}
 
     def _payload(self) -> Dict[str, Any]:
@@ -887,6 +902,8 @@ class EditPlanApproveRequest(BaseModel):
     range_end_seconds: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     teacher_notes: Optional[str] = None
     export_preset_id: Optional[str] = Field(default=None, max_length=80)
+    acknowledged_layout_block_ids: Optional[List[str]] = None
+    acknowledged_layout_revision: Optional[int] = Field(default=None, ge=0)
 
 
 class ExportPresetResponse(BaseModel):
@@ -933,6 +950,8 @@ class CaptionStyleRequest(BaseModel):
     outline_color: Optional[str] = Field(default=None, max_length=7)
     outline_width: Optional[int] = Field(default=None, ge=0, le=8)
     background: Optional[str] = Field(default=None, max_length=30)
+    background_opacity: Optional[float] = Field(default=None, ge=0, le=1)
+    safe_margin_percent: Optional[float] = Field(default=None, ge=0, le=20)
     max_chars_per_line: Optional[int] = Field(default=None, ge=32, le=120)
     max_duration_per_cue: Optional[float] = Field(default=None, ge=1.5, le=10.0)
 
@@ -968,6 +987,12 @@ class SlideCuesUpdateRequest(BaseModel):
 class EditorialBlocksUpdateRequest(BaseModel):
     editorial_blocks: List[Dict[str, Any]] = Field(default_factory=list)
     source: Optional[str] = Field(default="teacher_editorial_override", max_length=80)
+    expected_layout_revision: Optional[int] = Field(default=None, ge=0)
+
+
+class EditorialBlockHistoryRequest(BaseModel):
+    action: Literal["undo", "redo"]
+    expected_layout_revision: Optional[int] = Field(default=None, ge=0)
 
 
 class LayoutCuesAutoGenerateRequest(BaseModel):
@@ -1130,6 +1155,7 @@ class ProjectReadinessResponse(BaseModel):
     ready: bool
     source: Dict[str, Any] = Field(default_factory=dict)
     media: Dict[str, Any] = Field(default_factory=dict)
+    materials: List[Dict[str, Any]] = Field(default_factory=list)
     capabilities: Dict[str, Any] = Field(default_factory=dict)
     storage: Dict[str, Any] = Field(default_factory=dict)
     required_actions: List[str] = Field(default_factory=list)

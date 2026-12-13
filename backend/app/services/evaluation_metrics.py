@@ -8,6 +8,7 @@ from typing import Any, Iterable
 
 from services.layout_model import normalize_layout_cues
 from services.transcript_edit_decisions import build_synced_timeline_plan
+from services.transcript_timeline import normalize_transcript_words
 
 
 EVALUATION_METRICS_SCHEMA_VERSION = "phase10.evaluation-metrics.v1"
@@ -107,13 +108,15 @@ def _transcription_accuracy_proxy(
     full_text = str(getattr(transcript, "full_text", "") or "")
     transcript_tokens = _tokens(full_text)
     segment_tokens = _tokens(" ".join(str(getattr(segment, "text", "") or "") for segment in segments))
-    transcript_word_count = _positive_int(getattr(transcript, "word_count", None), len(transcript_tokens))
-
+    asr_count = _positive_int(getattr(transcript, "word_count", None), len(transcript_tokens))
     words_json = getattr(transcript, "words_json", None) if transcript else None
+    words = normalize_transcript_words(words_json or [], getattr(transcript, "segments_json", None) or [],
+                                       duration_seconds=original_duration)
+    transcript_word_count = len(words)
     if isinstance(words_json, list) and words_json:
         timed_words = sum(1 for item in words_json if isinstance(item, dict) and _has_number(item.get("start")) and _has_number(item.get("end")))
         word_timestamp_coverage = _rate(timed_words, len(words_json))
-    elif transcript_word_count:
+    elif asr_count or transcript_word_count:
         word_timestamp_coverage = 0.0
     else:
         word_timestamp_coverage = None
@@ -135,6 +138,9 @@ def _transcription_accuracy_proxy(
         "segment_text_coverage": _nullable_round(segment_text_coverage, 4),
         "segment_timing_coverage": _nullable_round(segment_timing_coverage, 4),
         "transcript_word_count": transcript_word_count,
+        "word_count_basis": "editor_timeline",
+        "asr_reported_word_count": asr_count,
+        "estimated_word_count": sum(bool(word.get("is_estimated")) for word in words),
         "segment_text_word_count": len(segment_tokens),
         "asr_provider": getattr(transcript, "asr_provider", None) if transcript else None,
         "notes": "Proxy combines timestamp coverage, transcript/segment token overlap, and segment timing coverage.",

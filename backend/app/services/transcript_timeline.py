@@ -44,6 +44,9 @@ def build_transcript_timeline(
         "asr_provider": transcript.asr_provider,
         "duration_seconds": duration_seconds,
         "word_count": len(words),
+        "word_count_basis": "editor_timeline",
+        "asr_reported_word_count": getattr(transcript, "word_count", None),
+        "estimated_word_count": sum(bool(word.get("is_estimated")) for word in words),
         "words": words,
         "segments": timeline_segments,
     }
@@ -59,7 +62,7 @@ def normalize_transcript_words(
     words = [
         normalized
         for index, raw_word in enumerate(raw_words or [])
-        if (normalized := _normalize_word(raw_word, index)) is not None
+        if isinstance(raw_word, dict) and (normalized := _normalize_word(raw_word, index)) is not None
     ]
 
     if not words:

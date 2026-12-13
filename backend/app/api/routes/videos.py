@@ -8,10 +8,12 @@ import shutil
 import logging
 import json
 import asyncio
+from hashlib import sha256
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from time import perf_counter
 from typing import List, Literal
 from urllib.parse import quote
@@ -43,7 +45,7 @@ from models.schemas import (
     TranscriptTimelineResponse,
     EditPlanResponse, EditPlanApproveRequest, CaptionPolicyUpdateRequest, WorkflowProgressUpdateRequest,
     LayoutCuesUpdateRequest, LayoutCuesAutoGenerateRequest, SlideCuesUpdateRequest,
-    EditorialBlocksUpdateRequest,
+    EditorialBlocksUpdateRequest, EditorialBlockHistoryRequest,
     AnnotationActionsUpdateRequest, EducationalOverlayActionsUpdateRequest,
     EndCardActionsUpdateRequest,
     ExportPresetCatalogResponse,
@@ -81,10 +83,11 @@ from services.transcript_edit_decisions import (
 )
 from services.clean_tools import (
     analyze_clean_suggestions, apply_clean_suggestions, mark_manual_clean_review,
-    reset_automatic_clean, set_clean_time_cut_active,
+    redo_automatic_clean, reset_automatic_clean, set_clean_time_cut_active, refresh_saved_automatic_clean_summary,
 )
 from services.edit_plan_payload import (
     normalize_plan_payload,
+    restore_editorial_history,
     update_annotations,
     update_caption_policy,
     update_educational_overlays,
@@ -111,6 +114,8 @@ from services.export_artifacts import (
     build_timeline_decision_rows,
     build_timeline_decisions_artifact,
     create_artifact_bundle,
+    reusable_artifact_bundle,
+    EvidenceBundleCancelled,
     TIMELINE_DECISION_CSV_FIELDS,
     write_csv_artifact,
     write_json_artifact,
@@ -614,11 +619,22 @@ async def get_processing_status(video_id: str, request: Request, db: AsyncSessio
         has_edit_plan=video.edit_plan is not None,
         has_render_output=bool(video.processed_video_path),
     )
+    raw_payload = video.edit_plan.plan_json if video.edit_plan else None
+    editor_metadata = (raw_payload.get("metadata") or {}) if isinstance(raw_payload, dict) else {}
+    if video.edit_plan and not editor_metadata.get("layout_review"):
+        editor_metadata = normalize_plan_payload(raw_payload)["metadata"]
+    completed_steps = (editor_metadata.get("workflow_progress") or {}).get("completed_steps") or []
+    verified_output = bool(video.processed_video_path and os.path.isfile(video.processed_video_path))
     return {
         "video_id": str(video.id),
         "status": status,
         "workflow_state": workflow_state.value,
         "workflow_label": workflow_label(workflow_state),
+        "editorial_review": editor_metadata.get("layout_review"),
+        "workflow_progress": {"completed_steps": completed_steps, "total_steps": 6,
+                              "complete": (len(completed_steps) == 6 and verified_output and not render_active
+                                           and bool(video.edit_plan and video.edit_plan.is_approved))},
+        "output_state": "rendering" if render_active else "rendered" if verified_output else "pending",
         "error_message": error,
         # Live pipeline progress
         "current_step": current_step,
@@ -631,7 +647,8 @@ async def get_processing_status(video_id: str, request: Request, db: AsyncSessio
         "step_progress": progress.get("step_progress", {}),
         "active_steps": progress.get("active_steps", []) if analysis_active or not attempt else [],
         "updated_at": progress.get("updated_at") or (managed_job or {}).get("updated_at"),
-        "eta_seconds": progress.get("eta_seconds") if attempt_state == "running" or not attempt else None,
+        "eta_seconds": ((render_job or {}).get("eta_seconds") if render_active else
+                        progress.get("eta_seconds") if attempt_state == "running" or not attempt else None),
         "warnings": progress.get("warnings", []),
         "render_job": render_job,
         "job": unified_job,
@@ -679,7 +696,9 @@ async def get_transcript_metadata(video_id: str, db: AsyncSession = Depends(get_
     )).one_or_none()
     if row is None:
         raise HTTPException(404, "Video not found")
-    return {"available": row.id is not None, "word_count": row.word_count, "language": row.language,
+    return {"available": row.id is not None, "word_count": row.word_count,
+            "asr_reported_word_count": row.word_count, "word_count_basis": "asr_reported",
+            "language": row.language,
             "asr_provider": row.asr_provider}
 
 
@@ -1023,8 +1042,8 @@ async def apply_clean_tools(
             segments=video.segments,
             timeline_words=timeline_words,
             profile_id=request.profile,
-            suggestion_ids=set(request.suggestion_ids) if request.suggestion_ids else None,
-            suggestion_types=set(request.suggestion_types) if request.suggestion_types else None,
+            suggestion_ids=set(request.suggestion_ids) if request.suggestion_ids is not None else None,
+            suggestion_types=set(request.suggestion_types) if request.suggestion_types is not None else None,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -1038,6 +1057,16 @@ async def apply_clean_tools(
 @router.delete("/videos/{video_id}/clean/automatic", tags=["Clean"])
 async def undo_automatic_clean(video_id: str, db: AsyncSession = Depends(get_db)):
     """Undo saved automatic cleanup while keeping manual edits."""
+    return await _change_automatic_clean(video_id, db, reset_automatic_clean)
+
+
+@router.post("/videos/{video_id}/clean/automatic/redo", tags=["Clean"])
+async def restore_automatic_clean(video_id: str, db: AsyncSession = Depends(get_db)):
+    """Redo the last automatic cleanup undo while keeping manual edits."""
+    return await _change_automatic_clean(video_id, db, redo_automatic_clean)
+
+
+async def _change_automatic_clean(video_id: str, db: AsyncSession, change):
     plan = await _lock_edit_plan(db, video_id)
     if plan is None:
         raise HTTPException(404, "Edit plan not found")
@@ -1047,8 +1076,11 @@ async def undo_automatic_clean(video_id: str, db: AsyncSession = Depends(get_db)
     if video is None:
         raise HTTPException(404, "Video not found")
     timeline = await _transcript_timeline_for_video(video, db)
-    result = await asyncio.to_thread(reset_automatic_clean, plan=plan, segments=list(video.segments),
-                                     timeline_words=timeline["words"] if timeline else [])
+    try:
+        result = await asyncio.to_thread(change, plan=plan, segments=list(video.segments),
+                                         timeline_words=timeline["words"] if timeline else [])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     await _invalidate_edited_timeline(db, video_id, plan, recalculate=False)
     await db.commit()
     return result
@@ -1147,7 +1179,10 @@ async def _invalidate_edited_timeline(db, video_id, plan, *, segments=None, reca
         metadata = dict(payload.get("metadata") or {})
         for key in ("render_plan_hash", "render_plan_scene_count", "render_plan_schema_version"):
             metadata.pop(key, None)
+        _remove_workflow_step(metadata, "export")
         payload["metadata"] = metadata
+        if payload.get("clean_summary"):
+            refresh_saved_automatic_clean_summary(payload)
         plan.plan_json = payload
     plan.is_approved = False
     plan.approved_at = None
@@ -1188,8 +1223,16 @@ async def update_workflow_progress(
     if not plan:
         raise HTTPException(404, "Edit plan not found")
 
-    payload = dict(plan.plan_json) if isinstance(plan.plan_json, dict) else normalize_plan_payload(plan.plan_json)
+    payload = normalize_plan_payload(plan.plan_json)
     metadata = dict(payload.get("metadata")) if isinstance(payload.get("metadata"), dict) else {}
+    review = metadata["layout_review"]
+    if request.completed_step == "layout" and (review["outstanding"] or not review["total"]):
+        raise HTTPException(409, "Resolve all outstanding Layout decisions before completing Layout.")
+    if request.completed_step == "export":
+        video = await db.get(Video, video_id)
+        if not (video and video.status == VideoStatus.COMPLETED and plan.is_approved
+                and video.processed_video_path and os.path.isfile(video.processed_video_path)):
+            raise HTTPException(409, "Generate a full export before completing Export.")
     progress = dict(metadata.get("workflow_progress")) if isinstance(metadata.get("workflow_progress"), dict) else {}
     step_order = ("transcribe", "clean", "sections", "layout", "polish", "export")
     saved_steps = progress.get("completed_steps")
@@ -1204,6 +1247,13 @@ async def update_workflow_progress(
     await db.commit()
     await db.refresh(plan)
     return plan
+
+
+def _remove_workflow_step(metadata: dict, step: str) -> None:
+    if isinstance(metadata.get("workflow_progress"), dict):
+        progress = dict(metadata["workflow_progress"])
+        progress["completed_steps"] = [item for item in (progress.get("completed_steps") or []) if item != step]
+        metadata["workflow_progress"] = progress
 
 
 @router.get("/videos/{video_id}/render-plan", tags=["Edit Plan"])
@@ -1257,7 +1307,12 @@ async def _refresh_semantic_plan(video_id: str, db: AsyncSession, transform=None
         return with_semantic_render_plan(payload, render_plan), render_plan
 
     started = perf_counter()
-    payload, render_plan = await asyncio.to_thread(compute)
+    try:
+        payload, render_plan = await asyncio.to_thread(compute)
+    except ValueError as exc:
+        if transform is None:
+            raise
+        raise HTTPException(409, str(exc)) from exc
     current = await _lock_edit_plan(db, video_id)
     if current is None or (current.id, current.updated_at) != original_revision:
         raise HTTPException(409, "The edit plan changed during regeneration. Reload the plan and try again.")
@@ -1266,11 +1321,12 @@ async def _refresh_semantic_plan(video_id: str, db: AsyncSession, transform=None
     )
     if _semantic_input_revision(current_video, current_segments, current_transcript, current_assets) != original_inputs:
         raise HTTPException(409, "Review or source data changed during regeneration. Reload the plan and try again.")
-    current.plan_json = payload
-    current.estimated_duration = render_plan["timeline"]["duration_seconds"]
     if transform is not None:
+        _remove_workflow_step(payload["metadata"], "export")
         current.is_approved = False
         current.approved_at = None
+    current.plan_json = payload
+    current.estimated_duration = render_plan["timeline"]["duration_seconds"]
     await db.commit()
     await db.refresh(current)
     logger.info("Refreshed semantic render plan for %s in %.3fs", video_id, perf_counter() - started)
@@ -1390,6 +1446,17 @@ async def update_plan_editorial_blocks(
     """Persist combined slide and layout decisions, then refresh preview/export parity."""
     plan, _ = await _refresh_semantic_plan(video_id, db, lambda payload: update_editorial_blocks(
         payload, request.editorial_blocks, source=request.source or "teacher_editorial_override",
+        expected_revision=request.expected_layout_revision,
+    ))
+    return plan
+
+
+@router.post("/videos/{video_id}/plan/editorial-blocks/history", response_model=EditPlanResponse, tags=["Edit Plan"])
+async def change_editorial_history(
+    video_id: str, request: EditorialBlockHistoryRequest, db: AsyncSession = Depends(get_db),
+):
+    plan, _ = await _refresh_semantic_plan(video_id, db, lambda payload: restore_editorial_history(
+        payload, request.action, request.expected_layout_revision,
     ))
     return plan
 
@@ -1433,6 +1500,7 @@ def _update_agent_editorial_payload(plan_payload, blocks, visual_result):
     )
     metadata = dict(payload.get("metadata") or {})
     metadata["editorial_planning"] = {
+        **dict(metadata.get("editorial_planning") or {}),
         "status": visual_result.get("planning_status") or "verified",
         "warnings": list(visual_result.get("planning_warnings") or []),
         "degraded_reason": visual_result.get("degraded_reason"),
@@ -1562,6 +1630,8 @@ async def approve_edit_plan(
         }
 
     video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db, existing_plan=plan)
+    original_revision = (plan.id, plan.updated_at)
+    original_inputs = _semantic_input_revision(video, segments, transcript, assets)
     render_plan = await asyncio.to_thread(
         build_semantic_render_plan, video=video, plan=plan, segments=segments,
         transcript=transcript, assets=assets,
@@ -1582,21 +1652,61 @@ async def approve_edit_plan(
         if not estimate["ready"]:
             raise HTTPException(409, "Insufficient free space for this export. Shorten the range or free disk space.")
 
-    plan.is_approved = True
-    plan.approved_at = datetime.now(timezone.utc).replace(tzinfo=None)
-    plan.teacher_notes = request.teacher_notes
-    plan.plan_json = with_semantic_render_plan(plan.plan_json, render_plan)
-    plan.plan_json = update_export_metadata(
-        plan.plan_json,
-        target_presets=[selected_preset["id"]],
+    plan = await _lock_edit_plan(db, video_id)
+    if plan is None or (plan.id, plan.updated_at) != original_revision:
+        raise HTTPException(409, "The edit plan changed while preparing export. Reload and try again.")
+    video, _, segments, transcript, assets = await _load_render_plan_context(
+        video_id, db, existing_plan=plan, revision_only=True,
     )
-    plan.plan_json["export_metadata"]["selected_preset"] = selected_preset
-    video = await db.get(Video, video_id)
+    if _semantic_input_revision(video, segments, transcript, assets) != original_inputs:
+        raise HTTPException(409, "Source or review data changed while preparing export. Reload and try again.")
+    active_render_job = get_active_render_job(video_id)
+    if active_render_job:
+        return {
+            "status": "already_rendering", "message": "Rendering is already in progress for this video.",
+            "video_id": video_id, "export_preset_id": active_render_job.get("preset_id"),
+            "render_job": active_render_job,
+        }
+
+    if override is None:
+        payload = normalize_plan_payload(plan.plan_json)
+        review = payload["metadata"]["layout_review"]
+        outstanding = review["outstanding_block_ids"]
+        acknowledged = request.acknowledged_layout_block_ids
+        if ((outstanding or acknowledged) and set(acknowledged or []) != set(outstanding)
+                or request.acknowledged_layout_revision not in (None, review["revision"])):
+            raise HTTPException(409, detail={
+                "code": "layout_review_required", "message": "Review or confirm the current Layout decisions.",
+                "outstanding_block_ids": outstanding, "layout_revision": review["revision"],
+            })
+        now = datetime.now(timezone.utc)
+        plan.is_approved = True
+        plan.approved_at = now.replace(tzinfo=None)
+        plan.teacher_notes = request.teacher_notes
+        payload = update_export_metadata(
+            with_semantic_render_plan(payload, render_plan), target_presets=[selected_preset["id"]],
+        )
+        payload["export_metadata"]["selected_preset"] = selected_preset
+        payload["export_metadata"]["layout_review_acknowledgement"] = ({
+            "acknowledged_at": now.isoformat(), "layout_revision": review["revision"],
+            "outstanding_block_ids": outstanding,
+        } if outstanding else None)
+        plan.plan_json = payload
     if video:
         video.status = VideoStatus.RENDERING
         video.error_message = None
     render_job, render_job_created = create_render_job_with_status(video_id, selected_preset["id"])
-    await db.commit()
+    if override is None and outstanding and render_job_created:
+        plan.plan_json["export_metadata"]["layout_review_acknowledgement"]["render_job_id"] = render_job["job_id"]
+    try:
+        await db.commit()
+    except Exception:
+        if render_job_created:
+            from services.render_jobs import fail_render_job
+
+            fail_render_job(render_job["job_id"], video_id, "The export request could not be committed")
+        await db.rollback()
+        raise
 
     if render_job_created:
         background_tasks.add_task(_render_video_bg, video_id, render_job["job_id"], override)
@@ -2462,20 +2572,93 @@ async def download_metrics_summary(video_id: str, db: AsyncSession = Depends(get
     )
 
 
+_evidence_bundle_status: OrderedDict[str, dict] = OrderedDict()
+_evidence_bundle_cancel: dict[str, Event] = {}
+
+
+@router.get("/videos/{video_id}/evidence/bundle/status", tags=["Export"])
+async def editing_evidence_bundle_status(video_id: uuid.UUID):
+    return dict(_evidence_bundle_status.get(str(video_id)) or {
+        "status": "idle", "progress_percent": 0, "processed_bytes": 0, "total_bytes": 0,
+        "message": "Evidence bundle has not been requested.",
+    })
+
+
+@router.delete("/videos/{video_id}/evidence/bundle", tags=["Export"])
+async def cancel_editing_evidence_bundle(video_id: uuid.UUID):
+    cancel = _evidence_bundle_cancel.get(str(video_id))
+    if cancel:
+        cancel.set()
+    return {"cancel_requested": cancel is not None}
+
+
 @router.get("/videos/{video_id}/evidence/bundle", tags=["Export"])
-async def download_editing_evidence_bundle(video_id: str, db: AsyncSession = Depends(get_db)):
-    """Download a ZIP bundle of edit-plan, caption, chapter, quality, and evidence artifacts."""
-    paths = await _ensure_evaluation_exports(video_id, db)
-    bundle_path = os.path.join(settings.VIDEO_STORAGE_PATH, f"{video_id}_editing_evidence_bundle.zip")
-    records = artifact_records(paths)
-    bundle = create_artifact_bundle(bundle_path, records)
-    if not bundle["available"]:
-        raise HTTPException(404, "Editing evidence bundle could not be created")
+async def download_editing_evidence_bundle(video_id: uuid.UUID, request: Request, db: AsyncSession = Depends(get_db)):
+    """Download a verified ZIP of the current edit and evidence artifacts."""
+    video_id = str(video_id)
+    filename = f"{video_id}_editing_evidence_bundle.zip"
+    bundle_path = os.path.join(settings.VIDEO_STORAGE_PATH, filename)
+    while video_id in _evidence_bundle_cancel:
+        if await request.is_disconnected():
+            raise HTTPException(409, "Evidence download cancelled")
+        await asyncio.sleep(0.1)
+
+    cancel = _evidence_bundle_cancel[video_id] = Event()
+    status = _evidence_bundle_status[video_id] = {
+        "status": "preparing", "progress_percent": 0, "processed_bytes": 0, "total_bytes": 0,
+        "message": "Preparing evidence reports", "filename": filename,
+    }
+    _evidence_bundle_status.move_to_end(video_id)
+    for key in list(_evidence_bundle_status)[:-100]:
+        if key not in _evidence_bundle_cancel:
+            _evidence_bundle_status.pop(key, None)
+
+    def progress(phase, processed, total, artifact_name):
+        fraction = min(1, processed / total) if total else 0
+        status.update(status=phase, processed_bytes=processed, total_bytes=total,
+                      progress_percent=round(10 + 75 * fraction if phase == "adding" else 85 + 14 * fraction, 1),
+                      message=f"{'Adding' if phase == 'adding' else 'Verifying'} {artifact_name}")
+
+    async def watch_disconnect():
+        while not cancel.is_set() and not await request.is_disconnected():
+            await asyncio.sleep(0.2)
+        cancel.set()
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        revision = await _evidence_bundle_revision(video_id, db)
+        reused = await asyncio.to_thread(reusable_artifact_bundle, bundle_path, revision)
+        if not reused and not cancel.is_set():
+            paths = await _ensure_evaluation_exports(video_id, db)
+            bundle = await asyncio.to_thread(
+                create_artifact_bundle, bundle_path, artifact_records(paths), revision=revision,
+                on_progress=progress, cancelled=cancel.is_set,
+            )
+            if not bundle["available"]:
+                raise HTTPException(404, "Editing evidence bundle could not be created")
+            await db.rollback()
+            if await _evidence_bundle_revision(video_id, db) != revision:
+                raise HTTPException(409, "The edit or export files changed during bundle creation. Try again.")
+        if cancel.is_set():
+            raise EvidenceBundleCancelled()
+        status.update(status="completed", progress_percent=100, size_bytes=os.path.getsize(bundle_path),
+                      reused=reused, message="Evidence archive verified")
+    except EvidenceBundleCancelled as exc:
+        status.update(status="cancelled", message="Evidence bundle creation cancelled")
+        raise HTTPException(409, status["message"]) from exc
+    except Exception as exc:
+        status.update(status="failed", message=str(exc.detail) if isinstance(exc, HTTPException)
+                      else "Editing evidence bundle could not be created")
+        raise
+    finally:
+        cancel.set()
+        watcher.cancel()
+        _evidence_bundle_cancel.pop(video_id, None)
 
     return DisconnectAwareFileResponse(
         path=bundle_path,
         media_type="application/zip",
-        filename=f"{video_id}_editing_evidence_bundle.zip",
+        filename=filename,
     )
 
 
@@ -2614,6 +2797,29 @@ async def _build_mode_comparison_for_video(video_id: str, db: AsyncSession) -> d
     )
 
 
+async def _evidence_bundle_revision(video_id: str, db: AsyncSession) -> str:
+    video = await db.scalar(select(Video).options(selectinload(Video.edit_plan)).where(Video.id == video_id))
+    if not video or not video.edit_plan:
+        raise HTTPException(404, "Edit plan and segment data are required before exporting evidence")
+    segments = (await db.execute(select(Segment.id, Segment.updated_at).where(
+        Segment.video_id == video_id,
+    ).order_by(Segment.id))).all()
+    transcript_id = await db.scalar(select(Transcript.id).where(Transcript.video_id == video_id))
+    settings_record = await get_or_create_ai_settings(db)
+    exported = _evaluation_artifact_paths(video)
+    fingerprints = []
+    for kind in ("edited_video", "audio_only", "subtitles_srt", "subtitles_vtt", "chapters", "plan_json"):
+        if path := exported.get(kind):
+            try:
+                stat = os.stat(path)
+            except FileNotFoundError:
+                continue
+            fingerprints.append((kind, path, stat.st_size, stat.st_mtime_ns))
+    revision = ("r7-evidence-v1", video.id, video.updated_at, video.edit_plan.updated_at,
+                getattr(settings_record, "updated_at", None), transcript_id, segments, fingerprints)
+    return sha256(repr(revision).encode("utf-8")).hexdigest()
+
+
 async def _ensure_evaluation_exports(video_id: str, db: AsyncSession) -> dict[str, str | None]:
     result = await db.execute(
         select(Video)
@@ -2626,13 +2832,17 @@ async def _ensure_evaluation_exports(video_id: str, db: AsyncSession) -> dict[st
     if not video.edit_plan or not video.segments:
         raise HTTPException(404, "Edit plan and segment data are required before exporting evidence")
 
-    paths = _evaluation_artifact_paths(video)
-    paths.update(write_transcript_artifacts(video, video.transcript, settings.VIDEO_STORAGE_PATH))
     quality_report = await generate_quality_report(video_id, db)
     if "error" in quality_report:
         raise HTTPException(404, quality_report["error"])
-    write_json_artifact(paths["quality_report"], quality_report)
     settings_record = await get_or_create_ai_settings(db)
+    return await asyncio.to_thread(_write_evaluation_exports, video, settings_record, quality_report)
+
+
+def _write_evaluation_exports(video: Video, settings_record, quality_report: dict) -> dict[str, str | None]:
+    paths = _evaluation_artifact_paths(video)
+    paths.update(write_transcript_artifacts(video, video.transcript, settings.VIDEO_STORAGE_PATH))
+    write_json_artifact(paths["quality_report"], quality_report)
     plan_payload = normalize_plan_payload(video.edit_plan.plan_json)
     mode_comparison = build_mode_comparison_report(
         video=video,
@@ -2642,7 +2852,7 @@ async def _ensure_evaluation_exports(video_id: str, db: AsyncSession) -> dict[st
         plan_payload=plan_payload,
         quality_report=quality_report,
         settings_record=settings_record,
-        render_job=get_latest_render_job(video_id),
+        render_job=get_latest_render_job(str(video.id)),
     )
     write_json_artifact(paths["mode_comparison_json"], mode_comparison)
     write_text_artifact(paths["mode_comparison_markdown"], build_mode_comparison_markdown(mode_comparison))
@@ -2679,9 +2889,8 @@ async def _ensure_evaluation_exports(video_id: str, db: AsyncSession) -> dict[st
     write_json_artifact(paths["provider_mode_trace_json"], provider_trace)
     write_json_artifact(paths["metrics_summary_json"], metrics_summary)
 
-    manifest = artifact_records(paths)
-    write_json_artifact(paths["generated_evidence_index_json"], build_generated_evidence_index(manifest))
-    manifest = artifact_records(paths)
+    recursive_artifacts = {"generated_evidence_index_json", "editing_evidence_json", "editing_evidence_markdown"}
+    manifest = artifact_records(paths, pending=recursive_artifacts)
     evidence = build_editing_evidence_artifact(
         video=video,
         plan=video.edit_plan,
@@ -2694,34 +2903,8 @@ async def _ensure_evaluation_exports(video_id: str, db: AsyncSession) -> dict[st
     )
     write_json_artifact(paths["editing_evidence_json"], evidence)
     write_text_artifact(paths["editing_evidence_markdown"], build_evidence_markdown(evidence))
-
-    manifest = artifact_records(paths)
     write_json_artifact(paths["generated_evidence_index_json"], build_generated_evidence_index(manifest))
-    manifest = artifact_records(paths)
-    evidence["artifact_manifest"] = manifest
-    evidence["generated_evidence_files"] = build_generated_evidence_index(manifest)
-    write_json_artifact(paths["editing_evidence_json"], evidence)
-    write_text_artifact(paths["editing_evidence_markdown"], build_evidence_markdown(evidence))
 
-    video.edit_plan.plan_json = update_export_metadata(
-        plan_payload,
-        artifacts=manifest,
-        render=plan_payload.get("export_metadata", {}).get("render"),
-    )
-    plan_path = paths["plan_json"]
-    if plan_path and os.path.exists(plan_path):
-        try:
-            import json as json_module
-
-            with open(plan_path, "r", encoding="utf-8") as handle:
-                plan_export = json_module.load(handle)
-            if isinstance(plan_export, dict):
-                plan_export["edit_plan_payload"] = video.edit_plan.plan_json
-                plan_export["export_metadata"] = video.edit_plan.plan_json.get("export_metadata", {})
-                write_json_artifact(plan_path, plan_export)
-        except Exception:
-            logger.warning("Could not refresh plan export artifact metadata for %s", video_id)
-    await db.commit()
     return paths
 
 
@@ -2939,7 +3122,7 @@ async def _render_video_bg(video_id: str, render_job_id: str | None = None,
         async with async_session() as session:
             video = await session.get(Video, video_id)
             if video and video.status == VideoStatus.RENDERING:
-                video.status = VideoStatus.AWAITING_REVIEW
+                video.status = VideoStatus.COMPLETED if video.processed_video_path else VideoStatus.AWAITING_REVIEW
                 video.error_message = None
                 await session.commit()
         return True

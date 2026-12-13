@@ -19,6 +19,7 @@ from typing import Any, Iterable
 
 from config import settings
 from db.models import EditPlan, ProjectAsset, Segment, SegmentAction, Transcript, Video
+from services.slide_placement import protect_slide
 from services.decision_values import normalize_confidence, normalize_slide_relation
 from services.edit_plan_payload import normalize_plan_payload
 from services.layout_model import LayoutMode, normalize_layout_cues
@@ -123,6 +124,10 @@ def build_semantic_render_plan(
                 previous_topic,
                 has_structure=bool(cards),
             )
+            camera = _camera_for_layout(layout, layout_cue, card=card)
+            placement = ((layout_cue or {}).get("camera") or {}).get("placement")
+            manual = placement == "manual" or (not placement and str((layout_cue or {}).get("source", "")).startswith(("teacher", "manual")))
+            layout, camera = protect_slide(layout, camera, card.image_path if card else None, manual=manual)
             transition = _scene_transition(
                 cues,
                 part_start,
@@ -158,7 +163,7 @@ def build_semantic_render_plan(
             "importance_score": segment.importance_score if has_speech else None,
             "action": playable_range["action"],
             "transition": transition,
-            "camera": _camera_for_layout(layout, layout_cue, card=card),
+            "camera": camera,
             "semantic_match": {
                 "score": round(float(slide_cue.get("confidence") or 0.0) if slide_cue else 0.0, 3),
                 "strategy": str((slide_cue or {}).get("strategy") or "token_overlap_with_segment_topic"),

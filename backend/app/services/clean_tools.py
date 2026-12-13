@@ -357,6 +357,8 @@ def analyze_clean_suggestions(
             suggestion["apply_kind"] = "report_only"
     suggestions.sort(key=lambda item: (item["start_time"], item["type"], item["id"]))
     summary = _summary(suggestions)
+    if plan is not None:
+        summary.update(saved_automatic_clean_summary(normalize_plan_payload(plan.plan_json)))
     summary["detected_filler_word_count"] = max(
         sum(int(segment.filler_count or 0) for segment in segment_list),
         sum(suggestion["word_end_index"] - suggestion["word_start_index"] + 1
@@ -416,6 +418,9 @@ def apply_clean_suggestions(
         for item in normalize_plan_payload(plan.plan_json).get("clean_cuts", [])
         if item.get("kind") == "clean_time_cut"
     }
+    saved_payload = normalize_plan_payload(plan.plan_json)
+    saved_suggestions = {item["id"]: item for item in saved_payload["cleaning_suggestions"]
+                         if item.get("id") and item.get("status") in ("applied", "reviewed", "undone")}
 
     for suggestion in sorted(selected, key=lambda item: item["apply_kind"] != "segment_override"):
         apply_kind = suggestion.get("apply_kind", "")
@@ -462,6 +467,8 @@ def apply_clean_suggestions(
                 "segment_index": segment.segment_index,
                 "teacher_action": _enum_value(target_action) or str(target_action),
                 "teacher_note": segment.teacher_note,
+                "start_time": start,
+                "end_time": end,
             })
             if suggestion["target_action"] == ACTION_CUT:
                 cut_ranges.append((start, end))
@@ -490,6 +497,7 @@ def apply_clean_suggestions(
             except ValueError:
                 continue
             created_transcript_cuts.append(decision)
+            decision["suggestion_id"] = suggestion["id"]
             cut_ranges.append((decision["start_time"], decision["end_time"]))
             applied_ids.add(suggestion["id"])
 
@@ -498,20 +506,27 @@ def apply_clean_suggestions(
     summary = _summary(selected)
     summary["detected_total"] = analysis["summary"]["suggestions_total"]
     summary["detected_filler_word_count"] = analysis["summary"]["detected_filler_word_count"]
+    suggestions_by_id = {**{item["id"]: item for item in selected}, **saved_suggestions}
+    for suggestion in selected:
+        if suggestion["id"] in applied_ids:
+            suggestions_by_id[suggestion["id"]] = {**suggestion, "status": "applied"}
     payload = update_cleaning_payload(
         normalize_plan_payload(plan.plan_json), profile=analysis["profile"],
-        summary={**summary, "applied_total": len(applied_ids), "created_time_cut_count": len(created_time_cuts),
-                 "applied_time_saved_seconds": applied_time}, suggestions=selected, applied=bool(applied_ids),
+        summary=summary, suggestions=suggestions_by_id.values(), applied=bool(applied_ids),
     )
     saved_segment_overrides = dict(payload.get("automatic_clean_segment_overrides") or {})
     saved_segment_overrides.update({item["segment_id"]: item for item in updated_segments})
     if saved_segment_overrides:
         payload["automatic_clean_segment_overrides"] = saved_segment_overrides
     for suggestion in payload["cleaning_suggestions"]:
-        suggestion["status"] = "applied" if suggestion["id"] in applied_ids else "suggested"
+        suggestion["status"] = suggestions_by_id[suggestion["id"]].get("status", "suggested")
     if applied_ids:
         payload["clean_summary"]["applied_at"] = datetime.now(UTC).isoformat()
+        payload.pop("automatic_clean_redo", None)
         _apply_effective_clean_totals(plan, after)
+    elif previous_applied_at := (saved_payload.get("clean_summary") or {}).get("applied_at"):
+        payload["clean_summary"]["applied_at"] = previous_applied_at
+    refresh_saved_automatic_clean_summary(payload)
     plan.plan_json = payload
 
     return {
@@ -542,7 +557,8 @@ def set_clean_time_cut_active(
         decision["status"] = status
         for suggestion in payload.get("cleaning_suggestions", []):
             if suggestion.get("id") == decision_id:
-                suggestion["status"] = "applied" if active else "suggested"
+                suggestion["status"] = "applied" if active else "undone"
+        refresh_saved_automatic_clean_summary(payload)
         plan.plan_json = payload
         _apply_effective_clean_totals(plan, _effective_clean_totals(plan, segments, timeline_words))
     return {"status": status, "decision_id": decision_id}
@@ -551,12 +567,12 @@ def set_clean_time_cut_active(
 def reset_automatic_clean(*, plan: "EditPlan", segments: list[Any], timeline_words: list[dict]) -> dict:
     """Undo automatic changes while retaining manually revised decisions."""
     payload = normalize_plan_payload(deepcopy(plan.plan_json))
-    removed = 0
+    removed = []
     for decision in [*payload["edit_decisions"], *payload["clean_cuts"]]:
         if (str(decision.get("source") or "").startswith("auto_clean_") and decision.get("status") == "active"
                 and decision.get("trim_source") != "manual_trim"):
             decision["status"] = "removed"
-            removed += 1
+            removed.append(deepcopy(decision))
     tracked = dict(payload.get("automatic_clean_segment_overrides") or {})
     for suggestion in payload["cleaning_suggestions"]:
         if suggestion.get("status") != "applied":
@@ -565,22 +581,62 @@ def reset_automatic_clean(*, plan: "EditPlan", segments: list[Any], timeline_wor
             tracked.setdefault(str(suggestion["segment_id"]), {
                 "teacher_action": suggestion.get("target_action"), "teacher_note": suggestion.get("reason"),
             })
-        suggestion["status"] = "suggested"
-    restored = 0
+        suggestion["status"] = "undone"
+    restored = {}
     for segment in segments:
         saved = tracked.get(str(segment.id))
         if saved and segment.is_teacher_modified and _enum_value(segment.teacher_action) == saved["teacher_action"] and segment.teacher_note == saved["teacher_note"]:
             segment.teacher_action = None
             segment.teacher_note = None
             segment.is_teacher_modified = False
-            restored += 1
+            restored[str(segment.id)] = saved
+    if removed or restored:
+        payload["automatic_clean_redo"] = {"cuts": removed, "segments": restored}
     payload["automatic_clean_segment_overrides"] = {}
-    if isinstance(payload.get("clean_summary"), dict):
-        payload["clean_summary"].update(applied_total=0, applied_time_saved_seconds=0, applied=False)
+    refresh_saved_automatic_clean_summary(payload)
     plan.plan_json = payload
     totals = _effective_clean_totals(plan, segments, timeline_words)
     _apply_effective_clean_totals(plan, totals)
-    return {"status": "reset", "removed_automatic_cuts": removed, "restored_segments": restored,
+    return {"status": "reset", "removed_automatic_cuts": len(removed), "restored_segments": len(restored),
+            "estimated_output_duration_seconds": totals["estimated_duration"]}
+
+
+def redo_automatic_clean(*, plan: "EditPlan", segments: list[Any], timeline_words: list[dict]) -> dict:
+    payload = normalize_plan_payload(deepcopy(plan.plan_json))
+    redo = payload.pop("automatic_clean_redo", None)
+    if not redo:
+        raise ValueError("No automatic cleanup to redo.")
+    removed = {item["id"]: item for item in redo["cuts"]}
+    restored_ids, suggestion_ids = set(), set()
+    for decision in [*payload["edit_decisions"], *payload["clean_cuts"]]:
+        original = removed.get(decision.get("id"))
+        if original is not None and decision == original:
+            decision["status"] = "active"
+            restored_ids.add(decision["id"])
+            suggestion_ids.add(decision.get("suggestion_id") or decision["id"])
+    overrides = dict(payload.get("automatic_clean_segment_overrides") or {})
+    redone_segments = set()
+    for segment in segments:
+        segment_id = str(segment.id)
+        saved = redo["segments"].get(segment_id)
+        if saved and not segment.is_teacher_modified:
+            segment.teacher_action = _segment_action(saved["teacher_action"])
+            segment.teacher_note = saved["teacher_note"]
+            segment.is_teacher_modified = True
+            overrides[segment_id] = saved
+            redone_segments.add(segment_id)
+    payload["automatic_clean_segment_overrides"] = overrides
+    for suggestion in payload["cleaning_suggestions"]:
+        if suggestion.get("id") in suggestion_ids or (
+            suggestion.get("segment_id") in redone_segments and suggestion.get("apply_kind") == "segment_override"
+        ):
+            suggestion["status"] = "applied"
+    refresh_saved_automatic_clean_summary(payload)
+    plan.plan_json = payload
+    totals = _effective_clean_totals(plan, segments, timeline_words)
+    _apply_effective_clean_totals(plan, totals)
+    return {"status": "restored", "restored_automatic_cuts": len(restored_ids),
+            "restored_segments": len(redone_segments),
             "estimated_output_duration_seconds": totals["estimated_duration"]}
 
 
@@ -597,7 +653,41 @@ def mark_manual_clean_review(plan: "EditPlan", segment_ids: set[str]) -> None:
     for suggestion in payload.get("cleaning_suggestions") or []:
         if str(suggestion.get("segment_id")) in segment_ids and suggestion.get("apply_kind") == "segment_override":
             suggestion["status"] = "reviewed"
+    refresh_saved_automatic_clean_summary(payload)
     plan.plan_json = payload
+
+
+def saved_automatic_clean_summary(payload: dict) -> dict:
+    active_cuts = [decision for decision in [*payload.get("edit_decisions", []), *payload.get("clean_cuts", [])]
+                   if decision.get("status") == "active" and str(decision.get("source") or "").startswith("auto_clean_")]
+    time_cuts = sum(decision.get("kind") == "clean_time_cut" for decision in active_cuts)
+    tracked = dict(payload.get("automatic_clean_segment_overrides") or {})
+    if "automatic_clean_segment_overrides" not in payload:
+        tracked = {item["segment_id"]: item for item in payload.get("cleaning_suggestions", [])
+                   if item.get("segment_id") and item.get("status") == "applied"
+                   and item.get("apply_kind") == "segment_override"}
+    applied_total = len(active_cuts) + len(tracked)
+    ranges = [(float(item.get("start_time") or 0), float(item.get("end_time") or 0)) for item in active_cuts]
+    ranges.extend((float(item["start_time"]), float(item["end_time"]))
+                  for item in tracked.values() if item.get("start_time") is not None and item.get("end_time") is not None
+                  and item.get("teacher_action", item.get("target_action")) == ACTION_CUT)
+    covered = []
+    duration = 0.0
+    for start, end in sorted(ranges):
+        duration += _uncovered_seconds(start, end, covered[-1:])
+        if covered and start <= covered[-1][1]:
+            covered[-1] = (covered[-1][0], max(end, covered[-1][1]))
+        else:
+            covered.append((start, end))
+    return {"applied": bool(applied_total), "applied_total": applied_total,
+            "created_time_cut_count": time_cuts, "applied_time_saved_seconds": round(duration, 3)}
+
+
+def refresh_saved_automatic_clean_summary(payload: dict) -> None:
+    summary = dict(payload.get("clean_summary") or {})
+    summary.update(saved_automatic_clean_summary(payload))
+    summary["status"] = "applied" if summary["applied"] else "suggested"
+    payload["clean_summary"] = summary
 
 
 def _filler_suggestions(

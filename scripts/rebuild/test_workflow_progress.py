@@ -20,7 +20,7 @@ async def exercise():
  await init_db()
  async with async_session() as db:
   db.add(Video(id=uuid.UUID(vid),filename='owned.mp4',original_filename='Owned workflow test',file_path=str(paths.uploads/'owned.mp4'),duration_seconds=6,status=VideoStatus.AWAITING_REVIEW));await db.flush()
-  db.add(EditPlan(video_id=uuid.UUID(vid),original_duration=6,estimated_duration=6,is_approved=False,teacher_notes='Retain teacher note',plan_json={'metadata':{'sentinel':{'retained':True}},'sections':[{'id':'section-retained'}],'chapters':[{'label':'Owned chapter','timestamp':0}],'edit_decisions':[],'export_metadata':{'sentinel':'export-retained'}}));await db.commit()
+  db.add(EditPlan(video_id=uuid.UUID(vid),original_duration=6,estimated_duration=6,is_approved=False,teacher_notes='Retain teacher note',plan_json={'metadata':{'sentinel':{'retained':True}},'sections':[{'id':'section-retained'}],'chapters':[{'label':'Owned chapter','timestamp':0}],'editorial_blocks':[{'id':'confirmed','title':'Confirmed teaching block','start_time':0,'end_time':6,'layout':'full_camera_source','slide_relation':'unrelated','confidence':1.0,'teacher_modified':True}],'edit_decisions':[],'export_metadata':{'sentinel':'export-retained'}}));await db.commit()
  async def test(name,fn):
   try:await fn();cases.append({'name':name,'status':'PASS'});print('PASS '+name,flush=True)
   except Exception as e:cases.append({'name':name,'status':'FAIL','errorType':type(e).__name__,'detail':str(e)[:400]});print('FAIL '+name+': '+type(e).__name__,flush=True)
