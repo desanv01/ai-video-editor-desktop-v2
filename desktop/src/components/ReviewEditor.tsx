@@ -853,7 +853,9 @@ export function ReviewEditor({ videoId, videoFilename, projectName, onOpenSettin
     }));
 
     try {
+      const scope = workflowScopeRef.current;
       const count = await acceptAllHighConfidence(0.85);
+      if (!scope || scope !== workflowScopeRef.current) return;
       if (count && count > 0) {
         pushHistory({
           id: createHistoryId(),
@@ -865,7 +867,7 @@ export function ReviewEditor({ videoId, videoFilename, projectName, onOpenSettin
         setCompletedWorkflowSteps(prev => new Set(prev).add("clean"));
         await refreshEditWarnings();
         await refreshEditDecisionSync();
-        alert(`Auto-accepted ${count} high-confidence segments`);
+        alert(`Accepted ${count} high-confidence segments and saved Clean completion.`);
       } else {
         alert("No segments to auto-accept (all already reviewed or below threshold)");
       }

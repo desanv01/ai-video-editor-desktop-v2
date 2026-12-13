@@ -1556,11 +1556,15 @@ export interface PrimaryImportStatus {
   project_id: string;
   filename: string;
   status: string;
+  phase: string;
   bytes_received: number;
   total_bytes: number;
   percent: number;
   complete: boolean;
   updated_at: string | null;
+  content_fingerprint?: string | null;
+  restartable: boolean;
+  error: { code?: string; message?: string; remediation?: string } | null;
   warnings: string[];
 }
 

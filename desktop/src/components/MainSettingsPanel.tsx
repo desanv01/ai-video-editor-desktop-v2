@@ -56,7 +56,8 @@ import { ActivityPreference, WorkspaceStorage } from "./WorkspaceStorage";
 type SettingsTabId = "ai" | "providers" | "export" | "appearance" | "models" | "tours";
 type CapabilityDrafts = Record<AIProviderKind, AICapabilitySettings>;
 type LocalPathDrafts = Record<AIProviderKind, string>;
-type ProviderTestSummary = { configured: boolean; usable: boolean; message: string };
+type ProviderTestSummary = { usable: boolean; message: string; canRetry?: boolean };
+const CLOUD_PROVIDERS = ["mistral", "openai", "deepseek", "alibaba"];
 
 const CAPABILITY_ORDER: AIProviderKind[] = [
   "transcription",
@@ -168,6 +169,26 @@ function normalizeCapabilities(settings: BackendAISettings): CapabilityDrafts {
     };
     return drafts;
   }, {} as CapabilityDrafts);
+}
+
+function providerRouting(settings: BackendAISettings): string {
+  const capabilities = normalizeCapabilities(settings);
+  return JSON.stringify([
+    settings.preferred_processing_mode, settings.fallback_enabled,
+    settings.asr_provider, settings.agent2_model, settings.agent3_model, settings.agent5_model,
+    settings.embedding_model,
+    ...CAPABILITY_ORDER.map(kind => {
+      const capability = capabilities[kind];
+      return [
+        capability.mode, capability.api_provider_id, capability.local_provider_id,
+        capability.fallback_enabled, capability.hybrid_fallback_order,
+      ];
+    }),
+  ]);
+}
+
+function providerKeyIdentity(status?: APIKeyStatus): string {
+  return JSON.stringify([status?.has_key, status?.source, status?.updated_at, status?.env_var]);
 }
 
 function normalizeLocalPaths(settings: BackendAISettings): LocalPathDrafts {
@@ -353,17 +374,40 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
   const [saving, setSaving] = useState(false);
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
-  const keyRevision = useRef(0);
+  const testingProviderRef = useRef<string | null>(null);
+  const checkRevisions = useRef<Record<string, number>>({});
+  const previousProviderSettingsRef = useRef<BackendAISettings | null>(null);
+  const [providerTests, setProviderTests] = useState<Record<string, ProviderTestSummary>>({});
+  const [providerLastSuccess, setProviderLastSuccess] = useState<Record<string, string>>({});
   const invalidateChecks = (providers: string[]) => {
-    keyRevision.current += 1;
-    setProviderTests(previous => {
+    if (providers.length === 0) return;
+    const removeProviders = <T,>(previous: Record<string, T>) => {
       const updated = { ...previous };
       for (const provider of providers) delete updated[provider];
       return updated;
-    });
-    for (const provider of providers) onConnectionCheck?.(provider, null);
+    };
+    setProviderTests(removeProviders);
+    setProviderLastSuccess(removeProviders);
+    for (const provider of providers) {
+      checkRevisions.current[provider] = (checkRevisions.current[provider] ?? 0) + 1;
+      onConnectionCheck?.(provider, null);
+    }
   };
-  const [providerTests, setProviderTests] = useState<Record<string, ProviderTestSummary>>({});
+  const applyProviderSettings = (next: BackendAISettings, updatedCredentials: string[] = []) => {
+    const previous = previousProviderSettingsRef.current;
+    const changed = new Set(updatedCredentials);
+    if (previous) {
+      const routingChanged = providerRouting(previous) !== providerRouting(next);
+      for (const provider of CLOUD_PROVIDERS) {
+        if (routingChanged || providerKeyIdentity(previous.api_keys[provider]) !== providerKeyIdentity(next.api_keys[provider])) {
+          changed.add(provider);
+        }
+      }
+    }
+    invalidateChecks([...changed]);
+    previousProviderSettingsRef.current = next;
+    setBackendSettings(next);
+  };
   const [resetTours, setResetTours] = useState(false);
   const [loadErrors, setLoadErrors] = useState<Partial<Record<"ai" | "models" | "export", string>>>({});
   const [notice, setNotice] = useState<string | null>(null);
@@ -410,7 +454,7 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
       setExportCatalog(presets.status === "fulfilled" ? presets.value : null);
       if (ai.status === "fulfilled") {
         const nextSettings = ai.value;
-        setBackendSettings(nextSettings);
+        applyProviderSettings(nextSettings);
         setPreferredMode(nextSettings.preferred_processing_mode);
         setFallbackEnabled(nextSettings.fallback_enabled);
         setCapabilities(normalizeCapabilities(nextSettings));
@@ -564,7 +608,7 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
           [provider]: { use_env: true, env_var: status.env_var },
         },
       });
-      setBackendSettings(next);
+      applyProviderSettings(next, [provider]);
       setNotice(`${providerLabel(provider)} now uses environment configuration.`);
     } catch (err) {
       setError(api.friendlyErrorMessage(err));
@@ -583,8 +627,7 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
           [provider]: window.aiveDesktop ? { clear: true } : { clear: true, env_var: status.env_var },
         },
       });
-      setBackendSettings(next);
-      invalidateChecks([provider]);
+      applyProviderSettings(next, [provider]);
       setApiKeyDrafts(prev => ({ ...prev, [provider]: "" }));
       setNotice(`${providerLabel(provider)} key cleared.`);
     } catch (err) {
@@ -594,28 +637,43 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
     }
   };
 
-  const handleTestProvider = async (provider: string) => {
+  const handleTestProvider = async (provider: string, retry = false) => {
+    if (saving || testingProviderRef.current || (retry && !providerTests[provider]?.canRetry)) return;
     if (apiKeyDrafts[provider]?.trim()) {
-      setProviderTests(prev => ({ ...prev, [provider]: { configured: false, usable: false, message: "Save Settings first to test this key." } }));
+      setProviderTests(prev => ({ ...prev, [provider]: { usable: false, message: "Save Settings first to test this key." } }));
       return;
     }
+    testingProviderRef.current = provider;
     setTestingProvider(provider);
     setError(null);
     setNotice(null);
+    const revision = checkRevisions.current[provider];
+    const session = panelSessionRef.current;
+    const isCurrent = () => revision === checkRevisions.current[provider] && session === panelSessionRef.current;
     try {
-      const revision = keyRevision.current;
-      onConnectionCheck?.(provider, null);
       const result = await api.testProviderConnection(provider);
-      if (revision !== keyRevision.current) return;
+      if (!isCurrent()) return;
       if (result.network_tested) onConnectionCheck?.(provider, result.usable);
+      if (result.usable) {
+        setProviderLastSuccess(previous => ({ ...previous, [provider]: new Date().toISOString() }));
+      }
       setProviderTests(prev => ({
         ...prev,
-        [provider]: { configured: result.configured, usable: result.usable, message: result.message },
+        [provider]: {
+          usable: result.usable,
+          message: result.message,
+          canRetry: !retry && provider === "deepseek" && result.status === "unexpected_response" && result.details.retryable === true,
+        },
       }));
-      setNotice(`${providerLabel(provider)}: ${result.message}`);
-    } catch (err) {
-      setError(api.friendlyErrorMessage(err));
+    } catch {
+      if (isCurrent()) {
+        setProviderTests(prev => ({
+          ...prev,
+          [provider]: { usable: false, message: "Could not complete the connection test. Try again." },
+        }));
+      }
     } finally {
+      testingProviderRef.current = null;
       setTestingProvider(null);
     }
   };
@@ -626,7 +684,6 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
     setError(null);
     setNotice(null);
     try {
-      let nextBackendSettings: BackendAISettings | null = null;
       let nextDesktopSettings: AppSettings = desktopSettings;
 
       if (backendSettings && capabilities && localPaths) {
@@ -651,8 +708,8 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
           payload.api_keys = apiKeys;
         }
 
-        nextBackendSettings = await api.updateAISettings(payload);
-        if (Object.keys(apiKeys).length) invalidateChecks(Object.keys(apiKeys));
+        const nextBackendSettings = await api.updateAISettings(payload);
+        applyProviderSettings(nextBackendSettings, Object.keys(apiKeys));
         nextDesktopSettings = {
           ...desktopSettings,
           asr_provider: capabilities.transcription.api_provider_id ?? desktopSettings.asr_provider,
@@ -663,9 +720,6 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
       onPreferencesSaved?.(nextDesktopSettings, resetTours);
       setResetTours(false);
 
-      if (nextBackendSettings) {
-        setBackendSettings(nextBackendSettings);
-      }
       setDesktopSettings(nextDesktopSettings);
       setApiKeyDrafts({});
       setNotice("Settings saved.");
@@ -793,7 +847,9 @@ export function MainSettingsPanel({ onConnectionCheck, isOpen, onClose, onManage
                       onUseEnvKey={handleUseEnvKey}
                       onClearKey={handleClearKey}
                       testingProvider={testingProvider}
+                      saving={saving}
                       providerTests={providerTests}
+                      providerLastSuccess={providerLastSuccess}
                       onTestProvider={handleTestProvider}
                     />
                   )}
@@ -910,7 +966,9 @@ function ProvidersTab({
   onUseEnvKey,
   onClearKey,
   testingProvider,
+  saving,
   providerTests,
+  providerLastSuccess,
   onTestProvider,
 }: {
   settings: BackendAISettings;
@@ -919,13 +977,13 @@ function ProvidersTab({
   onUseEnvKey: (provider: string, status: APIKeyStatus) => void;
   onClearKey: (provider: string, status: APIKeyStatus) => void;
   testingProvider: string | null;
+  saving: boolean;
   providerTests: Record<string, ProviderTestSummary>;
-  onTestProvider: (provider: string) => void;
+  providerLastSuccess: Record<string, string>;
+  onTestProvider: (provider: string, retry?: boolean) => void;
 }) {
   const apiKeyIdPrefix = useId();
-  // Always show these API providers even if no key is configured yet
-  const knownProviders = ["mistral", "openai", "deepseek", "alibaba"];
-  const apiKeys: [string, APIKeyStatus][] = knownProviders.map(provider => {
+  const apiKeys: [string, APIKeyStatus][] = CLOUD_PROVIDERS.map(provider => {
     const existing = settings.api_keys[provider];
     return [
       provider,
@@ -998,7 +1056,7 @@ function ProvidersTab({
                 type="button"
                 aria-label={`Test ${providerLabel(provider)} connection`}
                 onClick={() => onTestProvider(provider)}
-                disabled={testingProvider === provider}
+                disabled={saving || testingProvider !== null}
                 className="inline-flex items-center justify-center gap-2 rounded-md bg-accent/15 px-3 py-2 text-sm text-accent transition-colors hover:bg-accent/25 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {testingProvider === provider ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
@@ -1008,6 +1066,30 @@ function ProvidersTab({
             {providerTests[provider] && (
               <p className={`mt-2 text-xs ${providerTests[provider].usable ? "text-emerald-300" : "text-yellow-200"}`} role="status">
                 {providerTests[provider].message}
+              </p>
+            )}
+            {providerTests[provider]?.canRetry && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onTestProvider(provider, true)}
+                  disabled={saving || testingProvider !== null}
+                  aria-describedby={`${apiKeyIdPrefix}-${provider}-retry`}
+                  className="rounded-md bg-surface-overlay px-3 py-1.5 text-xs text-gray-200 hover:bg-surface-border disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  Retry DeepSeek test
+                </button>
+                <p id={`${apiKeyIdPrefix}-${provider}-retry`} className="text-xs text-gray-400">
+                  Retrying makes one more call to DeepSeek.
+                </p>
+              </div>
+            )}
+            {providerLastSuccess[provider] && (
+              <p className="mt-2 text-xs text-gray-400">
+                Last successful test{" "}
+                <time dateTime={providerLastSuccess[provider]}>
+                  {new Date(providerLastSuccess[provider]).toLocaleString()}
+                </time>
               </p>
             )}
           </div>

@@ -164,19 +164,22 @@ function TransferStatus({ progress, href }: { progress: ExportSaveProgress | nul
 }
 
 function SaveResult({ result, files, multiple }: { result: SaveExportsResult; files: DownloadFile[]; multiple: boolean }) {
+  const kept = result.failures.filter(item => item.code === "EXPORT_REPLACEMENT_DECLINED");
+  const errors = result.failures.filter(item => item.code !== "EXPORT_REPLACEMENT_DECLINED");
   const rows = result.files.map(file => <SavedFile key={file.id} file={file} />);
   return (
     <div className="space-y-2 text-xs">
-      {result.files.length > 0 && (
-        <p role="status" className="text-green-200">{multiple ? `Saved ${result.files.length} of ${files.length} files.` : "File saved."}</p>
+      {(multiple || result.files.length > 0) && (
+        <p role="status" className="text-green-200">{multiple ? `${result.files.length} saved · ${kept.length} existing retained · ${errors.length} failed` : "File saved."}</p>
       )}
       {result.cancelled && <p role="status" className="text-gray-300">Save cancelled.</p>}
       {multiple && rows.length > 0
         ? <details><summary className={`cursor-pointer rounded-sm text-gray-300 ${actionFocus}`}>Saved files</summary><ul className="mt-2 space-y-3">{rows}</ul></details>
         : rows.length > 0 && <ul>{rows}</ul>}
-      {result.failures.length > 0 && (
+      {kept.length > 0 && <p role="status" className="text-gray-300">Kept existing {kept.map(item => files[item.index]?.label ?? "file").join(", ")}.</p>}
+      {errors.length > 0 && (
         <ul role="alert" className="space-y-1 text-yellow-200">
-          {result.failures.map(({ index, code }) => <li key={index}>{multiple && <span className="font-semibold">{files[index]?.label}. </span>}{api.exportErrorMessage(code)}</li>)}
+          {errors.map(({ index, code }) => <li key={index}>{multiple && <span className="font-semibold">{files[index]?.label}. </span>}{api.exportErrorMessage(code)}</li>)}
         </ul>
       )}
     </div>

@@ -17,11 +17,12 @@ import {
   X,
   AlertTriangle,
 } from "lucide-react";
+import * as imports from "../lib/importManager";
+import { DocumentActivity, ImportActivity, isUnfinished, transferSize as formatBytes } from "./ImportActivity";
 import * as api from "../lib/api";
 import { SourceSyncPanel } from "./SourceSyncPanel";
 import { validateVideoFile, type IngestValidation } from "../lib/ingest";
 import type {
-  NativeImportProgress,
   Project,
   ProjectAsset,
   ProjectAssetUploadType,
@@ -116,12 +117,15 @@ function sourceAssetLabel(asset: ProjectAsset) {
 }
 
 export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjectResolved, project, existingVideo }: Props) {
-  const [uploadingLabel, setUploadingLabel] = useState<string | null>(null);
+  const [localLabel, setLocalLabel] = useState<string | null>(null);
   const [isNativeDesktopApp, setIsNativeDesktopApp] = useState(false);
-  const [nativeImportProgress, setNativeImportProgress] = useState<NativeImportProgress | null>(null);
+  const selecting = useRef(false);
+  const submitting = useRef(false);
+  const missingProject = useRef<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [materials, setMaterials] = useState<MaterialItem[]>([]);
-  const [materialUploading, setMaterialUploading] = useState(false);
+  const library = imports.useSharedLibraryImport();
+  const materialUploading = library.mutation.pending;
   const [materialRefreshing, setMaterialRefreshing] = useState(false);
   const [materialFeedback, setMaterialFeedback] = useState<string | null>(null);
   const [materialRefreshGeneration, setMaterialRefreshGeneration] = useState(0);
@@ -134,6 +138,8 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
   const [readiness, setReadiness] = useState<ProjectReadiness | null>(null);
   const [ingestValidation, setIngestValidation] = useState<IngestValidation | null>(null);
   const [starting, setStarting] = useState(false);
+  const [checkingSource, setCheckingSource] = useState(false);
+  const [checkError, setCheckError] = useState("");
   const [recording, setRecording] = useState<RecordingState | null>(null);
   const [studioSettings, setStudioSettings] = useState<StudioSettings>(DEFAULT_STUDIO_SETTINGS);
   const [pageMode, setPageMode] = useState<PageMode>("auto");
@@ -143,52 +149,31 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
   const [uploadedVideo, setUploadedVideo] = useState<UploadedVideo | null>(() => videoToUploaded(existingVideo));
   const recordingChunks = useRef<Blob[]>([]);
   const studioSettingsRef = useRef<StudioSettings>(DEFAULT_STUDIO_SETTINGS);
-  const browserPrimaryUploadControllerRef = useRef<AbortController | null>(null);
+
 
   const projectId = activeProject?.id ?? uploadedVideo?.projectId ?? null;
+  const { primary, assetMutation, revision: importRevision } = imports.useProjectImport(projectId);
+  const importingPrimary = isUnfinished(primary);
+  const uploadingLabel = localLabel || (assetMutation.pending ? assetMutation.label : null);
+  const uploading = importingPrimary || assetMutation.pending || !!localLabel;
   const sourceSyncScopeRef = useRef<{ projectId: string | null; active: boolean; revision: number } | null>(null);
   useLayoutEffect(() => {
     const scope = { projectId, active: true, revision: 0 };
     sourceSyncScopeRef.current = scope;
     setReadiness(null);
     setIngestValidation(null);
-    setNativeImportProgress(null);
+    missingProject.current = null;
+    setLocalLabel(null);
+    setProjectAssets([]);
+    setCheckError("");
+    setCheckingSource(false);
+    setStarting(false);
+    submitting.current = false;
     setPageMode("auto");
     setStructurePageStart("");
     setStructurePageEnd("");
     return () => { scope.active = false; };
   }, [projectId]);
-  const [checkingSource, setCheckingSource] = useState(false);
-  const [checkError, setCheckError] = useState("");
-  const recheckSource = async () => {
-    const scope = sourceSyncScopeRef.current;
-    if (!scope?.active || !projectId || checkingSource) return;
-    const revision = ++scope.revision;
-    setCheckingSource(true);
-    setCheckError("");
-    try {
-      const result = await api.getProjectReadiness(projectId);
-      if (scope.active && scope === sourceSyncScopeRef.current && revision === scope.revision) {
-        setReadiness(result);
-        if (result.source.valid) setIngestValidation(null);
-      }
-    } catch (e) {
-      if (scope.active && scope === sourceSyncScopeRef.current && revision === scope.revision)
-        setCheckError(api.friendlyErrorMessage(e));
-    } finally { setCheckingSource(false); }
-  };
-  const handleSourceSyncSaved = async (assets: ProjectAsset[]) => {
-    const scope = sourceSyncScopeRef.current;
-    if (!scope || !scope.active || scope.projectId !== projectId || !projectId) return;
-    if (assets.some(asset => asset.project_id !== projectId)) throw new Error("Source refresh belongs to another project.");
-    const revision = ++scope.revision;
-    const savedById = new Map(assets.map(asset => [asset.id, asset]));
-    setProjectAssets(previous => previous.map(asset => savedById.get(asset.id) ?? asset));
-    const nextReadiness = await api.getProjectReadiness(projectId);
-    if (scope.active && sourceSyncScopeRef.current === scope && revision === scope.revision) setReadiness(nextReadiness);
-  };
-  const uploading = Boolean(uploadingLabel);
-  const importingPrimary = uploadingLabel === "Checking and importing primary video";
   const isMultiSource = activeProject?.source_mode === "multi_source";
   const sourceAssets = useMemo(
     () => projectAssets.filter(asset => sourceRoles.has(asset.role)),
@@ -199,7 +184,7 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
     [projectAssets],
   );
   const embeddedMaterials = materials.filter(m => m.chunk_count > 0).length;
-  const nativeImportActive = nativeImportProgress && ["copying", "finalizing"].includes(nativeImportProgress.status);
+
 
   const pendingMaterialSet = materials.filter(material => material.chunk_count <= 0).map(material => material.id).sort().join("|");
   const materialIndexingUnconfirmed = Boolean(pendingMaterialSet && materialPausedSet === pendingMaterialSet);
@@ -236,7 +221,7 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
     return () => {
       if (materialScopeRef.current === scope) materialScopeRef.current = null;
     };
-  }, [refreshMaterials]);
+  }, [refreshMaterials, library.revision]);
 
   useEffect(() => {
     if (!pendingMaterialSet) {
@@ -294,56 +279,65 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | null = null;
-
-    void (async () => {
-      const nativeDesktop = await api.isNativeDesktop().catch(() => false);
-      if (!active) return;
-      setIsNativeDesktopApp(nativeDesktop);
-      if (!nativeDesktop) return;
-
-      unlisten = await api.listenToNativeImportProgress(payload => {
-        if (!active || payload.projectId !== sourceSyncScopeRef.current?.projectId) return;
-        setNativeImportProgress(previous => payload.status === "completed" && !payload.bytesPerSecond && previous?.token === payload.token
-          ? { ...payload, bytesPerSecond: previous.bytesPerSecond }
-          : payload);
-      });
-    })();
-
-    return () => {
-      active = false;
-      unlisten?.();
-    };
+    void api.isNativeDesktop().then(native => {
+      if (active) setIsNativeDesktopApp(native);
+    }).catch(() => {});
+    return () => { active = false; };
   }, []);
 
-  const refreshProjectAssets = useCallback(async (projectIdOverride?: string | null) => {
-    const id = projectIdOverride ?? activeProject?.id;
-    if (!id) {
-      setProjectAssets([]);
-      return;
-    }
+  useEffect(() => {
+    if (projectId) void imports.reconcilePrimaryImport(projectId).catch(() => {});
+  }, [projectId]);
+
+  const completedImport = primary.phase === "completed" && primary.result?.projectId === projectId ? primary.result : null;
+
+  useLayoutEffect(() => {
+    if (completedImport) setUploadedVideo(completedImport);
+  }, [completedImport]);
+
+  const recheckSource = useCallback(async () => {
     const scope = sourceSyncScopeRef.current;
-    const revision = scope ? ++scope.revision : undefined;
-    const stillOwned = () => Boolean(
-      scope && scope.active && scope.projectId === id
-      && sourceSyncScopeRef.current === scope && scope.revision === revision
-    );
+    if (!scope?.active || scope.projectId !== projectId || !projectId) return;
+    const revision = ++scope.revision;
+    const current = () => scope.active && scope === sourceSyncScopeRef.current && scope.revision === revision;
+    setCheckingSource(true);
+    setCheckError("");
+    setReadiness(null);
     try {
-      const assets = await api.listProjectAssets(id);
-      if (!stillOwned()) return;
-      setProjectAssets(assets);
-      try {
-        const nextReadiness = await api.getProjectReadiness(id);
-        if (stillOwned()) setReadiness(nextReadiness);
-      } catch {
-        if (stillOwned()) setReadiness(null);
+      const latest = await api.getProject(projectId);
+      if (!current()) return;
+      if (latest.id !== projectId) throw new Error("The project changed. Check again.");
+      missingProject.current = null;
+      setActiveProject(latest);
+      setProjectAssets(latest.assets);
+      const next = await api.getProjectReadiness(projectId);
+      if (!current()) return;
+      if (next.project_id !== projectId) throw new Error("Readiness belongs to another project. Check again.");
+      if (completedImport && next.video_id !== completedImport.id) {
+        throw new Error("The current video does not match the completed import. Recheck the source before starting.");
       }
-    } catch {
-      if (!stillOwned()) return;
-      setProjectAssets([]);
-      setReadiness(null);
+      if (next.video_id) {
+        setUploadedVideo({ projectId, id: next.video_id, filename: next.source.filename || completedImport?.filename || "Primary video" });
+      } else {
+        setUploadedVideo(null);
+      }
+      setReadiness(next);
+      if (next.source.valid && completedImport) setIngestValidation(null);
+    } catch (error) {
+      if (current()) {
+        if (isProjectNotFoundError(error)) missingProject.current = projectId;
+        setCheckError(api.friendlyErrorMessage(error));
+      }
+    } finally {
+      if (current()) setCheckingSource(false);
     }
-  }, [activeProject?.id]);
+  }, [projectId, completedImport]);
+
+  const handleSourceSyncSaved = async (assets: ProjectAsset[]) => {
+    if (!projectId || !sourceSyncScopeRef.current?.active || sourceSyncScopeRef.current.projectId !== projectId) return;
+    if (assets.some(asset => asset.project_id !== projectId)) throw new Error("Source refresh belongs to another project.");
+    await recheckSource();
+  };
 
   const commitActiveProject = useCallback((nextProject: Project) => {
     setActiveProject(nextProject);
@@ -351,159 +345,98 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
   }, [onProjectResolved]);
 
   const ensureProjectForUpload = useCallback(async () => {
-    if (!activeProject) return null;
-    try {
-      const latest = await api.getProject(activeProject.id);
-      commitActiveProject(latest);
-      return latest;
-    } catch (err) {
-      if (!isProjectNotFoundError(err)) throw err;
-      const recovered = await api.createProject({
-        title: activeProject.title || "Recovered editing project",
-        description: activeProject.description,
-        source_mode: activeProject.source_mode || "multi_source",
-        project_type: activeProject.project_type || "lecture",
-        metadata: {
-          ...(activeProject.metadata_json || {}),
-          recovered_from_missing_project_id: activeProject.id,
-          recovery_reason: "upload_project_not_found",
-        },
-      });
-      commitActiveProject(recovered);
-      alert("The previously selected project no longer exists in the backend, so a replacement project was created and your upload will continue.");
-      return recovered;
-    }
+    if (!activeProject || missingProject.current !== activeProject.id) return activeProject;
+    if (!window.confirm("This project no longer exists. Create a replacement project for this upload?")) return null;
+    const scope = sourceSyncScopeRef.current;
+    const recovered = await api.createProject({
+      title: activeProject.title || "Recovered editing project",
+      description: activeProject.description,
+      source_mode: activeProject.source_mode || "multi_source",
+      project_type: activeProject.project_type || "lecture",
+      metadata: {
+        ...(activeProject.metadata_json || {}),
+        recovered_from_missing_project_id: activeProject.id,
+        recovery_reason: "upload_project_not_found",
+      },
+    });
+    if (scope?.active && scope === sourceSyncScopeRef.current) commitActiveProject(recovered);
+    return recovered;
   }, [activeProject, commitActiveProject]);
 
-  useEffect(() => {
-    setUploadedVideo(videoToUploaded(existingVideo));
-  }, [existingVideo]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     setActiveProject(project ?? null);
   }, [project]);
 
-  useEffect(() => {
-    if (!settingsOpen) void refreshProjectAssets();
-  }, [refreshProjectAssets, settingsOpen]);
+  useLayoutEffect(() => {
+    setUploadedVideo(videoToUploaded(existingVideo));
+  }, [project?.id, existingVideo]);
 
-  useEffect(() => {
-    if (!activeProject?.id || uploadedVideo?.projectId === activeProject.id) return;
-    let cancelled = false;
-    api.listVideos()
-      .then(videos => {
-        if (cancelled) return;
-        const projectVideo = videos.find(video => video.project_id === activeProject.id);
-        if (projectVideo) setUploadedVideo(videoToUploaded(projectVideo));
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [activeProject?.id, uploadedVideo?.projectId]);
+  useLayoutEffect(() => {
+    const scope = sourceSyncScopeRef.current;
+    if (!scope || !projectId) return;
+    ++scope.revision;
+    setReadiness(null);
+    setCheckingSource(false);
+    if (!settingsOpen && !uploading && !materialUploading) void recheckSource();
+    return () => { ++scope.revision; };
+  }, [projectId, settingsOpen, uploading, materialUploading, importRevision, library.revision, recheckSource]);
 
   useEffect(() => {
     studioSettingsRef.current = studioSettings;
   }, [studioSettings]);
 
-  const handlePrimaryVideo = useCallback(async (file: File) => {
-    if (uploading || starting) return;
-    setNativeImportProgress(null);
-    const validation = validateVideoFile(file, projectAssets);
-    setIngestValidation(validation);
-    if (!validation.valid) {
-      return;
+  const importSource = useCallback(async (source: File | string, recovery = false) => {
+    const scope = sourceSyncScopeRef.current;
+    if (!scope?.active || scope.projectId !== projectId || submitting.current || selecting.current ||
+        (uploading && !(recovery && primary.needsFile))) return;
+    if (typeof source !== "string") {
+      const validation = validateVideoFile(source, projectAssets);
+      setIngestValidation(validation);
+      if (!validation.valid) return;
+      if (!recovery && validation.duplicate && !window.confirm("A video with this name and size is already in the project. Replace the primary video anyway?")) return;
+    } else {
+      setIngestValidation(null);
     }
 
-    if (sourceSyncScopeRef.current) ++sourceSyncScopeRef.current.revision;
-    setReadiness(null);
-    setUploadingLabel("Checking and importing primary video");
+    selecting.current = true;
+    setLocalLabel("Preparing video…");
     try {
-      const uploadProject = await ensureProjectForUpload();
-      const controller = new AbortController();
-      browserPrimaryUploadControllerRef.current = controller;
-      const result = uploadProject
-        ? await api.uploadProjectPrimaryVideo(uploadProject.id, file, {
-            signal: controller.signal,
-            onProgress: payload => setNativeImportProgress(payload),
-          })
-        : await api.uploadVideo(file);
-      setUploadedVideo({ id: result.id, filename: file.name, projectId: result.project_id });
-      await refreshProjectAssets(result.project_id);
-    } catch (e) {
-      const message = String(e);
-      if (!message.toLowerCase().includes("cancel")) {
-        setNativeImportProgress(null);
-        setIngestValidation({ ...validation, valid: false, errors: [api.friendlyErrorMessage(e)], warnings: [] });
+      const target = await ensureProjectForUpload();
+      if (target) {
+        const operation = typeof source === "string"
+          ? imports.startNativePrimaryImport(target.id, source)
+          : imports.startPrimaryImport(target.id, source);
+        setLocalLabel(null);
+        await operation;
+      } else if (!projectId && typeof source !== "string") {
+        const result = await api.uploadVideo(source);
+        if (scope.active) setUploadedVideo({ id: result.id, filename: source.name, projectId: result.project_id });
       }
-    } finally {
-      browserPrimaryUploadControllerRef.current = null;
-      setUploadingLabel(null);
-    }
-  }, [ensureProjectForUpload, projectAssets, refreshProjectAssets, starting, uploading]);
-
-  const handleNativePrimaryVideoImport = useCallback(async (sourcePath: string) => {
-    if (uploading || starting) return;
-
-    const uploadProject = await ensureProjectForUpload();
-    if (!uploadProject) {
-      alert("Open or create a project before using the native desktop import.");
-      return;
-    }
-
-    setNativeImportProgress(null);
-    setIngestValidation(null);
-    if (sourceSyncScopeRef.current) ++sourceSyncScopeRef.current.revision;
-    setReadiness(null);
-    setUploadingLabel("Checking and importing primary video");
-    try {
-      const result = await api.startNativePrimaryImport(uploadProject.id, sourcePath);
-      setUploadedVideo({ id: result.videoId, filename: result.filename, projectId: result.projectId });
-      await refreshProjectAssets(result.projectId);
     } catch (error) {
-      const message = String(error);
-      if (!message.toLowerCase().includes("cancelled")) {
-        setNativeImportProgress(null);
+      if (scope.active && !(projectId && imports.getProjectImport(projectId).primary.error)) {
         setIngestValidation({ valid: false, errors: [api.friendlyErrorMessage(error)], warnings: [], duplicate: false, extension: "" });
       }
     } finally {
-      setUploadingLabel(null);
+      selecting.current = false;
+      setLocalLabel(null);
     }
-  }, [ensureProjectForUpload, refreshProjectAssets, starting, uploading]);
+  }, [ensureProjectForUpload, primary.needsFile, projectAssets, projectId, uploading]);
 
-  const pickPrimaryVideo = useCallback(async () => {
-    if (uploading || starting) return;
+  const handlePrimaryVideo = useCallback((file: File) => importSource(file), [importSource]);
 
-    if (isNativeDesktopApp && activeProject?.id) {
+  const pickPrimaryVideo = async (recovery = false) => {
+    if ((uploading && !recovery) || starting || selecting.current) return;
+    if (isNativeDesktopApp && projectId && !recovery) {
       try {
-        const sourcePath = await api.pickNativePrimaryVideoPath();
-        if (sourcePath) {
-          await handleNativePrimaryVideoImport(sourcePath);
-          return;
-        }
-      } catch (error) {
-        console.warn("Native desktop primary picker failed, falling back to the in-app file picker.", error);
-        alert(
-          "The native desktop file picker did not open correctly, so the app will fall back to the in-app picker for this upload.",
-        );
+        const path = await api.pickNativePrimaryVideoPath();
+        if (path) await importSource(path);
+        return;
+      } catch {
+        alert("The desktop file picker could not open. Choose your video in the app instead.");
       }
     }
-
-    pickFile("video/*", file => void handlePrimaryVideo(file));
-  }, [activeProject?.id, handleNativePrimaryVideoImport, handlePrimaryVideo, isNativeDesktopApp, starting, uploading]);
-
-  const handleCancelNativeImport = useCallback(async () => {
-    if (browserPrimaryUploadControllerRef.current) {
-      browserPrimaryUploadControllerRef.current.abort();
-      return;
-    }
-    if (!nativeImportProgress?.token) return;
-    try {
-      await api.cancelNativeImport(nativeImportProgress.token);
-    } catch (error) {
-      alert(`Could not cancel native import: ${api.friendlyErrorMessage(error)}`);
-    }
-  }, [nativeImportProgress?.token]);
+    pickFile("video/*", file => void importSource(file, recovery), recovery);
+  };
 
   const uploadProjectAsset = async (
     assetType: ProjectAssetUploadType,
@@ -511,21 +444,21 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
     label: string,
     metadata?: Record<string, unknown>,
   ) => {
-    const uploadProject = await ensureProjectForUpload();
-    const uploadProjectId = uploadProject?.id ?? projectId;
-    if (!uploadProjectId) {
-      alert("Create or open a project before adding sources.");
-      return;
-    }
-
-    setUploadingLabel(label);
+    if (!projectId || submitting.current || uploading || selecting.current) return;
+    selecting.current = true;
+    setLocalLabel(label);
     try {
-      const asset = await api.uploadProjectAsset(uploadProjectId, assetType, file, false, metadata);
-      setProjectAssets(prev => [asset, ...prev.filter(item => item.id !== asset.id)]);
-    } catch (err) {
-      alert(`${label} failed: ${api.friendlyErrorMessage(err)}`);
+      const target = await ensureProjectForUpload();
+      if (!target) return;
+      const operation = imports.uploadProjectAsset(target.id, assetType, file, label, metadata);
+      setLocalLabel(null);
+      await operation.catch(() => {}); // The manager reports failures and reconciles cancellations.
+    } catch (error) {
+      if (sourceSyncScopeRef.current?.active && sourceSyncScopeRef.current.projectId === projectId)
+        alert(api.friendlyErrorMessage(error));
     } finally {
-      setUploadingLabel(null);
+      selecting.current = false;
+      setLocalLabel(null);
     }
   };
 
@@ -538,6 +471,7 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
     }
     if (e.dataTransfer.files.length > 1) {
       alert("Import one primary video at a time. Add additional screen, camera, or audio sources from the source cards.");
+      return;
     }
     const file = e.dataTransfer.files[0];
     if (file) void handlePrimaryVideo(file);
@@ -546,8 +480,9 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
   const pickFile = (
     accept: string,
     onFile: (file: File) => void,
+    recovery = false,
   ) => {
-    if (uploading || starting) return;
+    if ((uploading && !recovery) || starting) return;
     const input = document.createElement("input");
     input.type = "file";
     input.accept = accept;
@@ -713,27 +648,16 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
   };
 
   const handleMaterialUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (materialUploading) return;
+    if (materialUploading || submitting.current) return;
 
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const scope = materialScopeRef.current;
-    setMaterialUploading(true);
-    try {
-      const result = await api.uploadMaterial(file);
-      if (!scope || materialScopeRef.current !== scope) return;
-      materialMutationVersion.current += 1;
-      setMaterials(prev => [...prev.filter(material => material.id !== result.id), { id: result.id, filename: file.name, chunk_count: result.chunk_count }]);
-      setMaterialFeedback(null);
-    } catch (err) {
-      if (scope && materialScopeRef.current === scope) {
-        setMaterialFeedback(`Material upload failed: ${api.friendlyErrorMessage(err)}`);
-      }
-    } finally {
-      if (scope && materialScopeRef.current === scope) setMaterialUploading(false);
-      e.target.value = "";
-    }
+    e.target.value = "";
+    if (materials.some(m => m.filename.toLowerCase() === file.name.toLowerCase()) &&
+        !window.confirm("A reference with this name already exists in the shared library. Add another copy?")) return;
+    ++materialMutationVersion.current;
+    await imports.uploadMaterial(file).catch(() => {});
   };
 
   const handleStructureAssetUpload = async (
@@ -743,10 +667,16 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
     const file = e.target.files?.[0];
     if (!file) return;
 
+    if (structureAssets.some(item => item.original_filename.toLowerCase() === file.name.toLowerCase()
+        && item.file_size_bytes === file.size) &&
+        !window.confirm("This project already contains a document with this name and size. Edit its saved pages to change the range, or confirm to add another copy.")) {
+      e.target.value = "";
+      return;
+    }
     await uploadProjectAsset(
       option.type,
       file,
-      `Uploading ${option.label}`,
+      "Uploading and extracting document",
       {
         intended_use: "lecture_structure_inference",
         upload_surface: isMultiSource ? "multi_source_intake" : "single_video_upload_panel",
@@ -760,64 +690,79 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
   };
 
   const handleStructureScopeUpdate = async (asset: ProjectAsset, mode: PageMode, pageStart: number | null, pageEnd: number | null) => {
-    if (!projectId) return;
-    const updated = await api.updateProjectAssetMetadata(projectId, asset.id, {
-      slide_page_mode: mode,
-      slide_page_start: pageStart,
-      slide_page_end: pageEnd,
-    });
-    setProjectAssets(prev => prev.map(item => item.id === updated.id ? updated : item));
+    if (!projectId || uploading || submitting.current || asset.project_id !== projectId) return;
+    await imports.mutateProjectAsset(projectId, `Saving pages · ${asset.original_filename}`, () =>
+      api.updateProjectAssetMetadata(projectId, asset.id, {
+        slide_page_mode: mode,
+        slide_page_start: pageStart,
+        slide_page_end: pageEnd,
+      }));
   };
 
   const handleDeleteProjectAsset = async (asset: ProjectAsset) => {
-    if (!projectId) return;
-    await api.deleteProjectAsset(projectId, asset.id);
-    setProjectAssets(prev => prev.filter(item => item.id !== asset.id));
+    if (!projectId || asset.project_id !== projectId || asset.is_primary || uploading || submitting.current) return;
+    if (!window.confirm(`Remove “${asset.original_filename}” from this project?`)) return;
+    await imports.mutateProjectAsset(projectId, `Removing · ${asset.original_filename}`, () =>
+      api.deleteProjectAsset(projectId, asset.id)).catch(() => {});
   };
 
   const handleDeleteMaterial = async (id: string) => {
-    const scope = materialScopeRef.current;
-    try {
-      await api.deleteMaterial(id);
-      if (!scope || materialScopeRef.current !== scope) return;
-      materialMutationVersion.current += 1;
-      setMaterials(prev => prev.filter(m => m.id !== id));
-      setMaterialFeedback(null);
-    } catch (error) {
-      if (scope && materialScopeRef.current === scope) {
-        setMaterialFeedback(`Could not remove material. ${api.friendlyErrorMessage(error)} Try removing it again.`);
-      }
-    }
+    if (materialUploading || submitting.current) return;
+    const material = materials.find(item => item.id === id);
+    if (!material || !window.confirm(`Remove “${material.filename}” from the shared library for all projects?`)) return;
+    ++materialMutationVersion.current;
+    await imports.deleteMaterial(id).catch(() => {});
   };
 
-  const handleStartProcessing = async () => {
-    if (!uploadedVideo) return;
+  const matchesSource = (check: ProjectReadiness) => check.project_id === projectId &&
+    check.video_id === uploadedVideo?.id && uploadedVideo.projectId === projectId;
+  const canStart = (check: ProjectReadiness) => matchesSource(check) && check.ready && check.source.valid &&
+    !check.blockers.length && !["importing", "waiting_for_source", "revalidation_required", "blocked"].includes(check.source.validation_state ?? "");
+  const startDisabled = !uploadedVideo || uploading || materialUploading || !!recording || starting ||
+    checkingSource || !!settingsOpen || (!!projectId && (!readiness || !canStart(readiness)));
 
+  const handleStartProcessing = async () => {
+    const scope = sourceSyncScopeRef.current;
+    if (!scope?.active || !uploadedVideo || submitting.current || startDisabled) return;
+    const revision = ++scope.revision;
+    const current = () => scope.active && scope === sourceSyncScopeRef.current && scope.revision === revision;
+    submitting.current = true;
     setStarting(true);
     try {
       if (projectId) {
         const latestReadiness = await api.getProjectReadiness(projectId);
-        setReadiness(latestReadiness);
-        if (latestReadiness.blockers.length > 0) return;
-        if (latestReadiness.video_id && latestReadiness.video_id !== uploadedVideo.id) {
-          throw new Error("The primary video changed. Reopen this project to check the current source.");
+        if (!current()) return;
+        const store = imports.getProjectImport(projectId);
+        if (store.revision !== importRevision || isUnfinished(store.primary) || store.assetMutation.pending) return;
+        if (!matchesSource(latestReadiness)) {
+          setReadiness(null);
+          setCheckError("The primary source changed. Recheck the source before starting.");
+          return;
         }
+        setReadiness(latestReadiness);
+        if (!canStart(latestReadiness)) return;
       }
       await api.startVideoProcessing(uploadedVideo.id);
-      onUpload(uploadedVideo.id, uploadedVideo.filename);
-    } catch (e) {
-      alert(`Processing failed to start: ${api.friendlyErrorMessage(e)}`);
+      if (current()) onUpload(uploadedVideo.id, uploadedVideo.filename);
+    } catch (error) {
+      if (current()) setCheckError(`Processing failed to start. ${api.friendlyErrorMessage(error)}`);
     } finally {
-      setStarting(false);
+      if (scope.active) {
+        submitting.current = false;
+        setStarting(false);
+      }
     }
   };
 
   return (
     <div className="intake-workspace h-full min-w-0 overflow-auto bg-surface p-4 text-gray-100 lg:p-6">
       <div className="mx-auto min-w-0 max-w-5xl space-y-4">
+        {projectId && (importingPrimary || primary.error || primary.phase === "cancelled") && (
+          <ImportActivity projectId={projectId} primary={primary} onReselect={() => void pickPrimaryVideo(true)} />
+        )}
         {isMultiSource ? (
           <MultiSourceIntake
-            uploadingLabel={uploadingLabel}
+            uploadingLabel={localLabel}
             recording={recording}
             uploadedVideo={uploadedVideo}
             sourceAssets={sourceAssets}
@@ -831,10 +776,11 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
             onDeleteAsset={handleDeleteProjectAsset}
             busy={uploading || starting}
           />
-        ) : (
+        ) : !importingPrimary && (
           <SingleVideoIntake
+            busy={uploading || starting}
             dragOver={dragOver}
-            uploadingLabel={uploadingLabel}
+            uploadingLabel={localLabel}
             uploadedVideo={uploadedVideo}
             onDrop={handleDrop}
             onDragOver={() => setDragOver(true)}
@@ -844,23 +790,13 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
           />
         )}
 
-        {uploadingLabel === "Checking and importing primary video" && (
-          <p role="status" className="text-sm text-gray-300">Checking the source format, file size and media information…</p>
-        )}
+        {projectId && <DocumentActivity projectId={projectId} mutation={assetMutation} />}
         {ingestValidation && (ingestValidation.errors.length > 0 || ingestValidation.warnings.length > 0)
           ? <IngestFeedback validation={ingestValidation} /> : null}
-        {nativeImportProgress ? (
-          <NativeImportStatusCard
-            progress={nativeImportProgress}
-            onCancel={handleCancelNativeImport}
-            cancellable={Boolean(nativeImportActive)}
-          />
-        ) : null}
-
         {projectId && isMultiSource && sourceAssets.length >= 2 && (
           <SourceSyncPanel
             projectId={projectId}
-            disabled={uploading || starting || Boolean(recording) || Boolean(nativeImportActive)}
+            disabled={uploading || starting || Boolean(recording)}
             onSaved={handleSourceSyncSaved}
           />
         )}
@@ -868,8 +804,8 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
         <StructureAssetsPanel
           structureAssets={structureAssets}
           uploadingLabel={uploadingLabel}
-          busy={uploading || starting}
-          projectReady={Boolean(projectId)}
+          busy={uploading || starting || !!recording}
+          projectReady={Boolean(projectId) && !checkingSource}
           onUpload={handleStructureAssetUpload}
           onDelete={handleDeleteProjectAsset}
           mode={pageMode}
@@ -883,7 +819,8 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
 
         <CourseMaterialsPanel
           materials={materials}
-          materialUploading={materialUploading}
+          mutation={library.mutation}
+          busy={starting || materialUploading || materialRefreshing}
           materialRefreshing={materialRefreshing}
           feedback={materialFeedback}
           indexingUnconfirmed={materialIndexingUnconfirmed}
@@ -892,22 +829,26 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
           onDelete={handleDeleteMaterial}
         />
 
-        {!importingPrimary && !nativeImportActive && uploadedVideo && <div className="flex flex-wrap items-center gap-3 text-sm">
-          <button className="rounded-md border border-surface-border px-4 py-3" type="button" onClick={() => void recheckSource()} disabled={checkingSource}>{checkingSource ? "Inspecting source…" : "Recheck source"}</button>
-          <span role="status">{checkError || (checkingSource ? "Checking the current file and media tools" : "Project slides guide Layout. The shared reference library is optional.")}</span>
+        {!uploading && (uploadedVideo || checkError || checkingSource) && <div className="flex flex-wrap items-center gap-3 text-sm">
+          <span role="status">{checkError || (checkingSource ? "Checking the current source and project materials…" :
+            readiness?.source.valid ? "Source verified. Aivora checks it again before processing." : "Check the primary video before processing.")}</span>
+          {projectId && <button className={readiness?.source.valid ? "px-2 py-3 text-xs text-gray-300 underline underline-offset-4 hover:text-white" : "rounded-md border border-surface-border px-4 py-3"}
+            type="button" onClick={() => void recheckSource()} disabled={checkingSource || starting || materialUploading}>
+            {readiness?.source.valid ? "Recheck source (optional)" : "Recheck source"}
+          </button>}
         </div>}
-        {readiness && !importingPrimary && !nativeImportActive && uploadedVideo && <ProjectPreflight readiness={readiness} connectionChecks={connectionChecks} />}
+        {readiness && !uploading && uploadedVideo && <ProjectPreflight readiness={readiness} connectionChecks={connectionChecks} />}
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-surface-border pt-4">
-          <p className="text-xs text-gray-500">
-            {materials.length > 0
+          <p className="text-xs text-gray-400">
+            {materialUploading ? "Updating the shared library…" : materials.length > 0
               ? `${embeddedMaterials}/${materials.length} material${materials.length === 1 ? "" : "s"} indexed in the shared library.`
               : "Shared library empty. Project slides still guide layout. Add shared notes only for additional reference context."}
-            {isMultiSource && !importingPrimary && !nativeImportActive && !uploadedVideo ? " Add a primary timeline or mixed fallback video before processing." : ""}
+            {isMultiSource && !importingPrimary && !uploadedVideo ? " Add a primary timeline or mixed fallback video before processing." : ""}
           </p>
           <button
             onClick={handleStartProcessing}
-            disabled={!uploadedVideo || uploading || materialUploading || recording !== null || starting || Boolean(nativeImportActive)}
+            disabled={startDisabled}
             className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
           >
             {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
@@ -1014,6 +955,7 @@ function PreflightItem({ label, ready, state, detail }: { label: string; ready: 
 }
 
 function SingleVideoIntake({
+  busy,
   dragOver,
   uploadingLabel,
   uploadedVideo,
@@ -1023,6 +965,7 @@ function SingleVideoIntake({
   onPick,
   isNativeDesktopApp,
 }: {
+  busy: boolean;
   dragOver: boolean;
   uploadingLabel: string | null;
   uploadedVideo: UploadedVideo | null;
@@ -1035,6 +978,7 @@ function SingleVideoIntake({
   return (
     <button
       type="button"
+      disabled={busy}
       aria-label="Choose or replace the primary video"
       className={`w-full cursor-pointer rounded-lg border-2 border-dashed bg-surface-raised p-6 text-center transition-colors sm:p-8 ${
         dragOver ? "border-accent bg-accent/10" : "border-surface-border hover:border-gray-500"
@@ -1047,7 +991,7 @@ function SingleVideoIntake({
       onDrop={onDrop}
       onClick={onPick}
     >
-      {uploadingLabel ? (
+      {uploadingLabel && !uploadedVideo ? (
         <div className="flex flex-col items-center gap-3">
           <Loader2 className="h-12 w-12 animate-spin text-accent" />
           <p className="text-lg">{uploadingLabel}</p>
@@ -1056,12 +1000,12 @@ function SingleVideoIntake({
         <div className="flex flex-col items-center gap-3">
           <FileVideo className="h-12 w-12 text-accent" />
           <p className="break-words text-lg font-medium">{uploadedVideo.filename}</p>
-          <p className="text-sm text-gray-400">Video uploaded. Add notes below, or click here to replace it.</p>
+          <p className="text-sm text-gray-400">Video imported. Add notes below, or click here to replace it.</p>
         </div>
       ) : (
         <div className="flex flex-col items-center gap-3">
           <FileVideo className="h-12 w-12 text-gray-400" />
-          <p className="text-lg font-medium">Drop the primary project video here</p>
+          <p className="text-lg font-medium">{isNativeDesktopApp ? "Import a primary video" : "Drop the primary project video here"}</p>
           <p className="text-sm text-gray-400">
             {isNativeDesktopApp
               ? "Click to import natively from disk with progress, speed, ETA, and cancel support (max 10GB)"
@@ -1070,49 +1014,6 @@ function SingleVideoIntake({
         </div>
       )}
     </button>
-  );
-}
-
-function NativeImportStatusCard({
-  progress,
-  onCancel,
-  cancellable,
-}: {
-  progress: NativeImportProgress;
-  onCancel: () => void;
-  cancellable: boolean;
-}) {
-  return (
-    <div className="rounded-lg border border-accent/40 bg-accent/10 p-4">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <p className="text-sm font-semibold text-white">{progress.message}</p>
-          <p className="mt-1 text-xs text-gray-300">{progress.filename}</p>
-          <p className="mt-1 text-xs text-gray-400">
-            {formatBytes(progress.bytesCopied)} / {formatBytes(progress.totalBytes)}
-            {progress.bytesPerSecond > 0 && ` · ${formatBytes(progress.bytesPerSecond)}/s`}
-            {progress.status === "copying" && (progress.etaSeconds != null ? ` · ${formatDuration(progress.etaSeconds)} remaining` : " · Estimating…")}
-          </p>
-        </div>
-        {cancellable ? (
-          <button
-            type="button"
-            onClick={onCancel}
-            className="inline-flex items-center gap-2 self-start rounded-md border border-surface-border px-3 py-1.5 text-xs font-medium text-gray-200 transition-colors hover:border-accent hover:text-white"
-          >
-            <Square className="h-3.5 w-3.5" />
-            Cancel import
-          </button>
-        ) : null}
-      </div>
-      <div role="progressbar" aria-label="Video transfer" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, progress.percent))} className="mt-4 h-2 overflow-hidden rounded-full bg-surface-overlay">
-        <div
-          className="h-full rounded-full bg-accent"
-          style={{ width: `${Math.max(0, Math.min(100, progress.percent))}%` }}
-        />
-      </div>
-      <p className="mt-2 text-right text-xs text-gray-400">{progress.percent.toFixed(1)}%</p>
-    </div>
   );
 }
 
@@ -1251,7 +1152,7 @@ function MultiSourceIntake({
                 <span className="mt-2 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent/15 text-xs font-semibold text-accent" aria-label={`Source ${index + 1}`}>
                   {index + 1}
                 </span>
-                <div className="min-w-0 flex-1"><AssetRow asset={asset} onDelete={onDeleteAsset} /></div>
+                <div className="min-w-0 flex-1"><AssetRow busy={busy} asset={asset} onDelete={onDeleteAsset} /></div>
               </div>
             ))}
           </div>
@@ -1475,18 +1376,6 @@ function RecordingPreview({
   );
 }
 
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return "0 B";
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let size = value;
-  let unitIndex = 0;
-  while (size >= 1024 && unitIndex < units.length - 1) {
-    size /= 1024;
-    unitIndex += 1;
-  }
-  return `${size >= 100 || unitIndex === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unitIndex]}`;
-}
-
 function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
   seconds = Math.round(seconds);
@@ -1649,13 +1538,13 @@ function StructureAssetsPanel({
             return (
               <label
                 key={`${option.label}-${option.accept}`}
-                className={`inline-flex items-center gap-1 rounded-md border px-3 py-1.5 text-xs transition-colors ${
+                className={`inline-flex min-h-11 items-center gap-1 rounded-md border px-3 py-1.5 text-xs transition-colors focus-within:ring-2 focus-within:ring-accent ${
                   disabled
                     ? "cursor-not-allowed border-surface-border text-gray-600"
                     : "cursor-pointer border-surface-border text-gray-300 hover:border-accent hover:text-accent"
                 }`}
               >
-                {uploadingLabel === `Uploading ${option.label}` ? (
+                {uploadingLabel?.startsWith("Uploading and extracting document") ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
                 ) : (
                   <Icon className="h-3 w-3" />
@@ -1663,7 +1552,8 @@ function StructureAssetsPanel({
                 {option.label}
                 <input
                   type="file"
-                  className="hidden"
+                  className="sr-only"
+                  aria-label={option.label}
                   accept={option.accept}
                   disabled={disabled}
                   onChange={(event) => onUpload(option, event)}
@@ -1674,10 +1564,10 @@ function StructureAssetsPanel({
         </div>
       </div>
 
-      <div className="mt-4 space-y-2 border-t border-surface-border pt-4">
+      <fieldset disabled={busy} className="mt-4 space-y-2 border-t border-surface-border pt-4">
         <PageScope mode={mode} onModeChange={onModeChange} start={pageStart} end={pageEnd} onStart={onPageStartChange} onEnd={onPageEndChange} />
         <p className="text-xs text-gray-400">Applies to the next upload. An optional range improves slide matching when several recordings share one deck.</p>
-      </div>
+      </fieldset>
 
       {structureAssets.length === 0 ? (
         <p className="mt-4 text-xs text-gray-500">
@@ -1686,7 +1576,7 @@ function StructureAssetsPanel({
       ) : (
         <div className="mt-4 space-y-2">
           {structureAssets.map(asset => (
-            <StructureAssetRow key={asset.id} asset={asset} onDelete={onDelete} onScopeUpdate={onScopeUpdate} />
+            <StructureAssetRow busy={busy} key={asset.id} asset={asset} onDelete={onDelete} onScopeUpdate={onScopeUpdate} />
           ))}
         </div>
       )}
@@ -1695,14 +1585,23 @@ function StructureAssetsPanel({
 }
 
 function StructureAssetRow({
+  busy,
   asset,
   onDelete,
   onScopeUpdate,
 }: {
+  busy: boolean;
   asset: ProjectAsset;
   onDelete: (asset: ProjectAsset) => void;
   onScopeUpdate: (asset: ProjectAsset, mode: PageMode, pageStart: number | null, pageEnd: number | null) => Promise<void>;
 }) {
+  const reference = asset.metadata_json.structure_reference as { page_count?: number; word_count?: number } | undefined;
+  const extraction = asset.metadata_json.text_extraction_status;
+  const extractionDetail = extraction === "complete"
+    ? (reference?.word_count === 0 ? "No text found. Try a searchable document." : "Text extracted")
+    : extraction === "failed" ? "Text extraction failed. Try an unlocked, readable copy."
+    : extraction === "unsupported" ? "Text extraction unavailable for this format."
+    : extraction === "pending" ? "Text extraction pending" : null;
   const userMetadata = (asset.metadata_json.user_metadata || {}) as Record<string, unknown>;
   const [mode, setMode] = useState<PageMode>(userMetadata.slide_page_mode === "entire" ? "entire" : userMetadata.slide_page_start ? "range" : "auto");
   const [feedback, setFeedback] = useState("");
@@ -1730,12 +1629,16 @@ function StructureAssetRow({
           <p className="text-xs capitalize text-gray-500">
             {structureAssetLabel(asset)}{asset.document_format ? ` / ${asset.document_format}` : ""}
           </p>
+          <p className="mt-1 text-xs text-gray-300">
+            Uploaded to this project{reference?.page_count ? ` · ${reference.page_count} pages` : ""}
+            {extractionDetail && ` · ${extractionDetail}`}
+          </p>
         </div>
-        <button onClick={() => onDelete(asset)} className="text-gray-500 hover:text-red-400" aria-label={`Remove ${asset.original_filename}`}>
+        <button type="button" disabled={busy || asset.is_primary} onClick={() => onDelete(asset)} className="grid h-11 w-11 shrink-0 place-items-center text-gray-400 hover:text-red-400 disabled:opacity-50" aria-label={`Remove ${asset.original_filename}`}>
           <X className="h-4 w-4" />
         </button>
       </div>
-      <fieldset disabled={saving} className="mt-2 flex flex-wrap items-end gap-3" onChange={() => setFeedback("")}>
+      <fieldset disabled={saving || busy} className="mt-2 flex flex-wrap items-end gap-3" onChange={() => setFeedback("")}>
         <legend className="sr-only">{asset.original_filename}</legend>
         <PageScope mode={mode} onModeChange={setMode} start={start} end={end} onStart={setStart} onEnd={setEnd} />
         <button type="button" onClick={() => void save()} disabled={saving || !validPages(mode, start, end)} className="rounded border border-surface-border px-3 py-2 text-sm text-gray-200 hover:border-accent disabled:opacity-50">
@@ -1748,8 +1651,9 @@ function StructureAssetRow({
 }
 
 function CourseMaterialsPanel({
+  busy,
   materials,
-  materialUploading,
+  mutation,
   materialRefreshing,
   feedback,
   indexingUnconfirmed,
@@ -1758,7 +1662,8 @@ function CourseMaterialsPanel({
   onDelete,
 }: {
   materials: MaterialItem[];
-  materialUploading: boolean;
+  busy: boolean;
+  mutation: ReturnType<typeof imports.useSharedLibraryImport>["mutation"];
   materialRefreshing: boolean;
   feedback: string | null;
   indexingUnconfirmed: boolean;
@@ -1766,6 +1671,7 @@ function CourseMaterialsPanel({
   onUpload: (event: React.ChangeEvent<HTMLInputElement>) => void;
   onDelete: (id: string) => void;
 }) {
+  const materialUploading = mutation.pending;
   return (
     <div className="rounded-lg border border-surface-border bg-surface-raised p-6">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -1773,27 +1679,28 @@ function CourseMaterialsPanel({
           <BookOpen className="h-4 w-4 shrink-0 text-accent" />
           <h2 className="text-sm font-semibold">Course Materials (RAG Knowledge Base) · Shared library</h2>
         </div>
-        <label className="cursor-pointer text-xs text-accent transition-colors hover:text-accent-hover">
+        <label className="inline-flex min-h-11 cursor-pointer items-center text-xs text-accent transition-colors hover:text-accent-hover focus-within:ring-2 focus-within:ring-accent">
           {materialUploading ? (
-            <span className="flex items-center gap-1"><Loader2 className="h-3 w-3 animate-spin" /> Uploading...</span>
+            <span className="flex items-center gap-1"><Loader2 className="h-3 w-3 animate-spin" /> Updating library…</span>
           ) : (
             <span className="flex items-center gap-1"><Upload className="h-3 w-3" /> Add PDF / PPTX / DOCX</span>
           )}
-          <input type="file" aria-label="Add course material" className="hidden" accept=".pdf,.pptx,.docx,.txt,.md" onChange={onUpload} disabled={materialUploading} />
+          <input type="file" aria-label="Add course material" className="sr-only" accept=".pdf,.pptx,.docx,.txt,.md" onChange={onUpload} disabled={busy} />
         </label>
       </div>
 
       <p className="mb-2 text-xs leading-5 text-gray-300">These references are shared across projects. Removing one affects the whole library. Add slides under Lecture Structure Assets to use them for this project’s layout.</p>
-      <div role="status" aria-live="polite" className="mb-3 text-xs text-gray-400">
-        {feedback || (materials.some(material => material.chunk_count <= 0) ? "Awaiting material embedding; indexed chunks will appear when confirmed." : materials.length > 0 ? "Material indexing confirmed." : "")}
+      <DocumentActivity mutation={mutation} />
+      <div role="status" aria-live="polite" className="my-3 text-xs text-gray-400">
+        {!materialUploading && (feedback || (materials.some(material => material.chunk_count <= 0) ? "Awaiting material embedding. Indexed chunks will appear when confirmed." : materials.length > 0 && !mutation.error ? "Material indexing confirmed." : ""))}
       </div>
-      {feedback || indexingUnconfirmed ? (
+      {!materialUploading && (feedback || mutation.error || mutation.message || indexingUnconfirmed) ? (
         <button type="button" onClick={onRefresh} disabled={materialRefreshing} className="mb-3 rounded-md border border-surface-border px-3 py-1.5 text-xs text-accent hover:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50">
           {materialRefreshing ? "Refreshing materials..." : "Refresh materials"}
         </button>
       ) : null}
 
-      {materials.length === 0 ? (
+      {materials.length === 0 ? !materialUploading && (
         <p className="text-xs text-gray-500">
           No materials uploaded. Upload lecture notes, slides, or textbook chapters to help the AI understand what content is important.
         </p>
@@ -1805,7 +1712,7 @@ function CourseMaterialsPanel({
                 <span className="break-words text-gray-200 [overflow-wrap:anywhere]">{material.filename}</span>
                 <span className="ml-2 text-gray-500">{material.chunk_count > 0 ? `(${material.chunk_count} chunks)` : indexingUnconfirmed ? "(Indexing not yet confirmed)" : "(Awaiting embedding)"}</span>
               </div>
-              <button type="button" onClick={() => onDelete(material.id)} aria-label={`Remove ${material.filename}`} className="shrink-0 rounded text-gray-500 hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+              <button type="button" disabled={busy} onClick={() => onDelete(material.id)} aria-label={`Remove ${material.filename}`} className="grid h-11 w-11 shrink-0 place-items-center rounded text-gray-400 hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -1816,7 +1723,7 @@ function CourseMaterialsPanel({
   );
 }
 
-function AssetRow({ asset, onDelete }: { asset: ProjectAsset; onDelete: (asset: ProjectAsset) => void }) {
+function AssetRow({ asset, onDelete, busy }: { busy: boolean; asset: ProjectAsset; onDelete: (asset: ProjectAsset) => void }) {
   return (
     <div className="flex items-center justify-between rounded-md bg-surface-overlay px-3 py-2 text-sm">
       <div className="min-w-0">
@@ -1827,7 +1734,7 @@ function AssetRow({ asset, onDelete }: { asset: ProjectAsset; onDelete: (asset: 
         </p>
       </div>
       {!asset.is_primary ? (
-        <button onClick={() => onDelete(asset)} className="text-gray-500 hover:text-red-400" aria-label={`Remove ${asset.original_filename}`}>
+        <button type="button" disabled={busy} onClick={() => onDelete(asset)} className="grid h-11 w-11 shrink-0 place-items-center text-gray-400 hover:text-red-400 disabled:opacity-50" aria-label={`Remove ${asset.original_filename}`}>
           <X className="h-4 w-4" />
         </button>
       ) : null}
@@ -1845,6 +1752,7 @@ function videoToUploaded(video?: Video | null): UploadedVideo | null {
 }
 
 function isProjectNotFoundError(error: unknown) {
+  if (error instanceof api.ApiClientError && error.status === 404 && /project not found/i.test(error.message)) return true;
   const message = String(error instanceof Error ? error.message : error || "");
   return message.includes("404") && message.toLowerCase().includes("project not found");
 }

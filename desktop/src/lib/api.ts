@@ -276,81 +276,10 @@ async function errorFromResponse(prefix: string, res: Response): Promise<Error> 
   });
 }
 
-type BrowserPrimaryUploadCallbacks = {
-  onProgress?: (payload: NativeImportProgress) => void;
-  onSession?: (token: string) => void;
-  signal?: AbortSignal;
-};
-
-type StoredBrowserUploadSession = {
-  token: string;
-  projectId: string;
-  filename: string;
-  fileSize: number;
-  fileLastModified: number;
-};
-
-function browserUploadStorageKey(projectId: string, file: File): string {
-  return `aive:browser-primary-upload:${projectId}:${file.name}:${file.size}:${file.lastModified}`;
-}
-
-function loadBrowserUploadSession(projectId: string, file: File): StoredBrowserUploadSession | null {
-  try {
-    const raw = window.localStorage.getItem(browserUploadStorageKey(projectId, file));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as StoredBrowserUploadSession;
-    if (parsed.projectId !== projectId || parsed.filename !== file.name || parsed.fileSize !== file.size) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function saveBrowserUploadSession(projectId: string, file: File, token: string): void {
-  const payload: StoredBrowserUploadSession = {
-    token,
-    projectId,
-    filename: file.name,
-    fileSize: file.size,
-    fileLastModified: file.lastModified,
-  };
-  window.localStorage.setItem(browserUploadStorageKey(projectId, file), JSON.stringify(payload));
-}
-
-function clearBrowserUploadSession(projectId: string, file: File): void {
-  window.localStorage.removeItem(browserUploadStorageKey(projectId, file));
-}
-
-function toImportProgress(
-  projectId: string,
-  filename: string,
-  status: string,
-  bytesCopied: number,
-  totalBytes: number,
-  bytesPerSecond: number,
-  etaSeconds: number | null,
-  message: string,
-  token: string,
-): NativeImportProgress {
-  return {
-    token,
-    projectId,
-    filename,
-    status,
-    bytesCopied,
-    totalBytes,
-    percent: totalBytes > 0 ? (bytesCopied / totalBytes) * 100 : 0,
-    bytesPerSecond,
-    etaSeconds,
-    message,
-  };
-}
-
-async function initBrowserPrimaryImport(
+export async function initBrowserPrimaryImport(
   projectId: string,
   file: File,
+  fingerprint: string,
 ): Promise<PrimaryImportInitSession> {
   return request(`/projects/${projectId}/imports/browser/primary/init`, {
     method: "POST",
@@ -358,12 +287,17 @@ async function initBrowserPrimaryImport(
       original_filename: file.name,
       file_size_bytes: file.size,
       mime_type: file.type || null,
+      content_fingerprint: fingerprint,
     }),
   });
 }
 
-async function getBrowserPrimaryImportStatus(projectId: string, token: string): Promise<PrimaryImportStatus> {
-  return request(`/projects/${projectId}/imports/browser/primary/${token}`);
+export async function getActiveBrowserPrimaryImport(projectId: string): Promise<PrimaryImportStatus | null> {
+  return request(`/projects/${projectId}/imports/browser/primary/active`, { cache: "no-store" });
+}
+
+export async function getBrowserPrimaryImportStatus(projectId: string, token: string): Promise<PrimaryImportStatus> {
+  return request(`/projects/${projectId}/imports/browser/primary/${token}`, { cache: "no-store" });
 }
 
 async function appendBrowserPrimaryImportChunk(
@@ -389,7 +323,7 @@ async function appendBrowserPrimaryImportChunk(
   return res.json();
 }
 
-async function finalizeBrowserPrimaryImport(
+export async function finalizeBrowserPrimaryImport(
   projectId: string,
   token: string,
   copiedFileSizeBytes: number,
@@ -397,13 +331,14 @@ async function finalizeBrowserPrimaryImport(
   return request(`/projects/${projectId}/imports/browser/primary/${token}/finalize`, {
     method: "POST",
     body: JSON.stringify({ copied_file_size_bytes: copiedFileSizeBytes }),
-  });
+  }, VIDEO_UPLOAD_TIMEOUT_MS);
 }
 
-async function cancelBrowserPrimaryImport(projectId: string, token: string): Promise<void> {
-  await request(`/projects/${projectId}/imports/browser/primary/${token}/cancel`, {
+export async function cancelBrowserPrimaryImport(projectId: string, token: string): Promise<boolean> {
+  const result = await request<{ cancelled: boolean }>(`/projects/${projectId}/imports/browser/primary/${token}/cancel`, {
     method: "POST",
   });
+  return result.cancelled;
 }
 
 export async function isNativeDesktop(): Promise<boolean> {
@@ -831,6 +766,7 @@ export async function uploadProjectAsset(
   file: File,
   isPrimary = false,
   metadata?: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<ProjectAssetUploadResponse> {
   const form = new FormData();
   form.append("asset_type", assetType);
@@ -842,153 +778,62 @@ export async function uploadProjectAsset(
 
   const res = await fetchWithTimeout(
     `${BASE_URL}/projects/${projectId}/assets/upload`,
-    { method: "POST", body: form },
+    { method: "POST", body: form, signal },
     VIDEO_UPLOAD_TIMEOUT_MS,
   );
   if (!res.ok) throw await errorFromResponse("Project asset upload failed", res);
   return res.json();
 }
 
-export async function uploadProjectPrimaryVideo(
+export async function fingerprintBrowserPrimaryFile(file: File, signal: AbortSignal): Promise<string> {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error("This browser cannot verify the video file. Open the app in a secure browser context and try again.");
+  }
+  // Hash every byte at a bounded memory cost. The fixed chunk size and domain
+  // define this fingerprint format, independent of client timestamps and names.
+  const domain = new TextEncoder().encode("aivora/browser-primary/v1\n");
+  const hashes = new Uint8Array(domain.length + Math.ceil(file.size / PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES) * 32);
+  hashes.set(domain);
+  for (let offset = 0, digestOffset = domain.length; offset < file.size;
+    offset += PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES, digestOffset += 32) {
+    signal.throwIfAborted();
+    const chunk = await file.slice(offset, offset + PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES).arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", chunk);
+    hashes.set(new Uint8Array(digest), digestOffset);
+  }
+  signal.throwIfAborted();
+  const fingerprint = new Uint8Array(await crypto.subtle.digest("SHA-256", hashes));
+  return Array.from(fingerprint, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function uploadBrowserPrimaryImportChunks(
   projectId: string,
   file: File,
-  callbacks?: BrowserPrimaryUploadCallbacks,
-): Promise<VideoUploadResponse> {
-  const callbacksSafe = callbacks ?? {};
-  let token = loadBrowserUploadSession(projectId, file)?.token ?? null;
-  let status: PrimaryImportStatus | null = null;
-
-  if (token) {
-    try {
-      status = await getBrowserPrimaryImportStatus(projectId, token);
-      if (
-        status.total_bytes !== file.size ||
-        status.filename !== file.name ||
-        ["cancelled", "finalized"].includes(status.status)
-      ) {
-        clearBrowserUploadSession(projectId, file);
-        token = null;
-        status = null;
-      }
-    } catch {
-      clearBrowserUploadSession(projectId, file);
-      token = null;
-      status = null;
-    }
+  session: PrimaryImportStatus,
+  signal: AbortSignal,
+  onProgress: (status: PrimaryImportStatus, bytesPerSecond: number) => void,
+): Promise<PrimaryImportStatus> {
+  const startingOffset = session.bytes_received;
+  if (!Number.isSafeInteger(startingOffset) || startingOffset < 0 || startingOffset > file.size) {
+    throw new Error("The backend reported an invalid upload offset.");
   }
-
-  if (!token) {
-    const session = await initBrowserPrimaryImport(projectId, file);
-    token = session.token;
-    saveBrowserUploadSession(projectId, file, token);
-    callbacksSafe.onSession?.(token);
-    status = {
-      token,
-      project_id: session.project_id,
-      filename: file.name,
-      status: "initialized",
-      bytes_received: 0,
-      total_bytes: file.size,
-      percent: 0,
-      complete: false,
-      updated_at: null,
-      warnings: session.warnings,
-    };
-  } else {
-    callbacksSafe.onSession?.(token);
-  }
-
-  let bytesUploaded = status?.bytes_received ?? 0;
+  let current = session;
   const startedAt = performance.now();
-  const resumedAt = bytesUploaded;
-  let transferSpeed = 0;
-  callbacksSafe.onProgress?.(
-    toImportProgress(
-      projectId,
-      file.name,
-      bytesUploaded >= file.size ? "finalizing" : "copying",
-      bytesUploaded,
-      file.size,
-      0,
-      null,
-      bytesUploaded > 0 ? "Resuming browser upload" : "Uploading video in resumable chunks",
-      token,
-    ),
-  );
-
-  try {
-    while (bytesUploaded < file.size) {
-      const nextChunk = file.slice(bytesUploaded, bytesUploaded + PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES);
-      const chunkResult = await appendBrowserPrimaryImportChunk(
-        projectId,
-        token,
-        bytesUploaded,
-        nextChunk,
-        callbacksSafe.signal,
-      );
-
-      const deltaBytes = chunkResult.bytes_received - resumedAt;
-      const elapsedSeconds = Math.max((performance.now() - startedAt) / 1000, 0.001);
-      transferSpeed = Math.max(0, deltaBytes) / elapsedSeconds;
-      bytesUploaded = chunkResult.bytes_received;
-      const remainingBytes = Math.max(file.size - bytesUploaded, 0);
-      const etaSeconds = transferSpeed > 0 ? remainingBytes / transferSpeed : null;
-
-      callbacksSafe.onProgress?.(
-        toImportProgress(
-          projectId,
-          file.name,
-          chunkResult.complete ? "finalizing" : "copying",
-          bytesUploaded,
-          file.size,
-          transferSpeed,
-          etaSeconds,
-          chunkResult.complete ? "Finalizing uploaded video" : "Uploading video in resumable chunks",
-          token,
-        ),
-      );
+  onProgress(current, 0);
+  while (current.bytes_received < file.size) {
+    signal.throwIfAborted();
+    const offset = current.bytes_received;
+    const chunk = file.slice(offset, offset + PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES);
+    const next = await appendBrowserPrimaryImportChunk(projectId, session.token, offset, chunk, signal);
+    if (next.token !== session.token || next.bytes_received !== offset + chunk.size || next.next_offset !== next.bytes_received) {
+      throw new Error("The backend reported an unexpected upload offset. Reopen the import to check its saved progress.");
     }
-
-    const result = await finalizeBrowserPrimaryImport(projectId, token, file.size);
-    clearBrowserUploadSession(projectId, file);
-    callbacksSafe.onProgress?.(
-      toImportProgress(
-        projectId,
-        file.name,
-        "completed",
-        file.size,
-        file.size,
-        transferSpeed,
-        null,
-        "Video imported",
-        token,
-      ),
-    );
-    return result;
-  } catch (error) {
-    if (callbacksSafe.signal?.aborted) {
-      clearBrowserUploadSession(projectId, file);
-      try {
-        await cancelBrowserPrimaryImport(projectId, token);
-      } catch {
-        // Ignore cleanup failures after an explicit cancel.
-      }
-      callbacksSafe.onProgress?.(
-        toImportProgress(
-          projectId,
-          file.name,
-          "cancelled",
-          bytesUploaded,
-          file.size,
-          0,
-          null,
-          "Browser upload cancelled",
-          token,
-        ),
-      );
-    }
-    throw error;
+    const elapsed = Math.max((performance.now() - startedAt) / 1000, 0.001);
+    current = next;
+    onProgress(current, (current.bytes_received - startingOffset) / elapsed);
   }
+  signal.throwIfAborted();
+  return current;
 }
 
 export async function deleteProjectAsset(projectId: string, assetId: string): Promise<void> {
@@ -1154,7 +999,7 @@ export async function bulkUpdateSegments(
 ): Promise<void> {
   await request(`/videos/${videoId}/segments/bulk`, {
     method: "PUT",
-    body: JSON.stringify({ updates }),
+    body: JSON.stringify({ updates, complete_clean: true }),
   });
 }
 
@@ -1315,13 +1160,13 @@ export async function getModeComparisonReport(videoId: string): Promise<ModeComp
 //  COURSE MATERIALS
 // ═══════════════════════════════════════════
 
-export async function uploadMaterial(file: File): Promise<{ id: string; chunk_count: number; message: string }> {
+export async function uploadMaterial(file: File, signal?: AbortSignal): Promise<{ id: string; chunk_count: number; message: string }> {
   const form = new FormData();
   form.append("file", file);
 
   const res = await fetchWithTimeout(
     `${BASE_URL}/materials/upload`,
-    { method: "POST", body: form },
+    { method: "POST", body: form, signal },
     MATERIAL_UPLOAD_TIMEOUT_MS,
   );
   if (!res.ok) throw await errorFromResponse("Material upload failed", res);

@@ -20,6 +20,8 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { getProjectImport, reconcilePrimaryImport, useActivityRevision, useImportRevision, useProjectImport, useSharedLibraryImport } from "../lib/importManager";
+import { DocumentActivity, ImportActivity, isUnfinished } from "./ImportActivity";
 import * as api from "../lib/api";
 import type { Project, ProjectCreateRequest, ProjectSourceMode, ProjectStatus, ProductReadiness, Video } from "../types/api";
 import { filterAndSortProjects, type DashboardSort } from "../lib/dashboardModel";
@@ -63,6 +65,9 @@ const STATUS_META: Record<ProjectStatus, { label: string; className: string; ico
 const BUSY_VIDEO_STATUSES = new Set(["processing", "transcribing", "analyzing", "planning", "rendering"]);
 
 export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDesktop }: Props) {
+  const importRevision = useImportRevision();
+  const activityRevision = useActivityRevision();
+  const { mutation: library } = useSharedLibraryImport();
   const continuationSequence = useRef(0);
   const [projects, setProjects] = useState<Project[]>([]);
   const [videos, setVideos] = useState<Video[]>([]);
@@ -86,6 +91,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
   });
 
   const dashboardVersion = useRef(0);
+  const reconciledProjects = useRef(new Set<string>());
   const [jobLabels, setJobLabels] = useState<Record<string, string>>({});
   const activeIds = videos.filter(v => BUSY_VIDEO_STATUSES.has(v.status)).map(v => v.id).sort().join(",");
   useEffect(() => {
@@ -185,12 +191,28 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
   useEffect(() => {
     void loadDashboard();
     return () => { ++dashboardVersion.current; };
-  }, [loadDashboard]);
+  }, [loadDashboard, importRevision]);
+
+  useEffect(() => {
+    // Cold starts may have a staged upload with no video record yet.
+    let active = true;
+    void (async () => {
+      for (const project of projects) {
+        if (!active) break;
+        if (!reconciledProjects.current.has(project.id) && getProjectImport(project.id).primary.phase === "idle") {
+          reconciledProjects.current.add(project.id);
+          await reconcilePrimaryImport(project.id).catch(() => {});
+        }
+      }
+    })();
+    return () => { active = false; };
+  }, [projects]);
 
   useEffect(() => () => {
     continuationSequence.current += 1;
   }, []);
 
+  const projectsById = useMemo(() => new Map(projects.map(project => [project.id, project])), [projects]);
   const videosByProject = useMemo(() => {
     const grouped = new Map<string, Video[]>();
     videos.forEach((video) => {
@@ -202,19 +224,21 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
     return grouped;
   }, [videos]);
 
-  const filteredProjects = useMemo(
-    () => filterAndSortProjects(projects, videosByProject, query, statusFilter, sort),
-    [projects, videosByProject, query, sort, statusFilter],
-  );
-
-  const activeProjectCount = projects.filter((project) => {
-    const status = effectiveProjectStatus(project, videosByProject.get(project.id)?.[0] ?? null);
-    return status !== "archived" && status !== "completed";
-  }).length;
-  const reviewProjectCount = projects.filter((project) => {
-    const status = effectiveProjectStatus(project, videosByProject.get(project.id)?.[0] ?? null);
-    return status === "awaiting_review";
-  }).length;
+  const { filteredProjects, activeProjectCount, reviewProjectCount } = useMemo(() => {
+    const linked = new Map(videosByProject);
+    const withActivity = projects.map(project => {
+      const { primary, assetMutation } = getProjectImport(project.id);
+      if ((!isUnfinished(primary) || primary.phase === "checking") && !assetMutation.pending) return project;
+      linked.delete(project.id);
+      return { ...project, status: "importing" as const };
+    });
+    const statuses = withActivity.map(p => effectiveProjectStatus(p, linked.get(p.id)?.[0] ?? null));
+    return {
+      filteredProjects: filterAndSortProjects(withActivity, linked, query, statusFilter, sort),
+      activeProjectCount: statuses.filter(status => status !== "archived" && status !== "completed").length,
+      reviewProjectCount: statuses.filter(status => status === "awaiting_review").length,
+    };
+  }, [projects, videosByProject, query, sort, statusFilter, activityRevision]);
   const multiSourceCount = projects.filter(project => project.source_mode === "multi_source").length;
 
   const handleCreateProject = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -243,6 +267,13 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
   const continueProject = async (project: Project) => {
     const sequence = ++continuationSequence.current;
     let linkedVideo = videosByProject.get(project.id)?.[0] ?? null;
+    const { primary, assetMutation } = getProjectImport(project.id);
+    if ((isUnfinished(primary) && primary.phase !== "checking") || assetMutation.pending ||
+        (!linkedVideo && (assetMutation.error || primary.error)) ||
+        (primary.result && primary.result.id !== linkedVideo?.id)) {
+      onContinue({ project, video: null, nextView: "upload" });
+      return;
+    }
     if (!linkedVideo) {
       onContinue({ project, video: null, nextView: "upload" });
       return;
@@ -314,6 +345,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
       const updated = await api.updateProject(renameTarget.id, { title });
       setProjects(prev => prev.map(item => item.id === updated.id ? updated : item));
       renameDialog.current?.close();
+      void loadDashboard();
     } catch (err) {
       setRenameError(api.friendlyErrorMessage(err));
     } finally {
@@ -323,6 +355,8 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
   };
 
   const deleteProject = async (project: Project) => {
+    const { primary, assetMutation } = getProjectImport(project.id);
+    if (isUnfinished(primary) || assetMutation.pending || project.status === "importing") return;
     const confirmed = window.confirm(`Delete "${project.title}" and its linked videos, sources, and generated artifacts?`);
     if (!confirmed) return;
 
@@ -331,6 +365,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
     try {
       await api.deleteProject(project.id);
       setProjects(prev => prev.filter(item => item.id !== project.id));
+      void loadDashboard();
       setVideos(prev => prev.filter(video => video.project_id !== project.id));
     } catch (err) {
       setError(api.friendlyErrorMessage(err));
@@ -401,6 +436,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
               <MetricTile label="Multi-source" value={multiSourceCount} accent="text-emerald-200" />
             </div>
 
+            <DocumentActivity mutation={library} />
             <ReadinessSummary readiness={systemReadiness} />
           </div>
 
@@ -421,6 +457,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
               <select value={statusFilter} onChange={event => setStatusFilter(event.target.value as "all" | ProjectStatus)} className="bg-transparent text-gray-300 outline-none">
                 <option value="all">All statuses</option>
                 <option value="draft">Needs source</option>
+                <option value="importing">Importing</option>
                 <option value="processing">Processing</option>
                 <option value="awaiting_review">Review</option>
                 <option value="failed">Needs attention</option>
@@ -456,7 +493,8 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
               <EmptyProjectState hasQuery={Boolean(query.trim())} />
             ) : (
               <div className="space-y-2 p-3 lg:p-4">
-                {filteredProjects.map((project) => {
+                {filteredProjects.map((item) => {
+                  const project = projectsById.get(item.id) ?? item;
                   const linkedVideo = videosByProject.get(project.id)?.[0] ?? null;
                   return (
                     <ProjectRow
@@ -629,11 +667,15 @@ function ProjectRow({
   liveLabel?: string;
   busy: boolean;
 }) {
+  const { primary, assetMutation } = useProjectImport(project.id);
+  const unfinished = isUnfinished(primary);
+  const showImport = (unfinished && primary.phase !== "checking") || !!primary.error;
+  const activity = (unfinished && primary.phase !== "checking") || assetMutation.pending || (!video && (showImport || !!assetMutation.error));
   const cancelled = video?.workflow_state === "cancelled";
-  const actionLabel = cancelled ? "View cancellation" : getContinueLabel(project, video);
+  const actionLabel = activity && showImport ? "View import" : activity ? "View materials" : cancelled ? "View cancellation" : getContinueLabel(project, video);
   const filename = video?.original_filename.replace(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.[a-z0-9]+$/i, "Primary recording");
   const detail = video ? `${filename} / ${cancelled ? "Cancelled" : (BUSY_VIDEO_STATUSES.has(video.status) && liveLabel) || formatVideoStatus(video.status)}` : "Workspace setup";
-  const displayStatus = effectiveProjectStatus(project, video);
+  const displayStatus = (unfinished && primary.phase !== "checking") || assetMutation.pending ? "importing" : effectiveProjectStatus(project, video);
   const workflowState = cancelled ? "cancelled" : legacyToWorkflowState(project, video);
   const progressValue = workflowProgress(video, progress);
 
@@ -651,9 +693,9 @@ function ProjectRow({
           </div>
           <div className="min-w-0">
             <h3 className="break-words text-sm font-semibold text-white">{project.title}</h3>
-            <p className="mt-1 break-words text-xs leading-5 text-gray-500">{project.description || detail}</p>
-            <p className="mt-1 text-xs text-accent-foreground">Next: {workflowNextAction(workflowState)}</p>
-            {progressValue !== null && (workflowState === "analyzing" || workflowState === "exporting") ? (
+            {!activity && <p className="mt-1 break-words text-xs leading-5 text-gray-500">{project.description || detail}</p>}
+            {!activity && <p className="mt-1 text-xs text-accent-foreground">Next: {workflowNextAction(workflowState)}</p>}
+            {!activity && progressValue !== null && (workflowState === "analyzing" || workflowState === "exporting") ? (
               <div className="mt-2 flex items-center gap-2">
                 <div
                   className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-overlay"
@@ -673,7 +715,8 @@ function ProjectRow({
       </button>
 
       <div>
-        {cancelled ? <span className="rounded border border-surface-border px-2 py-1 text-xs text-gray-300">Cancelled</span> : <ProjectStatusPill status={displayStatus} rendering={video?.status === "rendering"} />}
+        {activity && ["interrupted", "paused", "failed"].includes(primary.phase) ?
+          <span className="text-xs capitalize text-amber-200">{primary.phase}</span> : !activity && cancelled ? <span className="rounded border border-surface-border px-2 py-1 text-xs text-gray-300">Cancelled</span> : <ProjectStatusPill status={displayStatus} rendering={video?.status === "rendering"} />}
       </div>
 
       <div className="min-w-0 text-xs">
@@ -705,14 +748,14 @@ function ProjectRow({
             event.stopPropagation();
             onDelete();
           }}
-          disabled={busy}
+          disabled={busy || unfinished || assetMutation.pending || project.status === "importing"}
           className="inline-flex h-11 w-11 items-center justify-center rounded-md border border-surface-border text-gray-400 transition-colors hover:border-red-400/70 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-50"
           aria-label={`Delete ${project.title}`}
-          title="Delete project"
+          title={unfinished || assetMutation.pending ? "Finish or discard the import before deleting this project" : "Delete project"}
         >
           {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
         </button>
-        {workflowState === "failed" && video ? (
+        {!activity && workflowState === "failed" && video ? (
           <button
             type="button"
             onClick={(event) => {
@@ -738,6 +781,8 @@ function ProjectRow({
           <ArrowRight className="h-4 w-4" />
         </button>
       </div>
+      {showImport && <ImportActivity compact primary={primary} projectId={project.id} />}
+      <DocumentActivity projectId={project.id} mutation={assetMutation} />
     </div>
   );
 }
