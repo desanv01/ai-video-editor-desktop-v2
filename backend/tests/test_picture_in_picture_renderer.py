@@ -526,11 +526,16 @@ class FFmpegProcessCancellationTests(unittest.IsolatedAsyncioTestCase):
 
         process = FakeProcess()
 
+        started = False
+
         async def create_process(*_args, **_kwargs):
+            nonlocal started
+            started = True
             return process
 
         def cancel_check():
-            raise RenderCancelled("Render cancelled by user")
+            if started:
+                raise RenderCancelled("Render cancelled by user")
 
         with patch("asyncio.create_subprocess_exec", new=create_process):
             with self.assertRaises(RenderCancelled):
@@ -798,7 +803,7 @@ class PictureInPictureRenderSelectionTests(unittest.IsolatedAsyncioTestCase):
                 Path(kwargs["output_path"]).write_text("final", encoding="utf-8")
 
             async def get_video_metadata(self, path):
-                return {"duration": 4.0, "audio_codec": "aac"}
+                return {"duration": 4.0, "audio_codec": "aac", "has_audio": True}
 
         fake = FakeFFmpeg()
         original_ffmpeg = renderer.ffmpeg_service

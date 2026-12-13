@@ -556,7 +556,8 @@ def _section_label(
 
     if topic_counts:
         return topic_labels[topic_counts.most_common(1)[0][0]]
-    if structure_title and not structure_match.get("repeated_title") and structure_match.get("title_overlap", 0) >= 2:
+    if (structure_title and not structure_match.get("repeated_title")
+            and (structure_match.get("title_overlap", 0) >= 2 or structure_match.get("strong_body_match"))):
         return structure_title
     if keywords:
         section_indexes = {segment.segment_index for segment in section_segments}
@@ -787,6 +788,7 @@ def _best_structure_match(
 
     best: dict[str, Any] | None = None
     best_score = 0.0
+    runner_up_score = 0.0
     for reference in references:
         for item in reference["items"]:
             overlap_score = _structure_overlap_score(segment_tokens, item["tokens"])
@@ -796,12 +798,23 @@ def _best_structure_match(
             if _structure_index_score(slide_index, item.get("index")):
                 score = min(1.0, score + 0.12)
             if score > best_score:
+                runner_up_score = best_score
                 best_score = score
                 best = item
+            elif score > runner_up_score:
+                runner_up_score = score
 
     if not best or best_score < STRUCTURE_MATCH_THRESHOLD:
         return None
 
+    body_terms = _content_tokens(best.get("text"))
+    body_overlap = len(segment_tokens & body_terms)
+    body_score = _structure_overlap_score(segment_tokens, body_terms)
+    indexed_match = bool(_structure_index_score(slide_index, best.get("index")))
+    strong_body_match = best_score - runner_up_score >= .12 and (
+        (indexed_match and body_overlap >= 2 and body_score >= .4)
+        or (body_overlap >= 3 and body_score >= .65)
+    )
     return {
         "asset_id": best.get("asset_id"),
         "source_filename": best.get("source_filename"),
@@ -811,6 +824,7 @@ def _best_structure_match(
         "title": best.get("title"),
         "repeated_title": best.get("repeated_title", False),
         "title_overlap": len(segment_tokens & _content_tokens(best.get("title"))),
+        "strong_body_match": strong_body_match,
         "confidence": round(min(0.98, best_score), 3),
     }
 

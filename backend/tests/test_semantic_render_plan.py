@@ -328,7 +328,8 @@ class SemanticRenderPlanTests(unittest.TestCase):
         )
 
         graph = command[command.index("-filter_complex") + 1]
-        self.assertIn("format=rgba", graph)
+        self.assertIn("format=gray", graph)
+        self.assertIn("alphamerge", graph)
         self.assertIn("geq=", graph)
         self.assertIn("overlay=", graph)
 
