@@ -1880,6 +1880,7 @@ class FFmpegService:
             font_size=font_size,
             placement=placement,
             style=style,
+            canvas=(width, height),
         )
         force_style += f",PlayResX={width},PlayResY={height}"
         cmd = [
@@ -1924,7 +1925,7 @@ class FFmpegService:
         return output_path
 
     @staticmethod
-    def _subtitle_force_style(font_size: int, placement: str, style: dict | None = None) -> str:
+    def _subtitle_force_style(font_size: int, placement: str, style: dict | None = None, *, canvas: tuple[int, int] = (384, 288)) -> str:
         style = dict(style or {})
         primary = FFmpegService._ass_color(style.get("primary_color"), "FFFFFF")
         outline = FFmpegService._ass_color(style.get("outline_color"), "000000")
@@ -1944,10 +1945,15 @@ class FFmpegService:
             "top_center": 6,
             "top_right": 7,
         }.get(str(placement or "bottom_center"), 2)
-        margin = max(0.0, min(20.0, float(style.get("safe_margin_percent", 5.0)))) / 100
-        # SRT subtitles use the default libass script resolution, 384 × 288.
-        margin_v = round(288 * margin)
-        margin_h = round(384 * margin)
+        # PlayRes is the output canvas. Preserve the original pixel padding for
+        # older exports, and scale explicit safe margins with each actual axis.
+        if style.get("safe_margin_percent") is None:
+            margin_v = 56 if alignment in {1, 2, 3} else 42
+            margin_h = 10
+        else:
+            margin = max(0.0, min(20.0, float(style["safe_margin_percent"]))) / 100
+            margin_v = round(canvas[1] * margin)
+            margin_h = round(canvas[0] * margin)
         return (
             f"FontSize={int(font_size or 24)},"
             f"PrimaryColour={primary},"

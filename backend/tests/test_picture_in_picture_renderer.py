@@ -235,6 +235,12 @@ class LayoutModeCommandTests(unittest.TestCase):
                 self.assertIn("BorderStyle=4", style)
                 self.assertIn("BackColour=&H40000000", style)
                 self.assertIn("MarginV=14", style)
+                wide = FFmpegService._subtitle_force_style(
+                    24, f"{vertical}_{horizontal}", {"safe_margin_percent":5}, canvas=(1920,1080))
+                self.assertIn("MarginL=96,MarginR=96,MarginV=54", wide)
+                portrait = FFmpegService._subtitle_force_style(
+                    24, f"{vertical}_{horizontal}", {"safe_margin_percent":5}, canvas=(720,1280))
+                self.assertIn("MarginL=36,MarginR=36,MarginV=64", portrait)
 
     def test_hardware_encoder_auto_prefers_nvenc_when_available(self):
         original_mode = settings.FFMPEG_HARDWARE_ACCELERATION
