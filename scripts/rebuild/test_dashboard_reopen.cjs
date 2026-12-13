@@ -4,6 +4,7 @@ const [repoArg,outArg,modulesArg,electronArg]=process.argv.slice(2),repo=path.re
 fs.mkdirSync(out,{recursive:false});const desktop=Module.createRequire(path.join(modules,'../package.json')),esbuild=desktop('esbuild'),{_electron}=desktop('playwright');
 const component=path.join(repo,'desktop/src/components/ProjectDashboard.tsx').replaceAll('\\','/');
 const apiStub=[
+"export const getActiveBrowserPrimaryImport=async()=>null;",
 "export const listProjects=async()=>window.fixture.projects;",
 "export const listVideos=async()=>window.fixture.videos;",
 "export const getProductReadiness=async()=>null;",
@@ -18,12 +19,12 @@ const apiStub=[
 const entry="import React from 'react';import{createRoot}from'react-dom/client';import{ProjectDashboard}from"+JSON.stringify(component)+";let root;window.mountFixture=f=>{if(root)root.unmount();window.fixture=f;window.calls=[];window.targets=[];delete window.resolveDetail;root=createRoot(document.getElementById('root'));root.render(React.createElement(ProjectDashboard,{onContinue:target=>window.targets.push(target)}));};window.unmountFixture=()=>root.unmount();";
 const cases=[];let app;
 async function main(){
- await esbuild.build({stdin:{contents:entry,resolveDir:repo,sourcefile:'dashboard-reopen-test.tsx',loader:'tsx'},bundle:true,platform:'browser',format:'iife',jsx:'automatic',nodePaths:[modules],outfile:path.join(out,'component.js'),plugins:[{name:'private-read-fixture',setup(build){build.onResolve({filter:/(^|\/)lib\/api$/},()=>({path:'api-fixture',namespace:'fixture'}));build.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:apiStub,loader:'js'}));}}]});
+ await esbuild.build({stdin:{contents:entry,resolveDir:repo,sourcefile:'dashboard-reopen-test.tsx',loader:'tsx'},bundle:true,platform:'browser',format:'iife',jsx:'automatic',nodePaths:[modules],outfile:path.join(out,'component.js'),plugins:[{name:'private-read-fixture',setup(build){build.onResolve({filter:/^(?:\.\/api|\.\.\/lib\/api)$/},()=>({path:'api-fixture',namespace:'fixture'}));build.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:apiStub,loader:'js'}));}}]});
  fs.writeFileSync(path.join(out,'index.html'),'<!doctype html><html><body><div id="root"></div><script src="./component.js"></script></body></html>');
  fs.writeFileSync(path.join(out,'main.cjs'),"const{app,BrowserWindow}=require('electron');app.whenReady().then(()=>{const w=new BrowserWindow({width:1500,height:1000,show:false,webPreferences:{nodeIntegration:false,contextIsolation:true}});w.loadFile(require('path').join(__dirname,'index.html'));});app.on('window-all-closed',()=>app.quit());");
  const env={...process.env};for(const key of Object.keys(env))if(key.startsWith('AIVE_')||key.endsWith('_API_KEY')||key==='ELECTRON_RUN_AS_NODE')delete env[key];
  const executable=electronArg||path.join(modules,'electron/dist/electron.exe');assert.ok(fs.existsSync(executable),'Pinned Electron runtime absent: '+executable);console.log('Interaction runtime: '+executable);env.DEBUG='pw:browser';
- app=await _electron.launch({executablePath:executable,args:[path.join(out,'main.cjs'),'--user-data-dir='+path.join(out,'shell')],env,timeout:60000});const page=await app.firstWindow();await page.waitForFunction(()=>typeof window.mountFixture==='function');
+ app=await _electron.launch({executablePath:executable,args:[path.join(out,'main.cjs'),'--user-data-dir='+path.join(out,'shell')],env,timeout:60000});const page=await app.firstWindow();await page.route(/^https?:/,route=>route.abort());await page.waitForFunction(()=>typeof window.mountFixture==='function');
  const project=(id,title)=>({id,title,description:'Owned interaction fixture',status:'failed',source_mode:'single_video',project_type:'lecture',metadata_json:{},created_at:'2026-10-08T00:00:00',updated_at:'2026-10-08T00:00:00'});
  const video=(id,pid,status)=>({id,project_id:pid,project_asset_id:null,original_filename:id+'.mp4',duration_seconds:36.5,resolution:'1280x720',status,error_message:null,created_at:'2026-10-08T00:00:00',updated_at:'2026-10-08T00:00:00'});
  const a=video('video-a','project-a','failed'),b=video('video-b','project-b','completed');

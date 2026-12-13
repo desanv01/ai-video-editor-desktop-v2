@@ -836,6 +836,7 @@ class PictureInPictureRenderSelectionTests(unittest.IsolatedAsyncioTestCase):
                 segment_two = _renderer_segment("seg-2", 1, 6.0, 10.0, action="shorten")
                 plan = SimpleNamespace(
                     id="plan-1",
+                    is_approved=True,
                     plan_json={"export_metadata": {"selected_preset": {"id": "podcast_audio", "container": "m4a", "extension": ".m4a", "audio_codec": "aac", "audio_bitrate": "192 kbps", "audio_only": True}}},
                     original_duration=10.0,
                     estimated_duration=4.0,
@@ -918,6 +919,7 @@ class PictureInPictureRenderSelectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(fake.trim_audio_calls), 2)
             self.assertEqual(len(fake.silence_calls), 1)
             self.assertEqual(len(fake.concat_calls[0]["clip_paths"]), 2)
+            self.assertEqual(plan.plan_json["metadata"]["workflow_progress"]["completed_steps"], ["export"])
             self.assertEqual(plan.plan_json["export_metadata"]["render"]["output_kind"], "audio_only")
             self.assertEqual(plan.plan_json["export_metadata"]["artifacts"][0]["kind"], "audio_only")
         finally:
