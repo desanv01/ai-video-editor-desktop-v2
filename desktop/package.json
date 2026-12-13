@@ -1,7 +1,7 @@
 {
   "name": "ai-video-editor",
   "private": true,
-  "version": "2.1.0-rebuild.5",
+  "version": "2.1.0-rebuild.6",
   "type": "module",
   "scripts": {
     "dev": "vite",

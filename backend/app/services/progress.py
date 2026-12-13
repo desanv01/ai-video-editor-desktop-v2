@@ -117,6 +117,12 @@ def report_activity(message: str, *, fraction=None, provider=None, model=None,
         detail["model"] = model
     if fraction is not None:
         detail["fraction"] = max(0., min(float(fraction), .999))
+    if fraction is not None and processed_seconds is None and .05 <= detail["fraction"] < .999:
+        elapsed = time.time() - prog["_step_start_times"][step]
+        if elapsed > 3:
+            remaining = elapsed * (1 - detail["fraction"]) / detail["fraction"]
+            old = prev.get("eta_seconds")
+            detail["eta_seconds"] = round(remaining if old is None else .35 * old + .65 * remaining)
     if total_seconds and total_seconds > 0:
         detail["total_seconds"] = total_seconds
     if processed_seconds is not None:
@@ -208,7 +214,8 @@ def complete_step(video_id: str, step: str, result: Optional[dict] = None):
                      "batches_failed", "fallback_segments", "pauses_detected",
                      "segments_updated", "chat_provider", "model",
                      "analysis_source", "structure_reference_count",
-                     "vision_provider", "skip_reason"]:
+                     "vision_provider", "skip_reason", "chunks_embedded", "planning_status",
+                     "degraded_reason", "coverage", "retrieval_count"]:
             if key in result:
                 summary[key] = result[key]
         if summary:

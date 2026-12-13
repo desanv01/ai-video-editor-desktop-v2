@@ -25,16 +25,21 @@ Supports:
   - Consequence warnings ("cutting this removes the quicksort example")
 """
 
+import asyncio
 import uuid
 import json
 import logging
 from copy import deepcopy
+from types import SimpleNamespace
 from desktop_native.agent_transactions import commit_native, fresh_read, snapshot
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from db.models import Video, Segment, EditPlan, ProjectAsset, SegmentAction, SegmentType, VideoStatus
-from services.edit_plan_payload import build_edit_plan_payload
+from services.edit_plan_payload import build_edit_plan_payload, update_sections_payload
+from services.lecture_structure import build_structure_references_from_assets
+from services.topic_segmentation import analyze_topic_sections, saved_topic_sections
+from services.transcript_edit_decisions import build_synced_timeline_plan
 from services.llm import StructuredBatchAnalysis, is_unit_score, llm_service
 from services.progress import report_activity, warn_analysis
 from providers import ProviderKind
@@ -311,11 +316,12 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
 
         # ── Step 5: Compute stats ──
         original_duration = video.duration_seconds or 0
-        cut_duration = sum((seg.duration or 0) for seg in segments if seg.action == SegmentAction.CUT)
-        shorten_savings = sum(
-            (seg.pause_duration_total or 0) for seg in segments if seg.action == SegmentAction.SHORTEN
-        )
-        estimated_duration = max(0, original_duration - cut_duration - shorten_savings)
+        previous_payload = plan_input.plan_json if native and plan_input else {}
+        timeline_input = SimpleNamespace(plan_json=previous_payload, original_duration=original_duration)
+        timeline = await asyncio.to_thread(build_synced_timeline_plan, plan=timeline_input, segments=segments,
+                                           duration_seconds=original_duration or None)
+        estimated_duration = timeline["export_plan"]["estimated_output_duration_seconds"]
+        saved_seconds = max(0.0, original_duration - estimated_duration)
 
         # ── Step 6: Build rich plan_json for the desktop app ──
         plan_entries = []
@@ -353,10 +359,30 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
             layout_segments=segments,
         )
         plan_payload["metadata"].update(analysis_summary)
+        chapter_analysis = None
+        if native:
+            previous_payload = previous_payload if isinstance(previous_payload, dict) else {}
+            # Persist reviewed settings through a replan. The visual stage applies
+            # fresh automatic blocks around any existing teacher intervals.
+            for key in ("edit_decisions", "clean_cuts", "cleaning_suggestions", "clean_summary",
+                        "automatic_clean_segment_overrides", "transcript_edit_summary", "polish_actions",
+                        "editorial_blocks", "visual_analysis"):
+                if key in previous_payload:
+                    plan_payload[key] = previous_payload[key]
+            previous_sections = saved_topic_sections(previous_payload)
+            if previous_sections and (previous_payload.get("section_summary") or {}).get("chapters_teacher_modified"):
+                chapter_analysis = previous_sections
+            else:
+                chapter_analysis = await asyncio.to_thread(lambda: analyze_topic_sections(
+                    segments=segments, duration_seconds=original_duration or None,
+                    structure_references=build_structure_references_from_assets(project_assets),
+                    existing_chapters=previous_sections["chapters"] if previous_sections else [],
+                ))
+            plan_payload = update_sections_payload(plan_payload, chapter_analysis)
 
         # ── Step 7: Create or update EditPlan ──
         if native:
-            chapters = _generate_chapters(segments)
+            chapters = chapter_analysis["chapters"]
             current = await fresh_read(db, select(Video).where(Video.id == video_id))
             current_video = current.scalar_one_or_none()
             current_segments = list((await db.execute(
@@ -442,7 +468,7 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
             await commit_native(db)
             _store_native_plan_guard(db, video_id, committed_guard)
 
-        reduction_pct = round((cut_duration + shorten_savings) / max(original_duration, 1) * 100, 1)
+        reduction_pct = round(saved_seconds / max(original_duration, 1) * 100, 1)
 
         logger.info(
             f"Agent 5 complete: {counts} | "
@@ -460,7 +486,7 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
             "segments_highlight": counts["highlight"],
             "original_duration": round(original_duration, 1),
             "estimated_duration": round(estimated_duration, 1),
-            "time_saved_seconds": round(cut_duration + shorten_savings, 1),
+            "time_saved_seconds": round(saved_seconds, 1),
             "reduction_percent": reduction_pct,
             "filler_words_removed": total_fillers_removed,
             "silence_removed_seconds": round(silence_removed, 2),

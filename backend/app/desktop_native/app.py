@@ -41,7 +41,7 @@ def create_native_app(runtime: NativeDesktopRuntime) -> FastAPI:
     app = FastAPI(
         title="AI Video Editing Agent — Native Desktop",
         description="Aivora rebuild native core engine.",
-        version="2.1.0-rebuild.5",
+        version="2.1.0-rebuild.6",
         lifespan=lifespan,
     )
     app.state.native_runtime = runtime
@@ -123,7 +123,7 @@ def create_native_app(runtime: NativeDesktopRuntime) -> FastAPI:
         return {
             "service": "AI Video Editing Agent",
             "profile": "desktop-native",
-            "version": "2.1.0-rebuild.5",
+            "version": "2.1.0-rebuild.6",
             "readiness": "/readiness",
         }
 
@@ -188,11 +188,13 @@ def create_native_app(runtime: NativeDesktopRuntime) -> FastAPI:
     from api.routes.projects import router as project_router
     from api.routes.videos import router as video_router
     from api.routes.workflow import router as workflow_router
+    from api.routes.storage import router as storage_router
 
     app.include_router(video_router, prefix="/api/v1")
     app.include_router(project_router, prefix="/api/v1")
     app.include_router(model_router, prefix="/api/v1")
     app.include_router(workflow_router, prefix="/api/v1")
+    app.include_router(storage_router, prefix="/api/v1")
 
     app.mount("/media", StaticFiles(directory=str(runtime.paths.exports)), name="media")
     app.mount("/uploads", StaticFiles(directory=str(runtime.paths.uploads)), name="uploads")

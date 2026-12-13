@@ -80,10 +80,11 @@ def normalize_editorial_blocks(
                 review_required = True
                 if planning_status == "verified":
                     planning_status = "needs_review"
-        if is_teacher and slide_index is not None:
-            relation = "related"
-            if relevance == "none":
-                relevance = "direct"
+        if is_teacher:
+            relation = "related" if slide_index is not None or item.get("slide_id") else "unrelated"
+            relevance = (relevance if relevance != "none" else "direct") if relation == "related" else "none"
+            planning_status = "teacher_adjusted"
+            review_required = False
         if relation == "unrelated":
             slide_index = None
             relevance = "none"
@@ -96,7 +97,7 @@ def normalize_editorial_blocks(
                 planning_status = "needs_review"
 
         layout = _layout_value(item.get("layout"), slide_index=slide_index, relevance=relevance)
-        if slide_index is None:
+        if slide_index is None and not is_teacher:
             layout = LayoutMode.FULL_CAMERA_SOURCE.value
 
         normalized.append({
@@ -147,8 +148,10 @@ def slide_cues_from_editorial_blocks(blocks: Iterable[dict[str, Any]]) -> list[d
             "id": f"editorial-slide-{index + 1:04d}",
             "start_time": _float(block.get("start_time")),
             "end_time": _float(block.get("end_time")),
-            "slide_id": None,
+            "slide_id": block.get("slide_id") if block.get("slide_relation") == "related" else None,
             "slide_index": slide_index,
+            "source_asset_id": block.get("source_asset_id") if block.get("slide_relation") == "related" else None,
+            "source_reference_index": block.get("source_reference_index") if block.get("slide_relation") == "related" else None,
             "confidence": min(1.0, max(0.0, _float(block.get("confidence", 1.0)))),
             "slide_relation": str(block.get("slide_relation") or ("related" if slide_index is not None else "unrelated")),
             "review_required": bool(block.get("review_required", False)),
@@ -196,7 +199,15 @@ def layout_cues_from_editorial_blocks(
                 start_time=start,
                 end_time=end,
             )
-        cue["source"] = str(block.get("source") or "agent4_editorial_plan")
+        style = block.get("layout_style") or {}
+        for field in ("timing", "output", "camera"):
+            if isinstance(style.get(field), dict):
+                cue[field] = {**cue[field], **style[field]}
+        if isinstance(style.get("sources"), dict):
+            for role in ("screen", "camera", "audio"):
+                if isinstance(style["sources"].get(role), dict):
+                    cue["sources"][role] = {**cue["sources"][role], **style["sources"][role]}
+        cue["source"] = "teacher_editorial_override" if block.get("teacher_modified") else str(block.get("source") or "agent4_editorial_plan")
         cue["reason"] = str(block.get("reason") or "Semantic editorial block")
         cue["editorial_block_id"] = str(block.get("id") or "")
         sources = dict(cue.get("sources") or {})
@@ -216,6 +227,27 @@ def layout_cues_from_editorial_blocks(
         cue["camera"] = camera
         projected.append(cue)
     return normalize_layout_cues(projected, duration_seconds=duration_seconds)
+
+
+def overlay_editorial_blocks(base: list[dict], overrides: list[dict], *, duration_seconds: float | None) -> list[dict]:
+    """Overlay updated time ranges without displacing neighboring decisions."""
+    result = list(base)
+    for override in overrides:
+        start, end = override["start_time"], override["end_time"]
+        if end <= start:
+            continue
+        remaining = []
+        for block in result:
+            block_start, block_end = block["start_time"], block["end_time"]
+            if block_end <= start or block_start >= end:
+                remaining.append(block)
+                continue
+            if block_start < start:
+                remaining.append({**block, "end_time": start})
+            if block_end > end:
+                remaining.append({**block, "start_time": end})
+        result = [*remaining, override]
+    return normalize_editorial_blocks(result, duration_seconds=duration_seconds)
 
 
 def _layout_value(value: Any, *, slide_index: int | None, relevance: str) -> str:

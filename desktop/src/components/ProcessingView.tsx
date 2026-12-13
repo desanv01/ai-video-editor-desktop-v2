@@ -198,6 +198,10 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
                   </div>
                   {Boolean(skipReason) && <p className="text-xs text-gray-300">Skipped · {String(skipReason).replace(/_/g, " ")}</p>}
                   {provider && <p className="text-xs text-gray-300">{provider}</p>}
+                  {key === "embedding_transcript" && Number(status?.steps_timing?.[key]?.summary?.chunks_embedded) > 0 &&
+                    <p className="text-xs text-gray-300">{Number(status?.steps_timing?.[key]?.summary?.chunks_embedded)} transcript sections indexed</p>}
+                  {key === "awaiting_review" && current && !detail?.message &&
+                    <p className="text-xs text-gray-300">Applying cleanup preferences and saving your timeline</p>}
                   {current && detail?.message && <p className="text-xs text-gray-300">{detail.message}</p>}
                   {failure && <p className="text-xs text-red-300">{api.friendlyErrorMessage(failure)}</p>}
                   {current && detail?.processed_seconds != null && detail.total_seconds != null && <p className="text-xs tabular-nums text-gray-300">

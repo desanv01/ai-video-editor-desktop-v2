@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from bisect import bisect_left, bisect_right
 from datetime import UTC, datetime
 from typing import Any, Iterable, Optional
 
@@ -18,7 +19,7 @@ def list_transcript_cut_decisions(plan: Any) -> list[dict[str, Any]]:
     """Return active transcript cut decisions stored on an edit plan."""
     if not plan:
         return []
-    payload = normalize_plan_payload(plan.plan_json)
+    payload = plan.plan_json if isinstance(plan.plan_json, dict) else {}
     return [
         decision
         for decision in payload.get("edit_decisions", [])
@@ -28,7 +29,7 @@ def list_transcript_cut_decisions(plan: Any) -> list[dict[str, Any]]:
 
 def list_active_transcript_cut_intervals(plan: Any) -> list[dict[str, Any]]:
     """Return merged active transcript cut intervals for playback/render sync."""
-    payload = normalize_plan_payload(plan.plan_json) if plan else {}
+    payload = plan.plan_json if plan and isinstance(plan.plan_json, dict) else {}
     clean_time_cuts = [
         decision
         for decision in payload.get("clean_cuts", [])
@@ -118,13 +119,19 @@ def build_synced_timeline_plan(
         {"start_time": float(segment.start_time), "end_time": float(segment.end_time)}
         for segment in segment_list if _segment_final_action(segment) == "cut"
     ]
+    playback_cuts.sort(key=lambda item: item["start_time"])
+    playback_starts, playback_ends = _cut_index(playback_cuts)
+    cut_starts, cut_ends = _cut_index(cut_intervals)
     playable_ranges: list[dict[str, Any]] = []
     segment_overlays: list[dict[str, Any]] = []
     cumulative_output_time = 0.0
 
     def append_playable(start: float, end: float, segment: Any, *, speech: bool) -> None:
         nonlocal cumulative_output_time
-        for playable in subtract_cut_intervals(start, min(end, base_duration), playback_cuts):
+        end = min(end, base_duration)
+        first = bisect_right(playback_ends, start)
+        last = bisect_left(playback_starts, end)
+        for playable in subtract_cut_intervals(start, end, playback_cuts[first:last]):
             duration = playable["duration"]
             if duration < MIN_PLAYABLE_RANGE_SECONDS:
                 continue
@@ -147,11 +154,7 @@ def build_synced_timeline_plan(
         segment_start = float(segment.start_time)
         segment_end = float(segment.end_time)
 
-        overlapping_cuts = [
-            interval
-            for interval in cut_intervals
-            if interval["end_time"] > segment_start and interval["start_time"] < segment_end
-        ]
+        overlapping_cuts = cut_intervals[bisect_right(cut_ends, segment_start):bisect_left(cut_starts, segment_end)]
         if overlapping_cuts:
             segment_overlays.append({
                 "segment_id": str(segment.id),
@@ -194,6 +197,15 @@ def build_synced_timeline_plan(
             "playable_range_count": len(playable_ranges),
         },
     }
+
+
+def _cut_index(intervals: list[dict]) -> tuple[list[float], list[float]]:
+    starts = []
+    ends = []
+    for interval in intervals:
+        starts.append(interval["start_time"])
+        ends.append(max(interval["end_time"], ends[-1]) if ends else interval["end_time"])
+    return starts, ends
 
 
 def create_transcript_cut_decision(
@@ -393,7 +405,8 @@ def restore_word_from_transcript_cut(
             word_start_index=next_start,
             word_end_index=next_end,
             teacher_note=teacher_note or f"Split after restoring word {word_index}",
-            source=str(decision.get("source") or "single_word_restore"),
+            source="single_word_restore" if str(decision.get("source") or "").startswith("auto_clean_")
+            else str(decision.get("source") or "single_word_restore"),
             pre_roll_seconds=0.0,
             post_roll_seconds=0.0,
         ))

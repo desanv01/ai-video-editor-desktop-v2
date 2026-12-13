@@ -1,5 +1,6 @@
 import { forwardRef, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import type { CSSProperties, VideoHTMLAttributes } from "react";
+import "./ReviewEditor.css";
 import { useSegments, usePlaybackSync, useProcessingStatus } from "../hooks/useApi";
 import { useCommandShortcuts } from "../hooks/useCommandShortcuts";
 import { EditorialTimeline, Timeline } from "./Timeline";
@@ -16,6 +17,7 @@ import {
   layoutCueAtTime,
   layoutPreviewSettingsFromCue,
   type LayoutPreviewSettings,
+  type PolishPreview,
   type GuidedWorkflowStepId,
 } from "./GuidedWorkflow";
 import * as api from "../lib/api";
@@ -139,7 +141,7 @@ function savedWorkflowSteps(plan: EditPlan | null): GuidedWorkflowStepId[] {
 }
 
 export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) {
-  const { segments, loading, reload: reloadSegments, applySegmentOverride, acceptAllHighConfidence } = useSegments(videoId);
+  const { segments, loading, loadError, reload: reloadSegments, applySegmentOverride, acceptAllHighConfidence } = useSegments(videoId);
   const { currentTime, setCurrentTime, isPlaying, setIsPlaying, videoRef, seekTo: seekPlayback, togglePlay: togglePlayback } = usePlaybackSync();
   const [selectedSegment, setSelectedSegment] = useState<Segment | null>(null);
   const [activeWorkflowStep, setActiveWorkflowStep] = useState<GuidedWorkflowStepId>("transcribe");
@@ -163,7 +165,16 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
   const [selectedEducationalOverlayId, setSelectedEducationalOverlayId] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<RevalidationResult | null>(null);
   const [chapters, setChapters] = useState<Chapter[]>([]);
-  const [chaptersLoading, setChaptersLoading] = useState(false);
+  const [chaptersLoading, setChaptersLoading] = useState(true);
+  const [chapterError, setChapterError] = useState("");
+  const chapterRequest = useRef(0);
+  const [polish, setPolish] = useState<PolishPreview | null>(null);
+  const [panelDraft, setPanelDraft] = useState(false);
+  const [planError, setPlanError] = useState("");
+  const [previewState, setPreviewState] = useState<"loading" | "ready" | "error">("loading");
+  const [previewAttempt, setPreviewAttempt] = useState(0);
+  const [transcriptError, setTranscriptError] = useState("");
+  const [compositionError, setCompositionError] = useState("");
   const [transcriptTimeline, setTranscriptTimeline] = useState<TranscriptTimeline | null>(null);
   const [transcriptCuts, setTranscriptCuts] = useState<TranscriptCutDecision[]>([]);
   const [editDecisionSync, setEditDecisionSync] = useState<EditDecisionSync | null>(null);
@@ -187,7 +198,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
   const unresolved = segmentSave?.state === "saving" || segmentSave?.state === "failed";
   const editBusy = unresolved || historyBusy || cleanApplying || approving;
   useEffect(() => {
-    if (!editBusy && !layoutDraftDirty) return;
+    if (!editBusy && !layoutDraftDirty && !panelDraft) return;
     const guard = (event: Event) => {
       event.preventDefault();
       if (event.type === "beforeunload") event.returnValue = false;
@@ -200,7 +211,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
       window.removeEventListener("beforeunload", guard);
       window.removeEventListener("aivora:before-leave-editor", guard);
     };
-  }, [editBusy, layoutDraftDirty]);
+  }, [editBusy, layoutDraftDirty, panelDraft]);
   const [renderCancelling, setRenderCancelling] = useState(false);
   const [renderPollVersion, setRenderPollVersion] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -226,7 +237,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
   const workflowScopeRef = useRef<{ videoId: string } | null>(null);
   const workflowSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const planVideoIdRef = useRef<string | null>(null);
-  const { status: processingStatus } = useProcessingStatus(videoId, 1500, renderPollVersion);
+  const { status: processingStatus, error: processingError } = useProcessingStatus(videoId, 1500, renderPollVersion);
 
   const refreshReadiness = useCallback(async () => {
     const requestId = readinessRequestId.current + 1;
@@ -258,7 +269,10 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
       if (workflowScopeRef.current !== scope || planRequestId.current !== request) return;
       planVideoIdRef.current = videoId;
       setPlan(updatedPlan);
-    }).catch(() => {});
+      setPlanError("");
+    }).catch(error => {
+      if (workflowScopeRef.current === scope && request === planRequestId.current) setPlanError(api.friendlyErrorMessage(error));
+    });
     return () => {
       if (workflowScopeRef.current === scope) workflowScopeRef.current = null;
     };
@@ -276,10 +290,11 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
       const renderPlan = await api.regenerateSemanticRenderPlan(videoId);
       if (sourceScopeRef.current === scope && requestId === semanticRequestId.current) {
         setSemanticRenderPlan(renderPlan);
+        setCompositionError("");
       }
-    } catch {
+    } catch (error) {
       if (sourceScopeRef.current === scope && requestId === semanticRequestId.current) {
-        setSemanticRenderPlan(null);
+        setCompositionError(api.friendlyErrorMessage(error));
       }
     }
   }, [videoId, currentProjectId]);
@@ -357,7 +372,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
   }, [videoId]);
 
   useEffect(() => {
-    if (videoDetail?.status === "rendering" || processingStatus?.current_step === "rendering") {
+    if (!panelDraft && !layoutDraftDirty && (videoDetail?.status === "rendering" || processingStatus?.current_step === "rendering")) {
       setActiveWorkflowStep("export");
     }
   }, [processingStatus?.current_step, videoDetail?.status]);
@@ -369,40 +384,53 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     });
   }, [segments]);
 
-  const loadChapters = useCallback(async () => {
+  const loadChapters = useCallback(async (mode: "read" | "save" | "regenerate" = "read", draft?: Chapter[]) => {
+    const requestId = ++chapterRequest.current;
     setChaptersLoading(true);
+    setChapterError("");
     try {
-      const result = await api.getChapters(videoId);
+      const result = mode === "read" ? await api.getChapters(videoId)
+        : await api.request<{chapters: Chapter[]}>(`/videos/${videoId}/chapters${mode === "regenerate" ? "/regenerate" : ""}`, {
+          method: mode === "save" ? "PUT" : "POST",
+          body: draft && JSON.stringify({ chapters: draft }),
+        }, 30000);
+      if (requestId !== chapterRequest.current) return false;
       setChapters(result.chapters);
-    } catch {
-      setChapters([]);
+      if (mode !== "read") setPlan(previous => previous ? { ...previous, chapters: result.chapters.map(c => ({...c})), is_approved: false } : null);
+      return true;
+    } catch (error) {
+      if (requestId === chapterRequest.current) setChapterError(api.friendlyErrorMessage(error));
+      return false;
     } finally {
-      setChaptersLoading(false);
+      if (requestId === chapterRequest.current) setChaptersLoading(false);
     }
   }, [videoId]);
 
   useEffect(() => {
-    void loadChapters();
-  }, [loadChapters]);
+    if (!plan || chapterRequest.current) return;
+    const saved = plan.chapters?.filter(c => Number.isFinite(c.timestamp) && typeof c.label === "string") ?? [];
+    if (saved.length) {
+      ++chapterRequest.current;
+      setChapters(saved as unknown as Chapter[]);
+      setChaptersLoading(false);
+    } else void loadChapters();
+  }, [plan, loadChapters]);
 
+  const transcriptRequest = useRef(0);
   const loadTranscriptEditingData = useCallback(async () => {
+    const request = ++transcriptRequest.current;
+    const syncId = ++syncRequestId.current;
     setTranscriptCutsLoading(true);
-    try {
-      const [timelineResult, cutsResult, syncResult] = await Promise.all([
-        api.getTranscriptTimeline(videoId),
-        api.getTranscriptCutDecisions(videoId),
-        api.getEditDecisionSync(videoId),
-      ]);
-      setTranscriptTimeline(timelineResult);
-      setTranscriptCuts(cutsResult);
-      setEditDecisionSync(syncResult);
-    } catch {
-      setTranscriptTimeline(null);
-      setTranscriptCuts([]);
-      setEditDecisionSync(null);
-    } finally {
-      setTranscriptCutsLoading(false);
-    }
+    setTranscriptError("");
+    const results = await Promise.allSettled([
+      api.getTranscriptTimeline(videoId).then(value => { if (request === transcriptRequest.current) setTranscriptTimeline(value); }),
+      api.getTranscriptCutDecisions(videoId).then(value => { if (request === transcriptRequest.current) setTranscriptCuts(value); }),
+      api.getEditDecisionSync(videoId).then(value => { if (syncId === syncRequestId.current) setEditDecisionSync(value); }),
+    ]);
+    if (request !== transcriptRequest.current) return;
+    const failure = results.find(result => result.status === "rejected");
+    if (failure?.status === "rejected") setTranscriptError(api.friendlyErrorMessage(failure.reason));
+    setTranscriptCutsLoading(false);
   }, [videoId]);
 
   useEffect(() => {
@@ -414,7 +442,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     setCompletedWorkflowSteps(prev => {
       const next = new Set(prev);
       for (const step of savedWorkflowSteps(plan)) next.add(step);
-      if (plan?.is_approved && (processingStatus?.render_job?.status === "completed" ||
+      if (plan?.is_approved && !processingStatus?.render_job?.result?.range_output && (processingStatus?.render_job?.status === "completed" ||
           (!processingStatus?.render_job && processingStatus?.status === "completed"))) next.add("export");
       else next.delete("export");
       return next;
@@ -422,6 +450,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
   }, [processingStatus, plan, videoId]);
 
   useEffect(() => {
+    setPreviewState("loading");
     const resource = api.getVideoStreamUrl(videoId);
     if (!api.isNativeBridgeEnabled()) {
       setVideoSrc(resource);
@@ -437,13 +466,19 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
         setVideoSrc(objectUrl);
       })
       .catch(() => {
-        if (!cancelled) setVideoSrc("");
+        if (!cancelled) setPreviewState("error");
       });
     return () => {
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [videoId]);
+  }, [videoId, previewAttempt]);
+
+  useEffect(() => {
+    if (previewState !== "loading") return;
+    const timeout = window.setTimeout(() => setPreviewState("error"), 20000);
+    return () => window.clearTimeout(timeout);
+  }, [previewState, previewAttempt]);
 
   const syncedCutIntervals = editDecisionSync?.cut_intervals ?? [];
   const syncedExportPlan = editDecisionSync?.export_plan ?? null;
@@ -451,13 +486,22 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     currentTime >= range.source_start_time && currentTime < range.source_end_time);
   const outputTime = playable ? playable.output_start_time + Math.min(playable.duration, currentTime - playable.source_start_time) : null;
   const visibleTranscriptCuts = useMemo(() => dedupeTranscriptCuts(transcriptCuts), [transcriptCuts]);
-  const annotations = useMemo(() => annotationsFromPlan(plan), [plan]);
-  const educationalOverlays = useMemo(() => educationalOverlaysFromPlan(plan), [plan]);
-  const endCards = useMemo(() => endCardsFromPlan(plan), [plan]);
+  const annotations = useMemo(() => polish?.annotations ?? annotationsFromPlan(plan), [plan, polish]);
+  const educationalOverlays = useMemo(() => polish?.educationalOverlays ?? educationalOverlaysFromPlan(plan), [plan, polish]);
+  const endCards = useMemo(() => polish?.endCards ?? endCardsFromPlan(plan), [plan, polish]);
   const enabledEndCardDuration = endCards.reduce((total, card) => total + (card.enabled ? card.duration_seconds : 0), 0);
   const contentDuration = duration || plan?.original_duration || 0;
   const effectiveDuration = contentDuration + enabledEndCardDuration;
-  const activeLayoutCue = layoutCueAtTime(plan?.layout_cues ?? [], currentTime) ?? plan?.layout_cues?.[0] ?? null;
+  const savedLayoutCue = (layoutDraftDirty && layoutDraftBlockId ? plan?.layout_cues.find(cue => cue.editorial_block_id === layoutDraftBlockId) : null)
+    ?? layoutCueAtTime(plan?.layout_cues ?? [], currentTime) ?? plan?.layout_cues?.[0] ?? null;
+  const activeLayoutCue = layoutDraftDirty && savedLayoutCue ? {
+    ...savedLayoutCue, layout: layoutPreviewSettings.layout,
+    sources: {
+      ...savedLayoutCue.sources,
+      screen: { ...savedLayoutCue.sources.screen, track:layoutPreviewSettings.originalScreen ? "screen" : "generated_slides", asset_id:layoutPreviewSettings.screenAsset ?? null },
+      camera: { ...savedLayoutCue.sources.camera, asset_id:layoutPreviewSettings.cameraAsset ?? null },
+    },
+  } : savedLayoutCue;
   const currentAssets = projectAssets.filter(asset => asset.project_id === currentProjectId);
   const screenSource = resolvePreviewSource("screen", activeLayoutCue, currentAssets, videoDetail?.id === videoId ? videoDetail : null);
   const cameraSource = resolvePreviewSource("camera", activeLayoutCue, currentAssets, videoDetail?.id === videoId ? videoDetail : null);
@@ -477,24 +521,41 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     [currentTime, semanticRenderPlan],
   );
   const slidePreview = useMemo(
-    () => buildSemanticSlidePreview(semanticRenderPlan, activeRenderScene, layoutDraftDirty ? draftSlideIndex : undefined) ?? buildGeneratedSlidePreview({
+    () => buildSemanticSlidePreview(semanticRenderPlan, activeRenderScene, layoutDraftDirty ? draftSlideIndex : activeEditorialBlock?.teacher_modified ? activeEditorialBlock.slide_index : undefined) ?? buildGeneratedSlidePreview({
       cue: activeLayoutCue,
       currentTime,
       segments,
       chapters,
       projectAssets,
     }),
-    [activeLayoutCue, activeRenderScene, chapters, currentTime, projectAssets, segments, semanticRenderPlan, draftSlideIndex, layoutDraftDirty],
+    [activeLayoutCue, activeRenderScene, chapters, currentTime, projectAssets, segments, semanticRenderPlan, draftSlideIndex, layoutDraftDirty, activeEditorialBlock],
   );
   const ownsLayoutDraft = activeWorkflowStep === "layout" && layoutDraftDirty
     && (!layoutDraftBlockId || activeEditorialBlock?.id === layoutDraftBlockId);
   const previewLayoutSettings = useMemo(
-    () => ownsLayoutDraft ? layoutPreviewSettings : layoutSettingsFromRenderScene(layoutPreviewSettings, activeRenderScene),
-    [activeRenderScene, layoutPreviewSettings, ownsLayoutDraft],
+    () => ownsLayoutDraft ? layoutPreviewSettings : activeEditorialBlock?.teacher_modified
+      ? { ...layoutPreviewSettingsFromCue(activeLayoutCue), layout:activeEditorialBlock.layout }
+      : layoutSettingsFromRenderScene(layoutPreviewSettings, activeRenderScene),
+    [activeRenderScene, layoutPreviewSettings, ownsLayoutDraft, activeEditorialBlock, activeLayoutCue],
   );
 
-  const slide = useSlidePreview(semanticRenderPlan, slidePreview.imageUrl);
-  const fallbackToSource = slidePreview.enabled && !!slidePreview.imageUrl && !slide.url &&
+  const caption = polish?.captionPolicy;
+  const captionText = useMemo(() => {
+    if (!caption?.enabled || caption.appearance === "off" || !playable) return "";
+    const segment = segments.find(s => s.start_time <= currentTime && currentTime < s.end_time);
+    if (caption.appearance === "highlight_segments" && (segment?.teacher_action ?? segment?.action) !== "highlight") return "";
+    if (caption.appearance === "manual_ranges" && !caption.ranges.some(range => range.start_time <= currentTime && range.end_time > currentTime)) return "";
+    if (caption.appearance === "section_starts" && !chapters.some(c => c.timestamp <= currentTime && c.timestamp + caption.section_intro_seconds > currentTime)) return "";
+    const words = transcriptTimeline?.words ?? [];
+    const i = words.findIndex(w => w.start_time <= currentTime && currentTime < w.end_time + 0.15);
+    if (i < 0) return words.length ? "" : activeRenderScene?.caption_text ?? "";
+    const start = Math.floor(i / 8)*8;
+    return words.slice(start, start+8).filter(w => !syncedCutIntervals.some(c => w.start_time >= c.start_time && w.start_time < c.end_time)).map(w => w.text).join(" ");
+  }, [caption, playable, segments, currentTime, chapters, transcriptTimeline, activeRenderScene, syncedCutIntervals]);
+  const originalScreen = layoutDraftDirty ? !!layoutPreviewSettings.originalScreen :
+    activeEditorialBlock?.layout === "full_screen_source" && activeEditorialBlock.slide_index == null;
+  const slide = useSlidePreview(semanticRenderPlan, originalScreen ? undefined : slidePreview.imageUrl);
+  const fallbackToSource = !originalScreen && slidePreview.enabled && !!slidePreview.imageUrl && !slide.url &&
     previewLayoutSettings.layout !== "full_camera_source" && (!screenSource || screenSource.structure);
   const handleTimeUpdate = useCallback(() => {
     if (videoRef.current) {
@@ -567,9 +628,10 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
       if (!scope || workflowScopeRef.current !== scope || scope.videoId !== videoId || request !== planRequestId.current) return;
       planVideoIdRef.current = videoId;
       setPlan(updatedPlan);
+      setPlanError("");
       void refreshSemanticRenderPlan();
     } catch {
-      // Plan stats are secondary UI context; the edit operation already completed.
+      setPlanError("Could not reload the saved plan.");
     }
   }, [refreshSemanticRenderPlan, videoId]);
 
@@ -578,7 +640,17 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     ++planRequestId.current;
     planVideoIdRef.current = videoId;
     setPlan(updatedPlan);
-    void refreshSemanticRenderPlan();
+    setPlanError("");
+    const saved = updatedPlan.render_plan;
+    if (saved?.video?.id === videoId && Array.isArray(saved.scenes) && saved.scenes.length && Array.isArray(saved.slides)) {
+      ++semanticRequestId.current;
+      setSemanticRenderPlan(saved as SemanticRenderPlan);
+      setCompositionError("");
+    } else void refreshSemanticRenderPlan();
+    const sync = ++syncRequestId.current;
+    void api.getEditDecisionSync(videoId).then(result => {
+      if (sync === syncRequestId.current) setEditDecisionSync(result);
+    }).catch(() => { if (sync === syncRequestId.current) setTranscriptError("Could not refresh edited timing."); });
   }, [refreshSemanticRenderPlan, videoId]);
 
   const refreshEditDecisionSync = useCallback(async () => {
@@ -587,7 +659,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
       const sync = await api.getEditDecisionSync(videoId);
       if (request === syncRequestId.current) setEditDecisionSync(sync);
     } catch {
-      if (request === syncRequestId.current) setEditDecisionSync(null);
+      if (request === syncRequestId.current) setTranscriptError("Could not refresh edited timing.");
     }
   }, [videoId]);
 
@@ -606,7 +678,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     }
   }, [applySegmentSnapshot]);
 
-  const handleUpdateAction = useCallback(async (segId: string, action: SegmentAction, note?: string, retry = false) => {
+  const handleUpdateAction = useCallback(async (segId: string, action: SegmentAction | null, note?: string, retry = false) => {
     if (segmentLock.current || (editBusy && !(retry && segmentSave?.state === "failed"))) return;
     const segment = segments.find(candidate => candidate.id === segId);
     if (!segment) {
@@ -614,19 +686,20 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
       alert("Cannot update: segment not found");
       return;
     }
+    if (!retry && action !== null && (segment.teacher_action ?? segment.action) === action && note === undefined) return;
     const before = snapshotSegmentOverride(segment);
     const after: SegmentOverrideSnapshot = {
       ...before,
       teacher_action: action,
-      teacher_note: retry && segmentSave ? segmentSave.draft.teacher_note : note === undefined ? before.teacher_note : note || null,
-      is_teacher_modified: true,
+      teacher_note: action == null ? null : retry && segmentSave ? segmentSave.draft.teacher_note : note === undefined ? before.teacher_note : note || null,
+      is_teacher_modified: action !== null,
     };
 
     segmentLock.current = true;
     const scope = workflowScopeRef.current;
     setSegmentSave({ draft: after, state: "saving" });
     try {
-      await applySegmentOverride(segId, action, after.teacher_note, true);
+      await applySegmentOverride(segId, action, after.teacher_note, after.is_teacher_modified);
       if (workflowScopeRef.current !== scope) return;
 
       if (!sameSegmentOverrideSnapshot(before, after)) {
@@ -793,6 +866,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
   }, [acceptAllHighConfidence, editBusy, pushHistory, refreshEditDecisionSync, refreshEditWarnings, segments]);
 
   const handleCleanApplied = useCallback(async (result?: CleanApplyResult) => {
+    if (!result) { setUndoStack([]); setRedoStack([]); }
     if (result) {
       const updatedSegmentIds = new Set(result.updated_segments.map(update => update.segment_id));
       const before = segments
@@ -848,7 +922,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     ]);
   }, [loadTranscriptEditingData, pushHistory, refreshEditPlan, refreshEditWarnings, reloadSegments, segments]);
 
-  const handleApprove = useCallback(async (exportPresetId?: string) => {
+  const handleApprove = useCallback(async (exportPresetId?: string, range?: api.ExportRange) => {
     if (editBusy || segmentLock.current || layoutDraftDirty) return;
     ++planRequestId.current;
     setApproving(true);
@@ -868,7 +942,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
           retryable: false,
         });
       }
-      await api.approvePlan(videoId, undefined, exportPresetId);
+      await api.approvePlan(videoId, undefined, exportPresetId, range);
       setRenderPollVersion(value => value + 1);
       const updatedPlan = await api.getEditPlan(videoId);
       setPlan(updatedPlan);
@@ -1054,8 +1128,8 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
 
   const nextUndoEntry = undoStack[undoStack.length - 1] ?? null;
   const nextRedoEntry = redoStack[redoStack.length - 1] ?? null;
-  const canUndo = Boolean(nextUndoEntry) && !editBusy;
-  const canRedo = Boolean(nextRedoEntry) && !editBusy;
+  const canUndo = Boolean(nextUndoEntry) && !editBusy && !panelDraft && !layoutDraftDirty;
+  const canRedo = Boolean(nextRedoEntry) && !editBusy && !panelDraft && !layoutDraftDirty;
 
   const editorCommands = useMemo<CommandPaletteCommand[]>(() => [
     {
@@ -1104,7 +1178,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
       label: "Cut selected segment",
       category: "Editing",
       bindings: [{ key: "x", label: "X" }],
-      disabledReason: editBusy || layoutDraftDirty ? "Resolve pending edits first" : selectedSegment ? undefined : "Select a transcript or timeline segment first",
+      disabledReason: editBusy || panelDraft || layoutDraftDirty ? "Resolve pending edits first" : selectedSegment ? undefined : "Select a transcript or timeline segment first",
       icon: Scissors,
       run: async () => {
         if (!selectedSegment) return;
@@ -1139,7 +1213,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
       category: "Navigation",
       bindings: [{ key: "e", label: "Ctrl+E", ctrlOrMeta: true }],
       icon: Download,
-      disabledReason: editBusy || layoutDraftDirty ? "Resolve pending edits first" : undefined,
+      disabledReason: editBusy || panelDraft || layoutDraftDirty ? "Resolve pending edits first" : undefined,
       run: () => setActiveWorkflowStep("export"),
     },
     {
@@ -1156,6 +1230,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     canUndo,
     editBusy,
     layoutDraftDirty,
+    panelDraft,
     effectiveDuration,
     handleUpdateAction,
     handleRedo,
@@ -1177,14 +1252,6 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     [editorCommands],
   );
 
-  if (loading && segments.length === 0) {
-    return (
-      <div className="h-full flex items-center justify-center">
-        <Loader2 className="w-8 h-8 animate-spin text-accent" />
-      </div>
-    );
-  }
-
   const activeWorkflowLabel = GUIDED_WORKFLOW_STEPS.find((step) => step.id === activeWorkflowStep)?.label ?? "Editor";
   const reviewedSegments = segments.filter((segment) => segment.is_teacher_modified).length;
   const warningCount = (warnings?.warnings.length ?? 0) + (warnings?.consequence_alerts.length ?? 0);
@@ -1192,16 +1259,21 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
 
   return (
     <div className="review-workspace flex h-full min-h-0 min-w-0 flex-col bg-surface text-gray-100">
+      {processingError && activeWorkflowStep === "export" && <p className="p-2 text-sm text-amber-200" role="alert">Status refresh failed. Retrying... {processingError}</p>}
+      {loadError && <p className="p-2 text-sm text-amber-200" role="alert">{loadError} <button className="underline" disabled={loading} onClick={() => void reloadSegments().catch(() => {})}>Retry segments</button></p>}
+      {planError && <p className="p-2 text-sm text-amber-200" role="alert">{planError} <button className="underline" onClick={() => void refreshEditPlan()}>Retry plan</button></p>}
+      {transcriptError && <p className="p-2 text-sm text-amber-200" role="alert">{transcriptError} <button className="underline" onClick={() => void loadTranscriptEditingData()}>Retry transcript timing</button></p>}
+      {compositionError && <p className="p-2 text-sm text-amber-200" role="alert">Preview could be out of date. {compositionError} <button className="underline" onClick={() => void refreshSemanticRenderPlan()}>Refresh preview</button></p>}
       {segmentSave && (
         <div role={segmentSave.state === "failed" ? "alert" : "status"}
           className={`flex flex-wrap items-center gap-3 px-4 py-2 text-sm ${segmentSave.state === "failed" ? "bg-amber-500/10 text-amber-200" : "bg-surface-raised text-gray-200"}`}>
-          Segment {segmentSave.draft.segment_index} · {segmentSave.draft.teacher_action} · {" "}
+          Segment {segmentSave.draft.segment_index} · {segmentSave.draft.teacher_action ?? "AI restored"} · {" "}
           {segmentSave.state === "saving" ? "Saving…" : segmentSave.state === "saved" ? "Saved" :
             `Unsaved changes. Could not confirm save. ${segmentSave.error}`}
           {segmentSave.state === "failed" && <>
             <button type="button" className="underline" onClick={() => {
               const draft = segmentSave.draft;
-              if (draft.teacher_action) void handleUpdateAction(draft.segment_id, draft.teacher_action, draft.teacher_note ?? undefined, true);
+              void handleUpdateAction(draft.segment_id, draft.teacher_action, draft.teacher_note ?? undefined, true);
             }}>Retry save</button>
             <button type="button" className="underline" onClick={async () => {
               if (segmentLock.current || !window.confirm("Discard the unsaved change and reload saved decisions?")) return;
@@ -1220,7 +1292,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
         </div>
       )}
       <GuidedWorkflowStepper
-        locked={editBusy || layoutDraftDirty}
+        locked={editBusy || layoutDraftDirty || panelDraft}
         activeStep={activeWorkflowStep}
         completedStepIds={completedWorkflowSteps}
         onStepChange={setActiveWorkflowStep}
@@ -1228,7 +1300,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
 
       <div className="review-grid min-h-0 min-w-0 flex-1" inert={unresolved || historyBusy}>
         <div className="contents">
-          <aside inert={cleanApplying || layoutDraftDirty} className="review-source flex min-h-0 min-w-0 flex-col border-r border-surface-border bg-surface-raised" aria-label="Transcript and source assets">
+          <aside inert={cleanApplying || layoutDraftDirty || panelDraft} className="review-source flex min-h-0 min-w-0 flex-col border-r border-surface-border bg-surface-raised" aria-label="Transcript and source assets">
             <div className="border-b border-surface-border px-3 py-3">
               <div className="mb-3 flex items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -1236,7 +1308,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
                   <h2 className="truncate text-sm font-semibold text-white">Transcript & Assets</h2>
                 </div>
                 <span className="rounded bg-surface-overlay px-2 py-1 text-[11px] text-gray-400">
-                  {segments.length} clips
+                  {loading ? "Loading clips..." : segments.length + " clips"}
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-1 rounded-md bg-surface-overlay p-1">
@@ -1356,13 +1428,19 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
 
             <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black px-4 py-3 xl:px-5 xl:py-4">
               <div className="absolute left-4 top-4 z-10 rounded bg-black/65 px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-gray-300">
-                Program preview
+                {layoutDraftDirty ? "Layout draft / current source frame" : "Program preview"}
               </div>
+              {previewState !== "ready" && <div role="status" className="absolute z-30 flex items-center gap-2 rounded bg-black/80 px-4 py-2 text-sm text-white">
+                {previewState === "loading" ? <><Loader2 className="h-4 w-4 animate-spin" />Preparing source preview...</> :
+                  <>Preview could not load. <button className="underline" type="button" onClick={() => {setPreviewAttempt(v => v + 1); videoRef.current?.load();}}>Retry video</button></>}
+              </div>}
               <LayoutProgramPreview
                 ref={videoRef}
                 src={videoSrc}
                 settings={fallbackToSource ? { ...previewLayoutSettings, layout: "full_camera_source" } : previewLayoutSettings}
-                generatedSlidePreview={{ ...slidePreview, imageUrl: slide.url }}
+                generatedSlidePreview={{ ...slidePreview, enabled:!originalScreen && slidePreview.enabled, imageUrl: slide.url }}
+                caption={caption}
+                captionText={captionText}
                 screenSource={fallbackToSource ? null : screenSource}
                 cameraSource={fallbackToSource ? null : cameraSource}
                 isPlaying={isPlaying}
@@ -1373,6 +1451,10 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
                 contentDuration={duration || plan?.original_duration || 0}
                 onTimeUpdate={handleTimeUpdate}
                 onLoadedMetadata={handleLoadedMetadata}
+                onLoadedData={() => setPreviewState("ready")}
+                onCanPlay={() => setPreviewState("ready")}
+                onWaiting={() => setPreviewState("loading")}
+                onError={() => setPreviewState("error")}
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
                 onClick={togglePlay}
@@ -1386,7 +1468,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
             </div>
 
             <div className="grid grid-cols-2 gap-px border-t border-surface-border bg-surface-border text-xs">
-              <PreviewMetric icon={<Activity className="h-3.5 w-3.5" />} label="Saved decisions" value={`${reviewedSegments}/${segments.length}`} />
+              <PreviewMetric icon={<Activity className="h-3.5 w-3.5" />} label="Segment decisions" value={`${reviewedSegments}/${segments.length}`} />
               <PreviewMetric icon={<Layers className="h-3.5 w-3.5" />} label="Step" value={activeWorkflowLabel} />
               <PreviewMetric icon={<RadioTower className="h-3.5 w-3.5" />} label="Warnings" value={String(warningCount)} tone={warningCount > 0 ? "warn" : "good"} />
               <PreviewMetric
@@ -1422,6 +1504,8 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
               renderCancelling={renderCancelling}
               onLayoutSettingsChange={setLayoutPreviewSettings}
               previewThumbnail={slide.url}
+              previewPlan={semanticRenderPlan}
+              sourceAssets={currentAssets}
               onDraftSlideChange={setDraftSlideIndex}
               onLayoutDraftDirtyChange={(dirty, blockId) => {
                 if (dirty) videoRef.current?.pause();
@@ -1437,8 +1521,18 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
               locked={editBusy}
               onApprove={handleApprove}
               onCancelRender={handleCancelRender}
-              onRefreshChapters={() => void loadChapters()}
-              onSeekToTime={seekTo}
+              onRefreshChapters={loadChapters}
+              chapterError={chapterError}
+              onPanelDraft={setPanelDraft}
+              onPreviewPolish={setPolish}
+              automaticCuts={visibleTranscriptCuts.filter(cut => cut.source?.startsWith("auto_clean_") && cut.trim_source !== "manual_trim").length}
+              onSeekToTime={time => {
+                if (activeWorkflowStep === "polish" && time >= (plan?.original_duration ?? Infinity)) {
+                  videoRef.current?.pause();
+                  seekPlayback(contentDuration);
+                } else if (layoutDraftDirty) seekPlayback(time);
+                else seekTo(time);
+              }}
               onUpdateAction={handleUpdateAction}
               onCompleteStep={handleCompleteWorkflowStep}
               onNextStep={handleNextWorkflowStep}
@@ -1447,7 +1541,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
           </aside>
         </div>
 
-        <footer inert={layoutDraftDirty} className="review-timeline flex min-h-0 min-w-0 flex-col bg-surface-raised" aria-label="Review timeline">
+        <footer inert={layoutDraftDirty || (panelDraft && activeWorkflowStep !== "polish")} className="review-timeline flex min-h-0 min-w-0 flex-col bg-surface-raised" aria-label="Review timeline">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-surface-border px-3 py-2">
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-white">
@@ -1462,7 +1556,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
             <div className="flex items-center gap-3 text-xs">
               {activeWorkflowStep !== "layout" && <button
                 onClick={handleAcceptAll}
-                disabled={editBusy}
+                disabled={editBusy || panelDraft}
                 className="flex items-center gap-1.5 min-h-8 rounded-md bg-green-600/20 px-3 py-1.5 font-semibold text-green-300 transition-all hover:bg-green-600/30"
               >
                 <CheckSquare className="h-3.5 w-3.5" /> Accept All High-Confidence
@@ -1477,6 +1571,9 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
           </div>
 
           <div className="min-h-0 flex-1 overflow-auto px-3 py-2">
+            {activeWorkflowStep === "sections" && chapters.length > 0 && contentDuration > 0 && <div className="relative mb-1 h-6 bg-surface-overlay" aria-label="Chapter markers">
+              {chapters.map((chapter,index) => <button key={index} type="button" title={chapter.label} aria-label={chapter.label} onClick={() => seekTo(chapter.timestamp)} className="absolute h-6 w-2 border-l-2 border-accent hover:bg-accent" style={{left:(chapter.timestamp/contentDuration)*100+"%"}} />)}
+            </div>}
             {activeWorkflowStep === "layout" && editorialBlocks.length > 0 ? (
               <EditorialTimeline
                 blocks={editorialBlocks}
@@ -1609,11 +1706,13 @@ function resolvePreviewSource(
 
 type LayoutProgramPreviewProps = Pick<
   VideoHTMLAttributes<HTMLVideoElement>,
-  "onTimeUpdate" | "onLoadedMetadata" | "onPlay" | "onPause" | "onClick"
+  "onLoadedData" | "onCanPlay" | "onWaiting" | "onError" | "onTimeUpdate" | "onLoadedMetadata" | "onPlay" | "onPause" | "onClick"
 > & {
   src: string;
   settings: LayoutPreviewSettings;
   generatedSlidePreview: GeneratedSlidePreview;
+  caption?: PolishPreview["captionPolicy"];
+  captionText: string;
   screenSource: PreviewSource | null;
   cameraSource: PreviewSource | null;
   isPlaying: boolean;
@@ -1625,7 +1724,7 @@ type LayoutProgramPreviewProps = Pick<
 };
 
 const LayoutProgramPreview = forwardRef<HTMLVideoElement, LayoutProgramPreviewProps>(function LayoutProgramPreview(
-  { src, settings, generatedSlidePreview, screenSource, cameraSource, isPlaying, annotations, educationalOverlays, endCards, currentTime, contentDuration, ...videoProps },
+  { src, settings, caption, captionText, generatedSlidePreview, screenSource, cameraSource, isPlaying, annotations, educationalOverlays, endCards, currentTime, contentDuration, ...videoProps },
   ref,
 ) {
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -1692,7 +1791,8 @@ const LayoutProgramPreview = forwardRef<HTMLVideoElement, LayoutProgramPreviewPr
   const masterInScreen = screenVisible && screenUsesMaster;
   const masterInCamera = cameraVisible && cameraUsesMaster && !masterInScreen;
   const masterVisible = masterInScreen || masterInCamera;
-  const masterInset = masterInCamera && settings.layout === "picture_in_picture";
+  const reverseInset = settings.layout === "picture_in_picture" && settings.reverseInset;
+  const masterInset = settings.layout === "picture_in_picture" && (reverseInset ? masterInScreen : masterInCamera);
   const masterStyle: CSSProperties = !masterVisible
     ? { position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }
     : masterInset
@@ -1730,7 +1830,9 @@ const LayoutProgramPreview = forwardRef<HTMLVideoElement, LayoutProgramPreviewPr
           its visual is hidden. It alone owns audio, time and playback events. */}
       <video
         ref={ref}
-        src={src}
+        src={src || undefined}
+        preload="auto"
+        playsInline
         aria-label="Primary playback"
         aria-hidden={!masterVisible}
         className={`bg-black object-contain ${masterInset ? `overflow-hidden border border-white/25 shadow-xl ${cameraShapeClass(settings.cameraShape)}` : "h-full w-full"}`}
@@ -1748,14 +1850,14 @@ const LayoutProgramPreview = forwardRef<HTMLVideoElement, LayoutProgramPreviewPr
         </div>
       ) : (
         <div className="pointer-events-none absolute inset-0" style={{ transitionDuration: `${settings.transitionDurationSeconds}s` }}>
-          {settings.layout === "full_camera_source" ? cameraSurface : screenSurface}
+          {settings.layout === "full_camera_source" || reverseInset ? cameraSurface : screenSurface}
           {settings.layout === "picture_in_picture" && (
             cameraUsesMaster || cameraSource ? (
               <div
                 className={`absolute z-10 overflow-hidden border border-white/25 shadow-xl ${cameraShapeClass(settings.cameraShape)}`}
                 style={{ ...cameraInsetStyle(settings), transition: `all ${settings.transitionDurationSeconds}s ease-out` }}
               >
-                {cameraSurface}
+                {reverseInset ? screenSurface : cameraSurface}
               </div>
             ) : <CameraPreviewSurface settings={settings} variant="inset" />
           )}
@@ -1777,6 +1879,12 @@ const LayoutProgramPreview = forwardRef<HTMLVideoElement, LayoutProgramPreviewPr
           {activeEducationalOverlays.map((overlay) => (
             <EducationalOverlayPreview key={overlay.id} overlay={overlay} />
           ))}
+          {caption && captionText && <div style={{
+            position:"absolute", left:"5%", right:"5%", [caption.placement.startsWith("top") ? "top" : "bottom"]:"6%",
+            textAlign:caption.placement.endsWith("left") ? "left" : caption.placement.endsWith("right") ? "right" : "center",
+            fontSize:caption.style.font_size*1.6, fontFamily:caption.style.font_family, color:caption.style.primary_color,
+            textShadow:`0 1px ${caption.style.outline_width+2}px ${caption.style.outline_color}`
+          }}><span style={{background:caption.style.background === "box" ? "#000c" : undefined,padding:"0.1em 0.35em"}}>{captionText}</span></div>}
           {activeEndCard && <EndCardPreview card={activeEndCard} />}
         </div>
       )}
@@ -2108,18 +2216,18 @@ function buildSemanticSlidePreview(
   scene: SemanticRenderPlan["scenes"][number] | null,
   draftIndex?: number | null,
 ): GeneratedSlidePreview | null {
-  if (!renderPlan || !scene) return null;
+  if (!renderPlan || (!scene && draftIndex == null)) return null;
   const slide = draftIndex === undefined
-    ? renderPlan.slides.find(item => item.id === scene.slide_id)
-    : renderPlan.slides.find(item => item.reference_index != null && item.reference_index - 1 === draftIndex);
+    ? renderPlan.slides.find(item => item.id === scene?.slide_id)
+    : draftIndex == null ? undefined : renderPlan.slides[draftIndex];
   if (!slide) return null;
   return {
     enabled: true,
-    title: compactPreviewText(slide.title || scene.slide_title || "Teaching slide", 72),
-    subtitle: compactPreviewText(slide.body || scene.caption_text || scene.topic_label, 220),
+    title: compactPreviewText(slide.title || scene?.slide_title || "Teaching slide", 72),
+    subtitle: compactPreviewText(slide.body || scene?.caption_text || scene?.topic_label, 220),
     sourceName: compactPreviewText(slide.source_filename || "AI teaching slide", 70),
     imageUrl: slide.image_url,
-    bullets: (slide.bullets?.length ? slide.bullets : [scene.caption_text])
+    bullets: (slide.bullets?.length ? slide.bullets : [scene?.caption_text])
       .filter((item): item is string => Boolean(item && item.trim()))
       .map((item) => compactPreviewText(item, 150))
       .slice(0, 4),
@@ -2183,7 +2291,7 @@ function buildGeneratedSlidePreview({
     asset.kind === "course_material",
   );
   const hasGeneratedSlideCue = cue?.sources?.screen?.track === "generated_slides" || cue?.sources?.screen?.asset_id === "generated_slides";
-  const enabled = hasGeneratedSlideCue || structureAssets.length > 0;
+  const enabled = hasGeneratedSlideCue || (!!cue && structureAssets.length > 0);
   const activeSegment = segments.find((segment) => currentTime >= segment.start_time && currentTime <= segment.end_time) ?? segments[0] ?? null;
   const activeChapter = chapters.find((chapter, index) => {
     const next = chapters[index + 1];
@@ -2241,6 +2349,7 @@ function endCardsFromPlan(plan: EditPlan | null): EndCardAction[] {
 function activeEndCardAtTime(cards: EndCardAction[], currentTime: number, contentDuration: number): EndCardAction | null {
   let cursor = contentDuration;
   for (const card of cards) {
+    if (!card.enabled) continue;
     const end = cursor + card.duration_seconds;
     if (currentTime >= cursor && currentTime <= end) {
       return card;
@@ -2252,8 +2361,8 @@ function activeEndCardAtTime(cards: EndCardAction[], currentTime: number, conten
 
 function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0:00";
-  const minutes = Math.floor(seconds / 60);
-  const remainingSeconds = Math.round(seconds % 60);
+  const minutes = Math.floor(Math.round(seconds) / 60);
+  const remainingSeconds = Math.round(seconds) % 60;
   return `${minutes}:${remainingSeconds.toString().padStart(2, "0")}`;
 }
 

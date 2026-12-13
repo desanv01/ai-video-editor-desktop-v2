@@ -12,6 +12,7 @@ from typing import Any, Iterable, Optional, TYPE_CHECKING
 logger = logging.getLogger(__name__)
 
 from services.transcript_edit_decisions import (
+    build_synced_timeline_plan,
     create_transcript_cut_decision,
     list_active_transcript_cut_intervals,
 )
@@ -502,6 +503,10 @@ def apply_clean_suggestions(
         summary={**summary, "applied_total": len(applied_ids), "created_time_cut_count": len(created_time_cuts),
                  "applied_time_saved_seconds": applied_time}, suggestions=selected, applied=bool(applied_ids),
     )
+    saved_segment_overrides = dict(payload.get("automatic_clean_segment_overrides") or {})
+    saved_segment_overrides.update({item["segment_id"]: item for item in updated_segments})
+    if saved_segment_overrides:
+        payload["automatic_clean_segment_overrides"] = saved_segment_overrides
     for suggestion in payload["cleaning_suggestions"]:
         suggestion["status"] = "applied" if suggestion["id"] in applied_ids else "suggested"
     if applied_ids:
@@ -541,6 +546,58 @@ def set_clean_time_cut_active(
         plan.plan_json = payload
         _apply_effective_clean_totals(plan, _effective_clean_totals(plan, segments, timeline_words))
     return {"status": status, "decision_id": decision_id}
+
+
+def reset_automatic_clean(*, plan: "EditPlan", segments: list[Any], timeline_words: list[dict]) -> dict:
+    """Undo automatic changes while retaining manually revised decisions."""
+    payload = normalize_plan_payload(deepcopy(plan.plan_json))
+    removed = 0
+    for decision in [*payload["edit_decisions"], *payload["clean_cuts"]]:
+        if (str(decision.get("source") or "").startswith("auto_clean_") and decision.get("status") == "active"
+                and decision.get("trim_source") != "manual_trim"):
+            decision["status"] = "removed"
+            removed += 1
+    tracked = dict(payload.get("automatic_clean_segment_overrides") or {})
+    for suggestion in payload["cleaning_suggestions"]:
+        if suggestion.get("status") != "applied":
+            continue
+        if suggestion.get("apply_kind") == "segment_override" and suggestion.get("segment_id"):
+            tracked.setdefault(str(suggestion["segment_id"]), {
+                "teacher_action": suggestion.get("target_action"), "teacher_note": suggestion.get("reason"),
+            })
+        suggestion["status"] = "suggested"
+    restored = 0
+    for segment in segments:
+        saved = tracked.get(str(segment.id))
+        if saved and segment.is_teacher_modified and _enum_value(segment.teacher_action) == saved["teacher_action"] and segment.teacher_note == saved["teacher_note"]:
+            segment.teacher_action = None
+            segment.teacher_note = None
+            segment.is_teacher_modified = False
+            restored += 1
+    payload["automatic_clean_segment_overrides"] = {}
+    if isinstance(payload.get("clean_summary"), dict):
+        payload["clean_summary"].update(applied_total=0, applied_time_saved_seconds=0, applied=False)
+    plan.plan_json = payload
+    totals = _effective_clean_totals(plan, segments, timeline_words)
+    _apply_effective_clean_totals(plan, totals)
+    return {"status": "reset", "removed_automatic_cuts": removed, "restored_segments": restored,
+            "estimated_output_duration_seconds": totals["estimated_duration"]}
+
+
+def mark_manual_clean_review(plan: "EditPlan", segment_ids: set[str]) -> None:
+    """Transfer edited segment decisions from automatic cleanup to teacher review."""
+    if not isinstance(plan.plan_json, dict):
+        return
+    payload = deepcopy(plan.plan_json)
+    tracked = payload.get("automatic_clean_segment_overrides") or {}
+    for segment_id in segment_ids:
+        tracked.pop(segment_id, None)
+    if "automatic_clean_segment_overrides" in payload:
+        payload["automatic_clean_segment_overrides"] = tracked
+    for suggestion in payload.get("cleaning_suggestions") or []:
+        if str(suggestion.get("segment_id")) in segment_ids and suggestion.get("apply_kind") == "segment_override":
+            suggestion["status"] = "reviewed"
+    plan.plan_json = payload
 
 
 def _filler_suggestions(
@@ -1078,14 +1135,12 @@ def _effective_clean_totals(plan: "EditPlan", segments: list[Any], words: list[d
             silence += float(segment.pause_duration_total or 0.0)
 
     payload = normalize_plan_payload(plan.plan_json)
-    precise_silence_ranges = []
     accounted_silence_ranges = list(full_cuts)
     for decision in payload.get("clean_cuts", []):
         if decision.get("status") == "active" and decision.get("type") == "dead_air":
             start, end = float(decision["start_time"]), float(decision["end_time"])
             silence += _uncovered_seconds(start, end, accounted_silence_ranges)
             accounted_silence_ranges.append((start, end))
-            precise_silence_ranges.append((start, end))
 
     filler_indexes = set()
     for decision in payload.get("edit_decisions", []):
@@ -1101,30 +1156,21 @@ def _effective_clean_totals(plan: "EditPlan", segments: list[Any], words: list[d
             if word is None or _uncovered_seconds(float(word["start_time"]), float(word["end_time"]), full_cuts) >= .001:
                 filler_indexes.add(index)
 
-    all_cut_ranges = _saved_cut_ranges(plan, segments)
-    shorten_savings = 0.0
-    for segment in segments:
-        if _final_action(segment) == ACTION_SHORTEN:
-            start, end = float(segment.start_time), float(segment.end_time)
-            precise_silence = max(0.0, end - start - _uncovered_seconds(start, end, precise_silence_ranges))
-            pause_remaining = max(0.0, float(segment.pause_duration_total or 0.0) - precise_silence)
-            shorten_savings += min(pause_remaining, _uncovered_seconds(start, end, all_cut_ranges))
-
-    original = float(plan.original_duration or 0.0)
+    timeline = build_synced_timeline_plan(plan=plan, segments=segments)
     return {
-        "estimated_duration": max(0.0, _uncovered_seconds(0.0, original, all_cut_ranges) - shorten_savings),
+        "estimated_duration": timeline["export_plan"]["estimated_output_duration_seconds"],
         "segments_total": len(segments),
         "segments_keep": counts["keep"],
         "segments_cut": counts["cut"],
         "segments_highlight": counts["highlight"],
         "filler_words_removed": filler_count + len(filler_indexes),
-        "silence_removed_seconds": round(silence + shorten_savings, 2),
+        "silence_removed_seconds": round(silence, 2),
     }
 
 
 def _apply_effective_clean_totals(plan: "EditPlan", totals: dict) -> None:
     for key, value in totals.items():
-        setattr(plan, key, round(value, 1) if key == "estimated_duration" else value)
+        setattr(plan, key, value)
 
 
 def _profile(profile_id: str) -> CleanProfile:

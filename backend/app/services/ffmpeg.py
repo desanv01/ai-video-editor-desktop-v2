@@ -5,6 +5,7 @@ This is the core "tool" layer that MCP servers and agents call.
 
 import asyncio
 import json
+import math
 import logging
 import os
 import re
@@ -29,6 +30,11 @@ class FFmpegService:
         return f"[earlier FFmpeg output omitted]\n{message[-limit:]}"
 
     @staticmethod
+    def _check_command_size(cmd: list[str]) -> None:
+        if os.name == "nt" and len(subprocess.list2cmdline(cmd).encode("utf-16-le")) // 2 >= 32767:
+            raise ValueError("FFmpeg operation exceeds the Windows command-line limit")
+
+    @staticmethod
     async def _run_process(
         cmd: list[str],
         *,
@@ -37,25 +43,27 @@ class FFmpegService:
         cancel_check: Callable[[], None] | None = None,
         allow_failure: bool = False,
     ) -> tuple[bytes, bytes, int]:
+        FFmpegService._check_command_size(cmd)
+        if cancel_check:
+            cancel_check()
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
         communicate_task = asyncio.create_task(proc.communicate())
-
-        while not communicate_task.done():
-            await asyncio.wait({communicate_task}, timeout=0.2)
-            if communicate_task.done():
-                break
-            if cancel_check:
-                try:
+        try:
+            while not communicate_task.done():
+                await asyncio.wait({communicate_task}, timeout=0.2)
+                if cancel_check:
                     cancel_check()
-                except Exception:
-                    if proc.returncode is None:
-                        proc.kill()
-                    await communicate_task
-                    raise
-
-        stdout, stderr = await communicate_task
+            stdout, stderr = await communicate_task
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await communicate_task
+            raise
         if proc.returncode != 0 and not allow_failure:
             message = FFmpegService._stderr_message(stderr, stderr_limit)
             raise RuntimeError(f"{error_prefix}: {message}")
@@ -164,13 +172,17 @@ class FFmpegService:
             if not rate:
                 return 0.0
             try:
-                numerator, denominator = str(rate).split("/", 1)
-                denominator_value = float(denominator)
-                if denominator_value == 0:
-                    return 0.0
-                return float(numerator) / denominator_value
-            except (TypeError, ValueError):
+                numerator, _, denominator = str(rate).partition("/")
+                value = float(numerator) / float(denominator or 1)
+                return value if math.isfinite(value) and value > 0 else 0.0
+            except (TypeError, ValueError, ZeroDivisionError):
                 return 0.0
+
+        frame_count = stream_int(video_stream, "nb_frames")
+        video_duration = stream_float(video_stream, "duration")
+        average_fps = fps_value(video_stream.get("avg_frame_rate"))
+        measured_fps = frame_count / video_duration if frame_count and video_duration > 0 else 0.0
+        nominal_fps = fps_value(video_stream.get("r_frame_rate"))
 
         return {
             "duration": float(fmt.get("duration", 0)),
@@ -181,17 +193,17 @@ class FFmpegService:
             "audio_tags": audio_stream.get("tags", {}),
             "width": int(video_stream.get("width", 0)),
             "height": int(video_stream.get("height", 0)),
-            "fps": fps_value(video_stream.get("r_frame_rate")),
+            "fps": average_fps or measured_fps or nominal_fps,
             "video_codec": video_stream.get("codec_name", ""),
             "audio_codec": audio_stream.get("codec_name", ""),
             "audio_sample_rate": int(audio_stream.get("sample_rate", 0)),
             "has_video": bool(video_stream),
             "has_audio": bool(audio_stream),
-            "video_duration": stream_float(video_stream, "duration"),
+            "video_duration": video_duration,
             "audio_duration": stream_float(audio_stream, "duration"),
             "video_bit_rate": stream_int(video_stream, "bit_rate"),
             "audio_bit_rate": stream_int(audio_stream, "bit_rate"),
-            "video_frame_count": stream_int(video_stream, "nb_frames"),
+            "video_frame_count": frame_count,
         }
 
     @staticmethod
@@ -406,7 +418,7 @@ class FFmpegService:
         # ── Output ───────────────────────────────────────────────────────
         cmd.extend(["-movflags", "+faststart", "-y", output_path])
 
-        await FFmpegService._run_process(
+        await FFmpegService._run_process_with_encoder_fallback(
             cmd,
             error_prefix="Accurate trim failed",
             cancel_check=cancel_check,

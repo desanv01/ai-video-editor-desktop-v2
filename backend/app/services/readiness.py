@@ -211,6 +211,13 @@ def build_project_readiness(
         caps = system["capabilities"]
         caps["chat_api"]["provider"] = getattr(settings, "AI_CHAT_API_PROVIDER_ID", "") or "deepseek-chat"
         caps["embedding_api"]["provider"] = "openai-embeddings"
+        caps["transcription_api"].update(provider=provider, model=(
+            getattr(settings, "WHISPER_MODEL", "whisper-1") if provider == "whisper"
+            else getattr(settings, "VOXTRAL_MODEL", "voxtral-mini-latest")))
+        if "deepseek" in str(caps["chat_api"]["provider"]):
+            caps["chat_api"]["model"] = " / ".join(dict.fromkeys([
+                getattr(settings, "AGENT2_MODEL", "deepseek-flash"),
+                getattr(settings, "AGENT5_MODEL", "deepseek-v4-pro")]))
         for key, secret in (
             ("transcription_api", "MISTRAL_API_KEY" if provider == "voxtral" else "OPENAI_API_KEY"),
             ("chat_api", "OPENAI_API_KEY" if "openai" in str(getattr(settings, "AI_CHAT_API_PROVIDER_ID", "")) else "DEEPSEEK_API_KEY"),

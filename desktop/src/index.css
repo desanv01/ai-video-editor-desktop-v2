@@ -240,3 +240,11 @@ button, a, input, select, textarea, [tabindex] { scroll-margin: 8px; }
   from { opacity: 0; translate: -18px 0; }
   to { opacity: 1; translate: 0 0; }
 }
+
+/* An explicit preference can override Windows' reduced-motion setting for activity indicators only. */
+@keyframes aivora-activity { to { transform: rotate(360deg); } }
+:root[data-motion="on"] .animate-spin {
+  animation: aivora-activity 1s linear infinite !important;
+  transform-origin: center;
+}
+:root[data-motion="off"] .animate-spin { animation: none !important; }

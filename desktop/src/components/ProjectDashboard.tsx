@@ -86,6 +86,56 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
   });
 
   const dashboardVersion = useRef(0);
+  const [jobLabels, setJobLabels] = useState<Record<string, string>>({});
+  const activeIds = videos.filter(v => BUSY_VIDEO_STATUSES.has(v.status)).map(v => v.id).sort().join(",");
+  useEffect(() => {
+    if (!activeIds) return;
+    let disposed = false;
+    let pending = false;
+    let timer: number | undefined;
+    const tick = async () => {
+      if (disposed || pending || document.hidden) return;
+      window.clearTimeout(timer);
+      pending = true;
+      const version = dashboardVersion.current;
+      const current = () => !disposed && version === dashboardVersion.current;
+      try {
+        await Promise.all(activeIds.split(",").map(async id => {
+          try {
+            const s = await api.getProcessingStatus(id);
+            if (!current() || s.video_id !== id) return;
+            const render = s.render_job;
+            const exporting = !!render && ["running", "queued", "cancel_requested"].includes(render.status);
+            const cancelled = s.job?.state === "cancelled" || (render?.status === "cancelled" && s.status !== "processing" && s.status !== "transcribing");
+            const label = exporting ? (render.status === "queued" ? "Queued for export" : render.status === "cancel_requested" ? "Cancelling export" : render.phase_label || "Rendering") : s.current_step_label;
+            setJobLabels(old => ({ ...old, [id]: label }));
+            const percent = exporting ? render.progress_percent : s.progress_percent;
+            if (Number.isFinite(percent)) setVideoProgress(old => ({ ...old, [id]: percent }));
+            setVideos(old => old.map(v => v.id !== id ? v : {
+              ...v, status: exporting ? "rendering" : s.status,
+              workflow_state: cancelled ? "cancelled" : s.workflow_state,
+              updated_at: (exporting && render.updated_at) || s.updated_at || v.updated_at,
+            }));
+          } catch {
+            if (current()) setJobLabels(old => ({ ...old, [id]: "Waiting for an update" }));
+          }
+        }));
+      } finally {
+        pending = false;
+        if (!disposed && !document.hidden) timer = window.setTimeout(tick, 1800);
+      }
+    };
+    const resume = () => { if (!document.hidden) void tick(); };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("focus", resume);
+    timer = window.setTimeout(tick, 1200);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("focus", resume);
+    };
+  }, [activeIds]);
   const loadDashboard = useCallback(async () => {
     const version = ++dashboardVersion.current;
     const timer = window.setTimeout(() => {
@@ -385,6 +435,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
                       onRename={() => void renameProject(project)}
                       onDelete={() => void deleteProject(project)}
                       onRetry={() => void retryProject(project)}
+                      liveLabel={linkedVideo ? jobLabels[linkedVideo.id] : undefined}
                       progress={linkedVideo ? videoProgress[linkedVideo.id] : undefined}
                       busy={deletingProjectId === project.id || renamingProjectId === project.id || retryingProjectId === project.id}
                     />
@@ -533,6 +584,7 @@ function ProjectRow({
   onDelete,
   onRetry,
   progress,
+  liveLabel,
   busy,
 }: {
   project: Project;
@@ -542,11 +594,13 @@ function ProjectRow({
   onDelete: () => void;
   onRetry: () => void;
   progress?: number;
+  liveLabel?: string;
   busy: boolean;
 }) {
   const cancelled = video?.workflow_state === "cancelled";
   const actionLabel = cancelled ? "View cancellation" : getContinueLabel(project, video);
-  const detail = video ? `${video.original_filename} / ${cancelled ? "Cancelled" : formatVideoStatus(video.status)}` : "Workspace setup";
+  const filename = video?.original_filename.replace(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.[a-z0-9]+$/i, "Primary recording");
+  const detail = video ? `${filename} / ${cancelled ? "Cancelled" : (BUSY_VIDEO_STATUSES.has(video.status) && liveLabel) || formatVideoStatus(video.status)}` : "Workspace setup";
   const displayStatus = effectiveProjectStatus(project, video);
   const workflowState = cancelled ? "cancelled" : legacyToWorkflowState(project, video);
   const progressValue = workflowProgress(video, progress);
@@ -587,7 +641,7 @@ function ProjectRow({
       </button>
 
       <div>
-        {cancelled ? <span className="rounded border border-surface-border px-2 py-1 text-xs text-gray-300">Cancelled</span> : <ProjectStatusPill status={displayStatus} />}
+        {cancelled ? <span className="rounded border border-surface-border px-2 py-1 text-xs text-gray-300">Cancelled</span> : <ProjectStatusPill status={displayStatus} rendering={video?.status === "rendering"} />}
       </div>
 
       <div className="min-w-0 text-xs">
@@ -598,7 +652,7 @@ function ProjectRow({
       <div className="project-actions flex min-w-0 flex-wrap items-center gap-2">
         <div className="hidden text-right text-xs text-gray-500 xl:block">
           <div>Updated</div>
-          <div className="mt-1 text-gray-400">{formatRelativeDate(project.updated_at)}</div>
+          <div className="mt-1 text-gray-400">{formatRelativeDate(video?.updated_at && utcDate(video.updated_at) > utcDate(project.updated_at) ? video.updated_at : project.updated_at)}</div>
         </div>
         <button
           type="button"
@@ -656,14 +710,14 @@ function ProjectRow({
   );
 }
 
-function ProjectStatusPill({ status }: { status: ProjectStatus }) {
+function ProjectStatusPill({ status, rendering }: { status: ProjectStatus; rendering?: boolean }) {
   const meta = STATUS_META[status];
   const Icon = meta.icon;
   const spin = status === "importing" || status === "processing";
   return (
     <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-xs font-medium ${meta.className}`}>
       <Icon className={`h-3.5 w-3.5 ${spin ? "animate-spin" : ""}`} />
-      {meta.label}
+      {rendering ? "Rendering" : meta.label}
     </span>
   );
 }
@@ -747,8 +801,12 @@ function formatVideoStatus(status: Video["status"]) {
   return status.replace(/_/g, " ");
 }
 
+function utcDate(value: string) {
+  return new Date(/(Z|[+-]\d\d:?\d\d)$/i.test(value) ? value : value.replace(" ", "T") + "Z");
+}
+
 function formatRelativeDate(value: string) {
-  const date = new Date(value);
+  const date = utcDate(value);
   if (Number.isNaN(date.getTime())) return "Unknown";
 
   const diffMs = Date.now() - date.getTime();

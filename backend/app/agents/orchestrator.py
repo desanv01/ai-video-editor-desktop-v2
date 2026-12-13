@@ -302,6 +302,8 @@ async def run_processing_pipeline(video_id: str, db_session, *, checkpoints=None
                 else:
                     visual_payload["slide_cues"] = list(result_visual.get("slide_timeline") or [])
                 metadata = dict(visual_payload.get("metadata") or {})
+                if result_content.get("material_retrieval"):
+                    metadata["material_retrieval"] = result_content["material_retrieval"]
                 metadata["editorial_planning"] = {
                     "status": result_visual.get("planning_status") or "verified",
                     "warnings": list(result_visual.get("planning_warnings") or []),
@@ -309,6 +311,7 @@ async def run_processing_pipeline(video_id: str, db_session, *, checkpoints=None
                 }
                 visual_payload["metadata"] = metadata
                 visual_payload["visual_analysis"] = {
+                    **dict(visual_payload.get("visual_analysis") or {}),
                     "analysis_source": result_visual.get("analysis_source"),
                     "vision_provider": result_visual.get("vision_provider"),
                     "slide_scope": result_visual.get("slide_scope"),
@@ -319,6 +322,8 @@ async def run_processing_pipeline(video_id: str, db_session, *, checkpoints=None
                     "planning_warnings": list(result_visual.get("planning_warnings") or []),
                     "degraded_reason": result_visual.get("degraded_reason"),
                     "document_preflight": result_visual.get("document_preflight"),
+                    "document_compatibility": result_visual.get("document_compatibility"),
+                    "visual_evidence": result_visual.get("visual_evidence"),
                 }
                 visual_plan.plan_json = visual_payload
                 await db_session.flush()
@@ -327,7 +332,7 @@ async def run_processing_pipeline(video_id: str, db_session, *, checkpoints=None
                     await commit_native(db_session)
                     _store_native_plan_guard(db_session, video_id, envelope_guard)
 
-        # ── Phase 4.5: Auto-clean — apply moderate cleaning suggestions ──
+        # ── Phase 4.5: Auto-clean according to the workspace preference ──
         try:
             from services.clean_tools import apply_clean_suggestions
             from services.transcript_timeline import build_transcript_timeline
@@ -335,7 +340,12 @@ async def run_processing_pipeline(video_id: str, db_session, *, checkpoints=None
             from sqlalchemy import select
 
             if native:
-                clean_result = await _run_native_auto_clean(video_id, db_session, apply_clean_suggestions)
+                from services.workspace_preferences import preferences
+
+                cleanup = preferences()["cleanup"]
+                clean_result = None
+                if cleanup != "review":
+                    clean_result = await _run_native_auto_clean(video_id, db_session, apply_clean_suggestions, cleanup)
                 if clean_result is not None:
                     logger.info("Auto-clean saved %d decisions", clean_result.get("applied_total", 0))
             else:
@@ -610,7 +620,7 @@ async def _run_embed_transcript(video_id: str, db_session) -> dict:
         complete_step(video_id, PipelineStep.EMBEDDING_TRANSCRIPT, {"skip_reason": "Index unavailable"})
         return {"status": "skipped", "reason": str(e)}
 
-async def _run_native_auto_clean(video_id, db_session, apply_clean_suggestions):
+async def _run_native_auto_clean(video_id, db_session, apply_clean_suggestions, profile="conservative"):
     from sqlalchemy import select
     from db.models import EditPlan, Segment, Transcript
     from services.transcript_timeline import build_transcript_timeline
@@ -631,16 +641,15 @@ async def _run_native_auto_clean(video_id, db_session, apply_clean_suggestions):
             return None
         candidate_plan = deepcopy(original_plan)
         candidate_segments = deepcopy(original_segments)
-        timeline_words = build_transcript_timeline(
-            video_id=video_id, transcript=original_transcript, review_segments=candidate_segments,
-            duration_seconds=candidate_plan.original_duration,
-        )["words"] if original_transcript else None
-        clean_result = await asyncio.to_thread(
-            apply_clean_suggestions,
-            plan=candidate_plan, segments=candidate_segments,
-            timeline_words=timeline_words,
-            profile_id="conservative", suggestion_ids=None, suggestion_types=None,
-        )
+        def compute_clean():
+            timeline_words = build_transcript_timeline(
+                video_id=video_id, transcript=original_transcript, review_segments=candidate_segments,
+                duration_seconds=candidate_plan.original_duration,
+            )["words"] if original_transcript else None
+            return apply_clean_suggestions(plan=candidate_plan, segments=candidate_segments,
+                                           timeline_words=timeline_words, profile_id=profile)
+
+        clean_result = await asyncio.to_thread(compute_clean)
         # One fresh_read reserves the writer; all further checks share its transaction.
         current = await fresh_read(db_session, select(EditPlan).where(EditPlan.video_id == video_id))
         current_plan = current.scalar_one_or_none()

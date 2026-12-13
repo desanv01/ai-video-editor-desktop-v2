@@ -6,6 +6,7 @@ Updated for v2: speaker diarization, ASR provider tracking, domain terms.
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 from typing import Any, Dict, Literal, Optional, List
 from datetime import datetime
+from functools import cached_property
 from uuid import UUID
 from db.models import (
     ProjectAssetSyncRole,
@@ -584,6 +585,18 @@ class ChapterResponse(BaseModel):
     keywords: List[str] = Field(default_factory=list)
     segment_count: Optional[int] = None
     structure_reference: Optional[Dict[str, Any]] = None
+    teacher_modified: bool = False
+    source: Optional[str] = None
+
+
+class ChapterUpdate(BaseModel):
+    timestamp: float = Field(ge=0, allow_inf_nan=False)
+    label: str = Field(min_length=1, max_length=255)
+    segment_index: int = Field(default=0, ge=0)
+
+
+class ChaptersUpdateRequest(BaseModel):
+    chapters: List[ChapterUpdate]
 
 
 class TopicSegmentationSummaryResponse(BaseModel):
@@ -844,7 +857,19 @@ class EditPlanResponse(BaseModel):
     def render_plan(self) -> Dict[str, Any]:
         return self._payload().get("render_plan", {})
 
+    @computed_field
+    @property
+    def visual_analysis(self) -> Dict[str, Any]:
+        visual = self._payload().get("visual_analysis") or {}
+        return {key: visual[key] for key in ("analysis_source", "vision_provider", "planning_status",
+                                             "planning_warnings", "visual_evidence", "document_compatibility")
+                if key in visual}
+
     def _payload(self) -> Dict[str, Any]:
+        return self._normalized_payload
+
+    @cached_property
+    def _normalized_payload(self) -> Dict[str, Any]:
         from services.edit_plan_payload import normalize_plan_payload
 
         return normalize_plan_payload(getattr(self, "plan_json", None))
@@ -858,6 +883,8 @@ class WorkflowProgressUpdateRequest(BaseModel):
 
 
 class EditPlanApproveRequest(BaseModel):
+    range_start_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    range_end_seconds: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     teacher_notes: Optional[str] = None
     export_preset_id: Optional[str] = Field(default=None, max_length=80)
 

@@ -10,6 +10,7 @@ import math
 import os
 import re
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, List, Tuple
@@ -418,13 +419,12 @@ def _detect_camera_with_slides(context: VisualContext) -> bool:
 
 def _find_slide_deck_asset(context: VisualContext) -> Any | None:
     """Return the first ProjectAsset that can serve as a slide deck (PDF or PPTX)."""
-    for asset in context.assets:
-        if _asset_matches(asset, STRUCTURE_VALUES):
-            # Only consider assets that have a file_path and look like a PDF or PPTX
-            path = str(getattr(asset, "file_path", "") or "")
-            if path and (path.lower().endswith(".pdf") or path.lower().endswith(".pptx")):
-                return asset
-    return None
+    return next(iter(_slide_deck_assets(context)), None)
+
+
+def _slide_deck_assets(context: VisualContext) -> list[Any]:
+    return [asset for asset in context.assets if _asset_matches(asset, STRUCTURE_VALUES)
+            and str(getattr(asset, "file_path", "") or "").lower().endswith((".pdf", ".pptx"))]
 
 
 async def _run_slide_alignment(
@@ -448,41 +448,48 @@ async def _run_slide_alignment(
         logger.debug("Agent 4: No usable slide deck asset found for video %s", video_id)
         return None
 
-    file_path = str(getattr(slide_asset, "file_path", "") or "")
-    if not file_path or not os.path.isfile(file_path):
-        logger.warning("Agent 4: Slide deck file not found at %s", file_path)
-        return None
-
-    is_pptx = file_path.lower().endswith(".pptx")
-
-    # 2. Extract pages (PDF or PPTX) ----------------------------------------
     report_activity("Extracting lecture pages", fraction=.1)
-    output_dir = os.path.join(settings.VIDEO_STORAGE_PATH, f"slides_{video.id}")
-    os.makedirs(output_dir, exist_ok=True)
+    pages = []
+    document_formats = set()
+    manual_scope = None
+    for deck in _slide_deck_assets(context):
+        file_path = str(deck.file_path)
+        if not os.path.isfile(file_path):
+            logger.warning("Agent 4: Slide deck file not found at %s", file_path)
+            continue
+        output_dir = os.path.join(settings.VIDEO_STORAGE_PATH, f"slides_{video.id}", str(deck.id))
+        os.makedirs(output_dir, exist_ok=True)
+        is_pptx = file_path.lower().endswith(".pptx")
+        try:
+            if is_pptx:
+                from services.pptx_slides import pptx_slide_service
 
-    try:
-        if is_pptx:
-            from services.pptx_slides import pptx_slide_service
+                extracted = await pptx_slide_service.extract_pptx_pages(file_path, output_dir, dpi=300)
+            else:
+                from services.pdf_slides import pdf_slide_service
 
-            pages = await pptx_slide_service.extract_pptx_pages(file_path, output_dir, dpi=300)
-        else:
-            from services.pdf_slides import pdf_slide_service
-
-            pages = await pdf_slide_service.extract_pdf_pages(file_path, output_dir, dpi=300)
-    except Exception as exc:
-        logger.error("Agent 4: Slide extraction failed for %s: %s", file_path, exc)
-        return None
+                extracted = await pdf_slide_service.extract_pdf_pages(file_path, output_dir, dpi=300)
+        except Exception as exc:
+            logger.warning("Agent 4: Slide extraction failed for %s: %s", file_path, exc)
+            continue
+        if not extracted:
+            continue
+        document_formats.add("pptx" if is_pptx else "pdf")
+        if deck is slide_asset:
+            manual_scope = _page_scope_from_asset(deck, len(extracted))
+        pages.extend({**page, "source_asset_id": str(deck.id), "source_reference_index": index}
+                     for index, page in enumerate(extracted, start=1))
 
     if not pages:
-        logger.info("Agent 4: No pages extracted from slide deck %s", file_path)
+        logger.info("Agent 4: No pages extracted from any slide deck for %s", video_id)
         return None
 
-    ext_label = "PPTX" if is_pptx else "PDF"
+    document_format = next(iter(document_formats)) if len(document_formats) == 1 else "mixed"
     report_activity(f"Matching {len(pages)} lecture pages to speech", fraction=.4)
-    document_preflight = _document_preflight(pages, document_format=ext_label.lower())
+    document_preflight = _document_preflight(pages, document_format=document_format)
     if document_preflight["status"] != "ready":
-        logger.warning("Agent 4: %s preflight warning for %s: %s", ext_label, file_path, document_preflight)
-    logger.info("Agent 4: Extracted %d pages from %s slide deck for video %s", len(pages), ext_label, video_id)
+        logger.warning("Agent 4: document preflight warning for %s: %s", video_id, document_preflight)
+    logger.info("Agent 4: Extracted %d pages for video %s", len(pages), video_id)
 
     # 3. Load transcript segments and word timestamps ------------------------
     if snapshot_segments is None:
@@ -524,7 +531,6 @@ async def _run_slide_alignment(
 
     # ── LLM-based matching (attempted first) ────────────────────────────────
     try:
-        manual_scope = _page_scope_from_asset(slide_asset, len(pages))
         llm_result = await _llm_slide_matching(
             segments,
             pages,
@@ -542,6 +548,7 @@ async def _run_slide_alignment(
                 allowed_slide_indices=_scope_indices(resolved_scope),
             )
             chunks = _semantic_chunks(segments, timed_words=timed_words)
+            timeline = await asyncio.to_thread(_gate_document_timeline, timeline, chunks, pages)
             if resolved_scope is None:
                 resolved_scope = _infer_contiguous_scope(timeline, len(pages))
             editorial_blocks = editorial_blocks_from_slide_timeline(
@@ -573,10 +580,6 @@ async def _run_slide_alignment(
                         relevant,
                         key=lambda item: min(seg_end, item["end_time"]) - max(seg_start, item["start_time"]),
                     )["slide_index"]
-                elif timeline:
-                    # Segment has no direct timeline entries — use closest previous time point
-                    before = [item for item in timeline if item["start_time"] <= seg_start]
-                    primary_slide = before[-1]["slide_index"] if before else None
                 else:
                     primary_slide = None
 
@@ -606,7 +609,7 @@ async def _run_slide_alignment(
                 "scenes_detected": 0,
                 "scene_timestamps": [],
                 "analysis_source": llm_result.get("analysis_source", "llm_slide_timeline"),
-                "planning_status": str(llm_result.get("planning_status") or "verified"),
+                "planning_status": _document_planning_status(llm_result, editorial_blocks),
                 "planning_warnings": list(llm_result.get("planning_warnings") or []),
                 "degraded_reason": llm_result.get("degraded_reason"),
                 "batches_attempted": llm_result.get("batches_attempted", 0),
@@ -617,12 +620,14 @@ async def _run_slide_alignment(
                 "editorial_blocks": editorial_blocks,
                 "slide_scope": _scope_payload(resolved_scope, source="manual" if manual_scope else "automatic"),
                 "document_preflight": document_preflight,
+                "document_compatibility": _document_coverage(editorial_blocks, len(pages)),
                 "slide_assets": [
                     {"slide_index": index, "image_path": page.get("image_path"), "text": page.get("text", "")}
                     for index, page in enumerate(pages)
                 ],
                 "structure_reference_count": context.structure_reference_count,
                 "vision_provider": _vision_provider_id(),
+                "visual_evidence": "document_and_transcript",
             }
     except Exception:
         logger.warning("Agent 4: Could not prepare the semantic slide plan; using local matches")
@@ -630,7 +635,6 @@ async def _run_slide_alignment(
     # 4. Linear fallback — evenly distribute slides across segments
     #    Simple but guaranteed to cover all slides in order.
     #    Never regresses, never bounces, never skips pages entirely.
-    manual_scope = _page_scope_from_asset(slide_asset, len(pages))
     fallback_timeline = _token_slide_timeline(
         segments,
         pages,
@@ -642,6 +646,9 @@ async def _run_slide_alignment(
         fallback_timeline,
         chunks=_semantic_chunks(segments, timed_words=timed_words),
         allowed_slide_indices=_scope_indices(inferred_scope),
+    )
+    fallback_timeline = await asyncio.to_thread(
+        _gate_document_timeline, fallback_timeline, _semantic_chunks(segments, timed_words=timed_words), pages,
     )
     fallback_blocks = editorial_blocks_from_slide_timeline(
         fallback_timeline,
@@ -692,13 +699,70 @@ async def _run_slide_alignment(
         "editorial_blocks": fallback_blocks,
         "slide_scope": _scope_payload(inferred_scope, source="manual" if manual_scope else "automatic"),
         "document_preflight": document_preflight,
+        "document_compatibility": _document_coverage(fallback_blocks, len(pages)),
         "slide_assets": [
             {"slide_index": index, "image_path": page.get("image_path"), "text": page.get("text", "")}
             for index, page in enumerate(pages)
         ],
         "structure_reference_count": context.structure_reference_count,
         "vision_provider": _vision_provider_id(),
+        "visual_evidence": "document_and_transcript",
     }
+
+
+def _gate_document_timeline(timeline, chunks, pages):
+    """Keep speculative document selections visible to reviewers as candidates."""
+    page_terms = [_semantic_terms(page.get("text") or "") for page in pages]
+    repeated = Counter(term for terms in page_terms for term in terms)
+    if len(pages) >= 4:
+        page_terms = [{term for term in terms if repeated[term] / len(pages) < .65} for terms in page_terms]
+    revised = []
+    for cue in timeline:
+        start, end = cue["start_time"], cue["end_time"]
+        terms = _semantic_terms(" ".join(str(chunk.get("text") or "") for chunk in chunks
+                                         if chunk["start_time"] < end and chunk["end_time"] > start))
+        scores = [len(terms & page) for page in page_terms]
+        best_score = max(scores, default=0)
+        best = scores.index(best_score) if best_score >= 2 else None
+        chosen = cue.get("slide_index")
+        evidence = scores[chosen] if isinstance(chosen, int) and 0 <= chosen < len(scores) else 0
+        demonstrably_related = evidence >= 2 and evidence / max(8, min(len(terms), 32)) >= .10
+        if chosen is not None and not demonstrably_related:
+            cue = {**cue, "candidate_slide_index": chosen, "slide_index": None, "slide_relation": "uncertain",
+                   "slide_relevance": "none", "layout": "full_camera_source", "review_required": True,
+                   "planning_status": "needs_review", "reason": "The suggested page lacks supporting terms in this part of the lecture"}
+        elif chosen is None and (best is not None or (terms and cue.get("slide_relation") != "unrelated")):
+            cue = {**cue, "candidate_slide_index": cue.get("candidate_slide_index") if cue.get("candidate_slide_index") is not None else best,
+                   "review_required": True, "planning_status": "needs_review",
+                   "reason": "A document page is possible but the match needs review"}
+        active = cue.get("slide_index")
+        page = pages[active] if isinstance(active, int) and 0 <= active < len(pages) else {}
+        revised.append({**cue, "document_match_term_count": evidence,
+                        "source_asset_id": page.get("source_asset_id"),
+                        "source_reference_index": page.get("source_reference_index")})
+    return revised
+
+
+def _document_coverage(blocks, page_count):
+    related = [block for block in blocks if block.get("slide_index") is not None]
+    unmatched = [block for block in blocks if block.get("slide_index") is None and block.get("title") != "Lecturer context"]
+    use = Counter(block["slide_index"] for block in related)
+    total = sum(block["end_time"] - block["start_time"] for block in blocks)
+    matched = sum(block["end_time"] - block["start_time"] for block in related)
+    return {
+        "page_count": page_count, "matched_block_count": len(related), "unmatched_block_count": len(unmatched),
+        "matched_duration_fraction": round(matched / total, 3) if total else 0.0,
+        "matched_page_count": len(use), "repeated_page_indices": [index for index, count in use.items() if count >= 3],
+        "unmatched_blocks": [{"id": block["id"], "title": block["title"], "start_time": block["start_time"],
+                              "candidate_slide_index": block.get("candidate_slide_index"), "reason": block["reason"]}
+                             for block in unmatched],
+        "evidence_source": "document_and_transcript",
+    }
+
+
+def _document_planning_status(result, blocks):
+    status = result.get("planning_status") or "verified"
+    return "needs_review" if status == "verified" and any(block.get("review_required") for block in blocks) else status
 
 
 async def _llm_slide_matching(
@@ -1235,11 +1299,12 @@ def _semantic_chunks(
 ) -> list[dict[str, Any]]:
     """Build sentence-aware speech chunks and attach neighboring context.
 
-    Word timestamps are authoritative when available. The segment-based path is
-    retained for providers that only return coarse transcript timestamps.
+    Word timestamps guide sentence boundaries when they cover the transcript.
+    Segment text covers providers with absent or partial word timing.
     """
     words = _normalized_timed_words(timed_words or [])
-    if words:
+    segment_word_count = sum(len(str(getattr(segment, "text", "") or "").split()) for segment in segments)
+    if words and len(words) >= .5 * segment_word_count:
         chunks = _chunks_from_timed_words(
             words,
             target_seconds=target_seconds,

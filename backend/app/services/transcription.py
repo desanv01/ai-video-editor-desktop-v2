@@ -257,6 +257,23 @@ def validate_transcript(result: dict, duration: float) -> None:
                 raise TranscriptionFailure("The transcription timestamps are outside the recording.")
 
 
+def transcript_review_signals(segments: list[dict], words: list[dict], word_count: int | None) -> dict:
+    """Expose available timing and confidence signals for transcript review."""
+    low_confidence = []
+    confidence_count = 0
+    for word in words:
+        confidence = word.get("confidence", word.get("probability"))
+        if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+            continue
+        confidence_count += 1
+        if confidence < .6 and len(low_confidence) < 25:
+            low_confidence.append({"start_time": word.get("start"), "end_time": word.get("end")})
+    return {"timing_source": "provider_words" if words else "segment_estimate",
+            "timed_words": len(words), "reported_words": word_count,
+            "timed_segments": len(segments), "words_with_confidence": confidence_count,
+            "low_confidence_ranges": low_confidence}
+
+
 class ExistingAPITranscriptionProvider(TranscriptionProvider):
     """Provider adapter for the existing Voxtral/Whisper transcription pipelines."""
 

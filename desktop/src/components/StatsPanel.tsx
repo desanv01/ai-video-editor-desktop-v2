@@ -193,7 +193,7 @@ function IconStat({ icon, label, value }: { icon: React.ReactNode; label: string
 
 function formatDuration(seconds: number): string {
   if (seconds < 0) return "0:00";
-  const m = Math.floor(seconds / 60);
-  const s = Math.round(seconds % 60);
+  const m = Math.floor(Math.round(seconds) / 60);
+  const s = Math.round(seconds) % 60;
   return `${m}:${s.toString().padStart(2, "0")}`;
 }

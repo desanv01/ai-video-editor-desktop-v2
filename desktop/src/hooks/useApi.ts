@@ -54,19 +54,28 @@ export function useProcessingStatus(videoId: string | null, intervalMs = 2500, p
 export function useSegments(videoId: string | null) {
   const [segments, setSegments] = useState<Segment[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const request = useRef(0);
 
   const load = useCallback(async () => {
     if (!videoId) return;
+    const id = ++request.current;
     setLoading(true);
     try {
       const segs = await api.getSegments(videoId);
-      setSegments(segs);
+      if (request.current === id) { setSegments(segs); setLoadError(""); }
+    } catch (error) {
+      if (request.current === id) setLoadError(api.friendlyErrorMessage(error));
+      throw error;
     } finally {
-      setLoading(false);
+      if (request.current === id) setLoading(false);
     }
   }, [videoId]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    void load().catch(() => {});
+    return () => { ++request.current; };
+  }, [load]);
 
   const updateAction = useCallback(async (
     segmentId: string,
@@ -171,7 +180,7 @@ export function useSegments(videoId: string | null) {
     return updates.length;
   }, [videoId, segments, load]);
 
-  return { segments, loading, reload: load, updateAction, applySegmentOverride, acceptAllHighConfidence };
+  return { segments, loading, loadError, reload: load, updateAction, applySegmentOverride, acceptAllHighConfidence };
 }
 
 /**

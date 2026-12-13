@@ -125,7 +125,7 @@ function resourceUrl(path: string): string {
   return NATIVE_BRIDGE_ENABLED ? `bridge://engine-resource${path}` : `${BASE_URL}${path}`;
 }
 
-async function request<T>(path: string, options?: RequestInit, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+export async function request<T>(path: string, options?: RequestInit, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
   const url = `${BASE_URL}${path}`;
   const headers = new Headers(options?.headers);
   if (options?.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
@@ -1067,7 +1067,7 @@ export async function autoGenerateLayoutCues(videoId: string, profile = "balance
   return request(`/videos/${videoId}/plan/layout-cues/auto`, {
     method: "POST",
     body: JSON.stringify({ profile }),
-  });
+  }, 15 * 60_000);
 }
 
 export async function updateAnnotations(videoId: string, annotations: AnnotationActionUpdate[]): Promise<EditPlan> {
@@ -1097,16 +1097,33 @@ export async function updateEndCards(
   });
 }
 
-export async function getExportPresets(): Promise<ExportPresetCatalog> {
-  return request("/export/presets");
+let presetCatalog: Promise<ExportPresetCatalog> | null = null;
+export function getExportPresets(): Promise<ExportPresetCatalog> {
+  return presetCatalog ??= request<ExportPresetCatalog>("/export/presets", {}, 20000).catch(error => {
+    presetCatalog = null;
+    throw error;
+  });
 }
 
-export async function approvePlan(videoId: string, notes?: string, exportPresetId?: string): Promise<ApprovePlanResponse> {
+export type ExportRange = { range_start_seconds: number; range_end_seconds: number };
+export type ExportSpace = { free_bytes: number; temporary_bytes: number; output_bytes: number; reserve_bytes: number; ready: boolean };
+
+export function exportSpace(videoId: string, preset: string, duration?: number) {
+  const query = new URLSearchParams({preset_id: preset});
+  if (duration != null) query.set("duration_seconds", String(duration));
+  return request<ExportSpace>(`/storage/export/${videoId}?${query}`);
+}
+
+export function rangeDownloadUrl(videoId: string) {
+  return resourceUrl(`/storage/range/${videoId}`);
+}
+
+export async function approvePlan(videoId: string, notes?: string, exportPresetId?: string, range?: ExportRange): Promise<ApprovePlanResponse> {
   const url = `${BASE_URL}/videos/${videoId}/plan/approve`;
   const res = await fetchWithTimeout(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ teacher_notes: notes || null, export_preset_id: exportPresetId || null }),
+    body: JSON.stringify({ teacher_notes: notes || null, export_preset_id: exportPresetId || null, ...range }),
   }, APPROVAL_TIMEOUT_MS);
   if (!res.ok) {
     throw await errorFromResponse("Export could not start", res);

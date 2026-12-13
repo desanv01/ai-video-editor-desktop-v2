@@ -879,7 +879,7 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
           <p className="text-xs text-gray-500">
             {materials.length > 0
               ? `${embeddedMaterials}/${materials.length} material${materials.length === 1 ? "" : "s"} indexed in the shared library.`
-              : "You can proceed without notes, but RAG context will be limited."}
+              : "Shared library empty. Project slides still guide layout. Add shared notes only for additional reference context."}
             {isMultiSource && !importingPrimary && !nativeImportActive && !uploadedVideo ? " Add a primary timeline or mixed fallback video before processing." : ""}
           </p>
           <button
@@ -916,7 +916,7 @@ function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: Pro
   const storageOk = storage.writable && storage.enough_free_space;
   const videoInfo = [
     media?.resolution,
-    media?.fps ? `${Number(media.fps.toFixed(2))} FPS` : null,
+    media?.fps ? `${Number(media.fps.toFixed(2))} FPS average` : null,
     media?.duration_seconds ? formatDuration(media.duration_seconds) : null,
     source.file_size_bytes ? formatBytes(source.file_size_bytes) : null,
   ].filter(Boolean).join(" · ");
@@ -950,7 +950,7 @@ function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: Pro
           const state = testResult !== undefined ? (testResult ? "Connection tested" : "Connection test failed")
             : ready ? (cloud ? "Connection verified" : "Available")
             : capability.configured ? (cloud ? "Configured" : "Configured · check required") : "Unavailable";
-          const detail = [provider, capability.model, testResult !== undefined ? "Provider test this session" : cloud && capability.configured && !tested && "Connection not checked here"].filter(Boolean).join(" · ");
+          const detail = [provider === "deepseek-chat" ? "DeepSeek" : provider, capability.model === "deepseek-v4-flash" ? "deepseek-flash" : capability.model, testResult !== undefined ? "Provider test this session" : cloud && capability.configured && !tested && "Connection not checked here"].filter(Boolean).join(" · ");
           return <PreflightItem key={key} label={capability.label} state={state} detail={detail} ready={ready} />;
         })}
       </div>
@@ -1460,8 +1460,8 @@ function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
   seconds = Math.round(seconds);
   if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remainingSeconds = Math.round(seconds % 60);
+  const minutes = Math.floor(Math.round(seconds) / 60);
+  const remainingSeconds = Math.round(seconds) % 60;
   if (minutes < 60) return `${minutes}m ${remainingSeconds}s`;
   const hours = Math.floor(minutes / 60);
   const remainingMinutes = minutes % 60;

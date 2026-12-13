@@ -6,6 +6,7 @@ Pipeline: video → extract audio (ffmpeg) → transcribe (Voxtral/Whisper) → 
 Voxtral provides diarization (speaker labels) for free.
 """
 
+import asyncio
 import logging
 import math
 import os
@@ -20,7 +21,7 @@ from sqlalchemy import select
 from db.models import Video, Transcript, VideoStatus
 from services.ffmpeg import ffmpeg_service
 from services.progress import report_activity
-from services.transcription import TranscriptionFailure, transcription_service, validate_transcript
+from services.transcription import TranscriptionFailure, transcript_review_signals, transcription_service, validate_transcript
 from config import settings
 from desktop_native.agent_transactions import commit_native, fresh_read, snapshot
 
@@ -66,9 +67,9 @@ async def _run_transcription_agent(video_id: str, db: AsyncSession) -> dict:
         _discard_abandoned_attempt_audio(video.id, references)
     if native and not db.info.get("restart_analysis"):
         existing = await db.scalar(select(Transcript).where(Transcript.video_id == video.id))
-        if existing is not None and _usable_saved_transcript(existing, video.audio_path):
+        if existing is not None and await asyncio.to_thread(_usable_saved_transcript, existing, video.audio_path):
             duration = video.duration_seconds or 0
-            result = _summary(existing, duration)
+            result = await asyncio.to_thread(_summary, existing, duration)
             await commit_native(db)
             report_activity("Reused the saved transcript", fraction=1, provider=result["provider"],
                             processed_seconds=duration or None, total_seconds=duration or None,
@@ -127,7 +128,7 @@ async def _run_transcription_agent(video_id: str, db: AsyncSession) -> dict:
                         processed_seconds=audio_duration or None, total_seconds=audio_duration or None,
                         step="transcribing")
         if native:
-            validate_transcript(result, audio_duration)
+            await asyncio.to_thread(validate_transcript, result, audio_duration)
             expected_source = video.file_path
             current = await fresh_read(db, select(Video).where(Video.id == video_id))
             video = current.scalar_one_or_none()
@@ -153,7 +154,7 @@ async def _run_transcription_agent(video_id: str, db: AsyncSession) -> dict:
                         processed_seconds=audio_duration or None, total_seconds=audio_duration or None,
                         step="transcribing")
         await db.flush()
-        summary = _summary(transcript, audio_duration, route)
+        summary = await asyncio.to_thread(_summary, transcript, audio_duration, route)
         if native:
             commit_started = True
             await commit_native(db)
@@ -202,6 +203,7 @@ def _summary(transcript: Transcript, duration: float, route=None) -> dict:
         "speakers": transcript.speakers_json or [],
         "provider": transcript.asr_provider or "unknown",
         "transcription_route": route,
+        "review_signals": transcript_review_signals(transcript.segments_json or [], transcript.words_json or [], transcript.word_count),
     }
 
 

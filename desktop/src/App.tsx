@@ -28,7 +28,11 @@ type AppRoute = {
   videoId: string | null;
 };
 
-export default function App() { return window.aiveDesktop ? <ElectronSetup><BrowserEditorApp /></ElectronSetup> : <LegacyApp />; }
+export default function App() {
+  useLayoutEffect(() => {
+    document.documentElement.dataset.motion = localStorage.getItem("aivora-motion") || "system";
+  }, []);
+  return window.aiveDesktop ? <ElectronSetup><BrowserEditorApp /></ElectronSetup> : <LegacyApp />; }
 function LegacyApp() {
   const [isTauriRuntime, setIsTauriRuntime] = useState<boolean | null>(null);
   const [nativeEngineReady, setNativeEngineReady] = useState(false);

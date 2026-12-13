@@ -481,7 +481,8 @@ async def _finalize_project_primary_import_session(
         ) from exc
 
     mark_native_import_status(settings, session, "finalized")
-    background_tasks.add_task(_prewarm_primary_video_proxy, file_path)
+    if not settings.is_native_desktop:
+        background_tasks.add_task(_prewarm_primary_video_proxy, file_path)
 
     return VideoUploadResponse(
         id=video_id,
@@ -1046,7 +1047,8 @@ async def upload_project_primary_video(
     # Normalize large 4K/MOV sources while the user adds notes and reviews the
     # project. Export then reuses this proxy instead of paying for a second
     # full-length transcode at render time.
-    background_tasks.add_task(_prewarm_primary_video_proxy, file_path)
+    if not settings.is_native_desktop:
+        background_tasks.add_task(_prewarm_primary_video_proxy, file_path)
 
     return VideoUploadResponse(
         id=video_id,

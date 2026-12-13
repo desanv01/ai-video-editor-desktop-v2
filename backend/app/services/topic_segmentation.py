@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from typing import Any, Iterable
 
 
@@ -114,13 +115,15 @@ def analyze_topic_sections(
         for segment in sorted(list(segments or []), key=lambda item: item.segment_index)
         if _final_action(segment) != "cut"
     ]
-    words = list(timeline_words or [])
+    words_by_segment = defaultdict(list)
+    for word in timeline_words or []:
+        words_by_segment[word.get("segment_index")].append(word)
     references = _normalize_structure_references(structure_references)
     sections = []
     if segment_list:
-        boundaries = _detect_boundaries(segment_list, words, references)
+        boundaries = _detect_boundaries(segment_list, words_by_segment, references)
         boundaries = _enforce_project_type_duration_boundaries(segment_list, boundaries, profile)
-        sections = _build_sections(segment_list, boundaries, duration_seconds, words, references)
+        sections = _build_sections(segment_list, boundaries, duration_seconds, words_by_segment, references)
     chapters = _build_chapters(sections, existing_chapters)
 
     return {
@@ -132,6 +135,57 @@ def analyze_topic_sections(
             f"{chapter['formatted']} {chapter['label']}" for chapter in chapters
         ),
     }
+
+
+def saved_topic_sections(payload: Any) -> dict[str, Any] | None:
+    """Read current and legacy saved chapter records without regenerating them."""
+    if not isinstance(payload, dict):
+        return None
+    summary = dict(payload.get("section_summary") or {})
+    sections = list(payload.get("sections") or [])
+    chapters = []
+    for entry in payload.get("chapters") or []:
+        if not isinstance(entry, dict):
+            continue
+        timestamp = entry.get("timestamp")
+        label = entry.get("topic") or entry.get("label") or entry.get("title")
+        if type(timestamp) not in (int, float) or not 0 <= timestamp < float("inf") or not label:
+            continue
+        chapters.append({**entry, "label": str(label), "segment_index": entry.get("segment_index") or 0,
+                         "formatted": entry.get("formatted") or _format_timestamp(timestamp)})
+    if not chapters and not sections and not (summary.get("schema_version") or summary.get("chapters_teacher_modified")):
+        return None
+    if not chapters and sections and not summary.get("chapters_teacher_modified"):
+        chapters = [_chapter_from_section(section) for section in sections]
+    chapters.sort(key=lambda chapter: chapter["timestamp"])
+    return {
+        "schema_version": summary.get("schema_version") or SECTION_SCHEMA_VERSION,
+        "summary": {**_summary(sections), **summary, "sections_total": len(sections), "chapters_total": len(chapters)},
+        "sections": sections,
+        "chapters": chapters,
+        "youtube_format": "\n".join(f"{chapter['formatted']} {chapter['label']}" for chapter in chapters),
+    }
+
+
+def format_output_chapters(payload: Any, source_map: list[dict]) -> str | None:
+    """Map saved source-time chapter markers to the output montage."""
+    analysis = saved_topic_sections(payload)
+    if analysis is None:
+        return None
+    ends = [item["source_end_time"] for item in source_map]
+    markers = {}
+    for chapter in analysis["chapters"]:
+        timestamp = chapter["timestamp"]
+        index = bisect_right(ends, timestamp)
+        if index >= len(source_map):
+            continue
+        item = source_map[index]
+        offset = max(0.0, timestamp - item["source_start_time"])
+        source_duration = item["source_end_time"] - item["source_start_time"]
+        output_duration = item["output_end_time"] - item["output_start_time"]
+        output_time = item["output_start_time"] + (offset / source_duration * output_duration if source_duration else 0.0)
+        markers[_format_timestamp(output_time)] = chapter["label"]
+    return "\n".join(f"{timestamp} {label}" for timestamp, label in markers.items())
 
 
 def _build_chapters(
@@ -178,10 +232,10 @@ def _build_chapters(
 
 def _detect_boundaries(
     segments: list[Any],
-    words: list[dict[str, Any]],
+    words_by_segment: dict[int, list[dict[str, Any]]],
     references: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    start_match = _best_structure_match(segments[0], words, references)
+    start_match = _best_structure_match(segments[0], words_by_segment.get(segments[0].segment_index, []), references)
     boundaries: list[dict[str, Any]] = [
         {
             "segment_index": segments[0].segment_index,
@@ -206,6 +260,7 @@ def _detect_boundaries(
     last_boundary_time = float(segments[0].start_time or 0.0)
 
     for previous, current in zip(segments, segments[1:]):
+        words = [*words_by_segment.get(previous.segment_index, []), *words_by_segment.get(current.segment_index, [])]
         candidate = _boundary_candidate(previous, current, words, references)
         if not candidate["is_boundary"]:
             continue
@@ -375,25 +430,21 @@ def _build_sections(
     segments: list[Any],
     boundaries: list[dict[str, Any]],
     duration_seconds: float | None,
-    words: list[dict[str, Any]],
+    words_by_segment: dict[int, list[dict[str, Any]]],
     references: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    segment_by_index = {segment.segment_index: segment for segment in segments}
+    position_by_index = {segment.segment_index: position for position, segment in enumerate(segments)}
     sections: list[dict[str, Any]] = []
 
     for index, boundary in enumerate(boundaries):
-        start_segment = segment_by_index[boundary["segment_index"]]
+        first = position_by_index[boundary["segment_index"]]
         next_boundary = boundaries[index + 1] if index + 1 < len(boundaries) else None
-        end_index = next_boundary["segment_index"] if next_boundary else None
-        section_segments = [
-            segment
-            for segment in segments
-            if segment.segment_index >= start_segment.segment_index
-            and (end_index is None or segment.segment_index < end_index)
-        ]
+        last = position_by_index[next_boundary["segment_index"]] if next_boundary else len(segments)
+        section_segments = segments[first:last]
         if not section_segments:
             continue
 
+        words = [word for segment in section_segments for word in words_by_segment.get(segment.segment_index, [])]
         start_time = float(section_segments[0].start_time or 0.0)
         end_time = _section_end_time(section_segments, duration_seconds)
         keywords = _section_keywords(section_segments, words)
@@ -494,9 +545,6 @@ def _section_label(
     words: list[dict[str, Any]],
 ) -> str:
     structure_title = _usable_title(structure_match.get("title")) if structure_match else ""
-    if structure_title and not structure_match.get("repeated_title"):
-        return structure_title
-
     topic_counts: Counter[str] = Counter()
     topic_labels = {}
     for segment in section_segments:
@@ -508,7 +556,7 @@ def _section_label(
 
     if topic_counts:
         return topic_labels[topic_counts.most_common(1)[0][0]]
-    if structure_title:
+    if structure_title and not structure_match.get("repeated_title") and structure_match.get("title_overlap", 0) >= 2:
         return structure_title
     if keywords:
         section_indexes = {segment.segment_index for segment in section_segments}
@@ -741,10 +789,11 @@ def _best_structure_match(
     best_score = 0.0
     for reference in references:
         for item in reference["items"]:
-            index_score = _structure_index_score(slide_index, item.get("index"))
             overlap_score = _structure_overlap_score(segment_tokens, item["tokens"])
-            score = max(index_score, overlap_score)
-            if index_score and overlap_score:
+            if len(segment_tokens & item["tokens"]) < 2:
+                continue
+            score = overlap_score
+            if _structure_index_score(slide_index, item.get("index")):
                 score = min(1.0, score + 0.12)
             if score > best_score:
                 best_score = score
@@ -761,6 +810,7 @@ def _best_structure_match(
         "index": best.get("index"),
         "title": best.get("title"),
         "repeated_title": best.get("repeated_title", False),
+        "title_overlap": len(segment_tokens & _content_tokens(best.get("title"))),
         "confidence": round(min(0.98, best_score), 3),
     }
 
@@ -823,7 +873,9 @@ def _usable_title(value: Any) -> str:
     repetition = re.fullmatch(r"(.+?)(?:\s+\1)+", title, flags=re.IGNORECASE)
     if repetition:
         title = repetition.group(1)
-    if not re.search(r"[^\W\d_]", title) or len(title.split()) > 12 or title.endswith(("...", "…")):
+    tokens = title.casefold().split()
+    if (not re.search(r"[^\W\d_]", title) or len(tokens) > 12 or title.endswith(("...", "…"))
+            or tokens[-1] in {"and", "or", "the", "of", "to", "for", "with"}):
         return ""
     return _clean_label(title)
 

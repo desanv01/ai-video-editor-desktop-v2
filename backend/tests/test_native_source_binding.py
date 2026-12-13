@@ -98,12 +98,31 @@ class SourceBindingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cmd[cmd.index('-ss') + 1], '4.000')
                 self.assertIn('[0:v]', cmd[cmd.index('-filter_complex') + 1])
                 self.assertIn('-an', cmd)
-        audio = native._build_bounded_audio_command(source_video_path='master-proxy.mp4',
-                                                   output_path='audio.m4a', scenes=plan['scenes'], audio_bitrate='192k')
-        self.assertEqual(audio[audio.index('-i') + 1], 'master-proxy.mp4')
-        self.assertEqual(audio[audio.index('-ss') + 1], '6.000')
-        self.assertNotIn('selected-camera.mp4', audio)
-        self.assertEqual(audio[audio.index('-map') + 1], '[a]')
+
+    async def test_master_audio_is_decoded_once_and_joins_exact_samples(self):
+        import struct
+        with tempfile.TemporaryDirectory() as work:
+            commands = []
+            async def capture(args, **kwargs):
+                commands.append(args)
+                if len(commands) == 1:
+                    self.assertEqual(args[args.index('-i') + 1], 'master.mp4')
+                    self.assertEqual(args[args.index('-map') + 1], '0:a:0')
+                    Path(args[-1]).write_bytes(b''.join(struct.pack('<I', i) for i in range(48000)))
+                else:
+                    pcm = Path(args[args.index('-i')+1]).read_bytes()
+                    self.assertEqual(len(pcm), 4800*4*2)
+                    self.assertEqual(struct.unpack_from('<I', pcm)[0], 4800)
+                    self.assertEqual(struct.unpack_from('<I', pcm, 4800*4)[0], 24000)
+                return False
+            with patch.object(native, '_run_ffmpeg_with_progress', capture), patch.object(
+                    native.FFmpegService, 'get_video_metadata', AsyncMock(return_value={'has_audio':True})):
+                await native._assemble_cleaned_audio(source_video_path='master.mp4',
+                    output_path='test.m4a', work_dir=work,
+                    scenes=[dict(source_start_time=t,duration_seconds=.1) for t in (.1,.5)],
+                    audio_bitrate='192k', progress_callback=None, cancel_check=None)
+            self.assertEqual(len(commands), 2)
+            self.assertFalse(list(Path(work).glob('*.pcm')))
 
     def test_clamp_and_millisecond_rounding(self):
         video, context, plan = fixture(8, -2)
@@ -126,7 +145,8 @@ class SourceBindingTests(unittest.IsolatedAsyncioTestCase):
         disabled = renderer._native_semantic_source_bindings(video, plan, context)['scene']
         self.assertFalse(disabled['camera']['enabled'])
         cmd = scene_command({**plan['scenes'][0], 'native_sources': disabled})
-        self.assertNotIn('[0:v]', cmd[cmd.index('-filter_complex') + 1])
+        self.assertEqual(cmd[cmd.index('-i') + 1], 'slide.png')
+        self.assertNotIn('master-proxy.mp4', cmd)
         self.assertNotIn('selected-camera.mp4', cmd)
 
     async def test_camera_proxy_lineage_and_primary_audio_survive_handoff(self):
@@ -143,13 +163,11 @@ class SourceBindingTests(unittest.IsolatedAsyncioTestCase):
              tempfile.TemporaryDirectory() as work:
             await native.render_semantic_plan_with_ffmpeg(render_plan=plan, source_video_path=video.file_path,
                 scene_source_bindings=bindings, output_path='out.mp4', work_dir=work)
-        self.assertEqual([call.kwargs['source_video_path'] for call in proxy.await_args_list],
-                         ['master.mp4', 'selected-camera.mp4'])
+        proxy.assert_not_awaited()
         args = sequence.await_args.kwargs
-        self.assertEqual(args['source_video_path'], 'master-proxy.mp4')
+        self.assertEqual(args['source_video_path'], 'master.mp4')
         camera = args['scenes'][0]['native_sources']['camera']
-        self.assertEqual(camera['file_path'], 'camera-proxy.mp4')
-        self.assertEqual(camera['original_file_path'], 'selected-camera.mp4')
+        self.assertEqual(camera['file_path'], 'selected-camera.mp4')
         self.assertEqual(camera['asset_id'], 'camera-asset')
         self.assertEqual(camera['sync_offset_seconds'], 2)
         self.assertEqual(plan, original)
@@ -158,18 +176,24 @@ class SourceBindingTests(unittest.IsolatedAsyncioTestCase):
         video, context, plan = fixture()
         binding = renderer._native_semantic_source_bindings(video, plan, context)['scene']
         scene = {**plan['scenes'][0], 'native_sources': binding}
-        run = AsyncMock()
+        async def create_scene(args, **kwargs):
+            Path(args[-1]).write_bytes(bytes(2048))
+            return False
+        run = AsyncMock(side_effect=create_scene)
+        sound = AsyncMock()
         process = AsyncMock()
         with tempfile.TemporaryDirectory() as work, \
              patch.object(native, '_run_ffmpeg_with_progress', run), \
+             patch.object(native, '_assemble_cleaned_audio', sound), \
+             patch.object(native.FFmpegService, 'get_video_metadata', AsyncMock(return_value={'has_video': True, 'video_frame_count': 90})), \
              patch.object(native.FFmpegService, '_run_process', process):
             kwargs = dict(source_video_path='master-proxy.mp4', output_path='out.mp4', work_dir=work,
                           scenes=[scene], slide_paths=['slide.png'], output_width=640, output_height=360,
                           fps=30, video_bitrate='4M', audio_bitrate='192k', total_duration=3,
                           progress_callback=None, cancel_check=None)
             await native._render_bounded_scene_sequence(**kwargs)
-            self.assertEqual(run.await_args_list[1].args[0][run.await_args_list[1].args[0].index('-i') + 1],
-                             'master-proxy.mp4')
+            self.assertEqual(sound.await_args.kwargs['source_video_path'], 'master-proxy.mp4')
+            self.assertEqual(sound.await_args.kwargs['scenes'][0]['source_start_time'], 6)
             mux = process.await_args_list[-1].args[0]
             self.assertEqual([mux[i + 1] for i, part in enumerate(mux) if part == '-map'], ['0:v:0', '1:a:0'])
             self.assertFalse((Path(work) / 'bounded_scenes').exists())

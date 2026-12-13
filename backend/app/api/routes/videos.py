@@ -8,17 +8,20 @@ import shutil
 import logging
 import json
 import asyncio
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from time import perf_counter
 from typing import List, Literal
 from urllib.parse import quote
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, BackgroundTasks, Request
 from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update as sql_update
-from sqlalchemy.orm import selectinload
+from sqlalchemy import select
+from sqlalchemy.orm import load_only, selectinload
 
 from api.file_response import DisconnectAwareFileResponse
 from db.database import get_db
@@ -34,7 +37,7 @@ from models.schemas import (
     SegmentResponse, SegmentUpdateRequest, BulkSegmentUpdateRequest,
     EditDecisionSyncResponse,
     CleanAnalyzeResponse, CleanApplyRequest, CleanApplyResponse, CleanTimeCutUpdateRequest,
-    TopicSegmentationResponse,
+    ChaptersUpdateRequest, TopicSegmentationResponse,
     TranscriptCutDecisionRequest, TranscriptCutDecisionResponse, TranscriptCutTrimUpdateRequest,
     TranscriptCutWordRestoreRequest,
     TranscriptTimelineResponse,
@@ -76,7 +79,10 @@ from services.transcript_edit_decisions import (
     restore_word_from_transcript_cut,
     update_transcript_cut_trim,
 )
-from services.clean_tools import analyze_clean_suggestions, apply_clean_suggestions, set_clean_time_cut_active
+from services.clean_tools import (
+    analyze_clean_suggestions, apply_clean_suggestions, mark_manual_clean_review,
+    reset_automatic_clean, set_clean_time_cut_active,
+)
 from services.edit_plan_payload import (
     normalize_plan_payload,
     update_annotations,
@@ -111,7 +117,7 @@ from services.export_artifacts import (
     write_text_artifact,
 )
 from services.export_presets import get_export_preset, list_grouped_export_presets
-from services.topic_segmentation import analyze_topic_sections
+from services.topic_segmentation import analyze_topic_sections, saved_topic_sections
 from services.progress import get_progress as get_pipeline_progress
 from services.render_jobs import (
     create_render_job_with_status,
@@ -141,6 +147,50 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 UPLOAD_COPY_BUFFER_BYTES = 8 * 1024 * 1024
 _PROCESSING_START_LOCK = asyncio.Lock()
+_timeline_cache = OrderedDict()
+_timeline_locks = WeakValueDictionary()
+_chapter_locks = WeakValueDictionary()
+_timeline_segment_fields = ("id", "segment_index", "start_time", "end_time", "duration", "text", "speaker")
+_timeline_transcript_head = selectinload(Video.transcript).load_only(Transcript.id)
+
+
+async def _transcript_timeline_for_video(video: Video, db: AsyncSession) -> dict | None:
+    transcript = video.transcript
+    if transcript is None:
+        return None
+    started = perf_counter()
+    cache_id = (db.bind, video.id)
+    segment_fields = _timeline_segment_fields
+    segments = sorted(video.segments, key=lambda segment: (segment.start_time, segment.segment_index))
+    # Native audio uses an immutable path per transcription attempt. Teacher-only
+    # actions do not affect the transcript's words or segment references.
+    revision = (transcript.id, video.audio_path, video.duration_seconds,
+                tuple(tuple(getattr(segment, field) for field in segment_fields) for segment in segments))
+    lock = _timeline_locks.get(cache_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _timeline_locks[cache_id] = lock
+    async with lock:
+        cached = _timeline_cache.get(cache_id) if settings.is_native_desktop else None
+        if cached and cached[0] == revision:
+            _timeline_cache.move_to_end(cache_id)
+            logger.debug("Transcript timeline cache hit for %s in %.3fs", video.id, perf_counter() - started)
+            return cached[1]
+        loaded = await db.scalar(select(Transcript).where(Transcript.id == transcript.id))
+        if loaded is None:
+            return None
+        timeline = await asyncio.to_thread(
+            build_transcript_timeline,
+            video_id=video.id, transcript=loaded, review_segments=segments,
+            duration_seconds=video.duration_seconds,
+        )
+        if settings.is_native_desktop:
+            _timeline_cache[cache_id] = (revision, timeline)
+            _timeline_cache.move_to_end(cache_id)
+            while len(_timeline_cache) > 4:
+                _timeline_cache.popitem(last=False)
+        logger.info("Built transcript timeline for %s in %.3fs", video.id, perf_counter() - started)
+        return timeline
 
 
 # ═══════════════════════════════════════════
@@ -360,7 +410,7 @@ async def _start_video_processing(
 ):
     """Start the processing pipeline after video/material uploads are complete."""
     video_result = await db.execute(
-        select(Video).options(selectinload(Video.edit_plan)).where(Video.id == video_id)
+        select(Video).options(selectinload(Video.edit_plan).load_only(EditPlan.id)).where(Video.id == video_id)
     )
     video = video_result.scalar_one_or_none()
     if not video:
@@ -620,26 +670,37 @@ async def get_video_readiness(video_id: str, request: Request, db: AsyncSession 
 #  TRANSCRIPT TIMELINE ENDPOINTS
 # ═══════════════════════════════════════════
 
+@router.get("/videos/{video_id}/transcript/metadata", tags=["Transcript"])
+async def get_transcript_metadata(video_id: str, db: AsyncSession = Depends(get_db)):
+    """Check transcript availability without reading the full text or timing JSON."""
+    row = (await db.execute(
+        select(Transcript.id, Transcript.word_count, Transcript.language, Transcript.asr_provider)
+        .select_from(Video).outerjoin(Transcript, Transcript.video_id == Video.id).where(Video.id == video_id)
+    )).one_or_none()
+    if row is None:
+        raise HTTPException(404, "Video not found")
+    return {"available": row.id is not None, "word_count": row.word_count, "language": row.language,
+            "asr_provider": row.asr_provider}
+
+
 @router.get("/videos/{video_id}/transcript/timeline", response_model=TranscriptTimelineResponse, tags=["Transcript"])
 async def get_transcript_timeline(video_id: str, db: AsyncSession = Depends(get_db)):
     """Get word-level transcript timing mapped to the existing review segments."""
     result = await db.execute(
         select(Video)
-        .options(selectinload(Video.transcript), selectinload(Video.segments))
+        .options(_timeline_transcript_head, selectinload(Video.segments).load_only(
+            *(getattr(Segment, field) for field in _timeline_segment_fields)
+        ))
         .where(Video.id == video_id)
     )
     video = result.scalar_one_or_none()
     if not video:
         raise HTTPException(404, "Video not found")
-    if not video.transcript:
+    timeline = await _transcript_timeline_for_video(video, db)
+    if timeline is None:
         raise HTTPException(404, "Transcript not found")
-
-    return build_transcript_timeline(
-        video_id=video.id,
-        transcript=video.transcript,
-        review_segments=video.segments,
-        duration_seconds=video.duration_seconds,
-    )
+    content = await asyncio.to_thread(lambda: TranscriptTimelineResponse.model_validate(timeline).model_dump_json())
+    return Response(content=content, media_type="application/json")
 
 
 @router.get(
@@ -667,25 +728,19 @@ async def create_transcript_cut(
     db: AsyncSession = Depends(get_db),
 ):
     """Create a cut decision from selected transcript words."""
+    plan = await _lock_edit_plan(db, video_id)
     result = await db.execute(
         select(Video)
-        .options(selectinload(Video.transcript), selectinload(Video.segments), selectinload(Video.edit_plan))
+        .options(_timeline_transcript_head, selectinload(Video.segments), selectinload(Video.edit_plan))
         .where(Video.id == video_id)
     )
     video = result.scalar_one_or_none()
     if not video:
         raise HTTPException(404, "Video not found")
-    if not video.transcript:
+    timeline = await _transcript_timeline_for_video(video, db)
+    if timeline is None:
         raise HTTPException(404, "Transcript not found")
 
-    timeline = build_transcript_timeline(
-        video_id=video.id,
-        transcript=video.transcript,
-        review_segments=video.segments,
-        duration_seconds=video.duration_seconds,
-    )
-
-    plan = video.edit_plan
     if not plan:
         plan = EditPlan(
             id=uuid.uuid4(),
@@ -712,6 +767,7 @@ async def create_transcript_cut(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    await _invalidate_edited_timeline(db, video_id, plan, segments=list(video.segments))
     await db.commit()
     return decision
 
@@ -726,16 +782,14 @@ async def delete_transcript_cut(
     db: AsyncSession = Depends(get_db),
 ):
     """Remove a manual transcript cut decision."""
-    result = await db.execute(
-        select(EditPlan).where(EditPlan.video_id == video_id)
-    )
-    plan = result.scalar_one_or_none()
+    plan = await _lock_edit_plan(db, video_id)
     if not plan:
         raise HTTPException(404, "Edit plan not found")
 
     if not remove_transcript_cut_decision(plan=plan, decision_id=decision_id):
         raise HTTPException(404, "Transcript cut decision not found")
 
+    await _invalidate_edited_timeline(db, video_id, plan)
     await db.commit()
     return {"status": "removed", "decision_id": decision_id}
 
@@ -760,21 +814,19 @@ async def update_clean_time_cut_status(
         raise HTTPException(404, "Edit plan not found")
 
     video = (await db.execute(
-        select(Video).where(Video.id == video_id).options(selectinload(Video.transcript), selectinload(Video.segments))
+        select(Video).where(Video.id == video_id).options(_timeline_transcript_head, selectinload(Video.segments))
     )).scalar_one()
-    words = []
-    if video.transcript:
-        words = build_transcript_timeline(
-            video_id=video.id, transcript=video.transcript, review_segments=video.segments,
-            duration_seconds=video.duration_seconds,
-        )["words"]
+    timeline = await _transcript_timeline_for_video(video, db)
+    words = timeline["words"] if timeline else []
     try:
-        status = set_clean_time_cut_active(
+        status = await asyncio.to_thread(
+            set_clean_time_cut_active,
             plan=plan, segments=video.segments, timeline_words=words,
             decision_id=decision_id, active=request.active,
         )
     except KeyError as exc:
         raise HTTPException(404, "Clean time cut not found") from exc
+    await _invalidate_edited_timeline(db, video_id, plan, segments=list(video.segments), recalculate=False)
     await db.commit()
     return status
 
@@ -791,10 +843,7 @@ async def update_transcript_cut_trim_settings(
     db: AsyncSession = Depends(get_db),
 ):
     """Adjust exact trim timing and pre/post-roll tolerance for a transcript cut."""
-    result = await db.execute(
-        select(EditPlan).where(EditPlan.video_id == video_id)
-    )
-    plan = result.scalar_one_or_none()
+    plan = await _lock_edit_plan(db, video_id)
     if not plan:
         raise HTTPException(404, "Edit plan not found")
 
@@ -814,6 +863,7 @@ async def update_transcript_cut_trim_settings(
             raise HTTPException(404, message) from exc
         raise HTTPException(400, message) from exc
 
+    await _invalidate_edited_timeline(db, video_id, plan)
     await db.commit()
     return decision
 
@@ -830,29 +880,24 @@ async def restore_transcript_cut_word(
     db: AsyncSession = Depends(get_db),
 ):
     """Restore a single word from a cut decision and split the remaining cut range."""
+    plan = await _lock_edit_plan(db, video_id)
     result = await db.execute(
         select(Video)
-        .options(selectinload(Video.transcript), selectinload(Video.segments), selectinload(Video.edit_plan))
+        .options(_timeline_transcript_head, selectinload(Video.segments), selectinload(Video.edit_plan))
         .where(Video.id == video_id)
     )
     video = result.scalar_one_or_none()
     if not video:
         raise HTTPException(404, "Video not found")
-    if not video.transcript:
+    timeline = await _transcript_timeline_for_video(video, db)
+    if timeline is None:
         raise HTTPException(404, "Transcript not found")
-    if not video.edit_plan:
+    if not plan:
         raise HTTPException(404, "Edit plan not found")
-
-    timeline = build_transcript_timeline(
-        video_id=video.id,
-        transcript=video.transcript,
-        review_segments=video.segments,
-        duration_seconds=video.duration_seconds,
-    )
 
     try:
         decisions = restore_word_from_transcript_cut(
-            plan=video.edit_plan,
+            plan=plan,
             timeline_words=timeline["words"],
             decision_id=decision_id,
             word_index=request.word_index,
@@ -864,6 +909,7 @@ async def restore_transcript_cut_word(
             raise HTTPException(404, message) from exc
         raise HTTPException(400, message) from exc
 
+    await _invalidate_edited_timeline(db, video_id, plan, segments=list(video.segments))
     await db.commit()
     return decisions
 
@@ -884,7 +930,8 @@ async def get_edit_decision_sync(video_id: str, db: AsyncSession = Depends(get_d
     if not video:
         raise HTTPException(404, "Video not found")
 
-    return build_synced_timeline_plan(
+    return await asyncio.to_thread(
+        build_synced_timeline_plan,
         plan=video.edit_plan,
         segments=video.segments,
         duration_seconds=video.duration_seconds,
@@ -908,25 +955,19 @@ async def analyze_clean_tools(
     """Preview Clean step suggestions for filler removal, repetition, dead air, and bad takes."""
     result = await db.execute(
         select(Video)
-        .options(selectinload(Video.transcript), selectinload(Video.segments), selectinload(Video.edit_plan))
+        .options(_timeline_transcript_head, selectinload(Video.segments), selectinload(Video.edit_plan))
         .where(Video.id == video_id)
     )
     video = result.scalar_one_or_none()
     if not video:
         raise HTTPException(404, "Video not found")
 
-    timeline_words = []
-    if video.transcript:
-        timeline = build_transcript_timeline(
-            video_id=video.id,
-            transcript=video.transcript,
-            review_segments=video.segments,
-            duration_seconds=video.duration_seconds,
-        )
-        timeline_words = timeline["words"]
+    timeline = await _transcript_timeline_for_video(video, db)
+    timeline_words = timeline["words"] if timeline else []
 
     try:
-        return analyze_clean_suggestions(
+        return await asyncio.to_thread(
+            analyze_clean_suggestions,
             segments=video.segments,
             timeline_words=timeline_words,
             plan=video.edit_plan,
@@ -947,26 +988,19 @@ async def apply_clean_tools(
     db: AsyncSession = Depends(get_db),
 ):
     """Apply auto-clean suggestions as reviewable edit decisions."""
+    plan = await _lock_edit_plan(db, video_id)
     result = await db.execute(
         select(Video)
-        .options(selectinload(Video.transcript), selectinload(Video.segments), selectinload(Video.edit_plan))
+        .options(_timeline_transcript_head, selectinload(Video.segments), selectinload(Video.edit_plan))
         .where(Video.id == video_id)
     )
     video = result.scalar_one_or_none()
     if not video:
         raise HTTPException(404, "Video not found")
 
-    timeline_words = []
-    if video.transcript:
-        timeline = build_transcript_timeline(
-            video_id=video.id,
-            transcript=video.transcript,
-            review_segments=video.segments,
-            duration_seconds=video.duration_seconds,
-        )
-        timeline_words = timeline["words"]
+    timeline = await _transcript_timeline_for_video(video, db)
+    timeline_words = timeline["words"] if timeline else []
 
-    plan = video.edit_plan
     if not plan:
         plan = EditPlan(
             id=uuid.uuid4(),
@@ -983,7 +1017,8 @@ async def apply_clean_tools(
         await db.flush()
 
     try:
-        applied = apply_clean_suggestions(
+        applied = await asyncio.to_thread(
+            apply_clean_suggestions,
             plan=plan,
             segments=video.segments,
             timeline_words=timeline_words,
@@ -994,8 +1029,29 @@ async def apply_clean_tools(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    if applied["applied_total"]:
+        await _invalidate_edited_timeline(db, video_id, plan, recalculate=False)
     await db.commit()
     return applied
+
+
+@router.delete("/videos/{video_id}/clean/automatic", tags=["Clean"])
+async def undo_automatic_clean(video_id: str, db: AsyncSession = Depends(get_db)):
+    """Undo saved automatic cleanup while keeping manual edits."""
+    plan = await _lock_edit_plan(db, video_id)
+    if plan is None:
+        raise HTTPException(404, "Edit plan not found")
+    video = await db.scalar(select(Video).where(Video.id == video_id).options(
+        _timeline_transcript_head, selectinload(Video.segments),
+    ))
+    if video is None:
+        raise HTTPException(404, "Video not found")
+    timeline = await _transcript_timeline_for_video(video, db)
+    result = await asyncio.to_thread(reset_automatic_clean, plan=plan, segments=list(video.segments),
+                                     timeline_words=timeline["words"] if timeline else [])
+    await _invalidate_edited_timeline(db, video_id, plan, recalculate=False)
+    await db.commit()
+    return result
 
 
 @router.get("/videos/{video_id}/segments", response_model=List[SegmentResponse], tags=["Review"])
@@ -1026,6 +1082,7 @@ async def bulk_update_segments(
 
     if not updates:
         return {"status": "updated", "segments_updated": 0}
+    plan = await _lock_edit_plan(db, video_id)
     result = await db.execute(
         select(Segment).where(Segment.video_id == video_id, Segment.id.in_({item[0] for item in updates}))
     )
@@ -1038,8 +1095,10 @@ async def bulk_update_segments(
             changed |= _set_segment_override(segment, teacher_action, teacher_note, True)
             updated += 1
 
-    if changed:
-        await _reset_segment_approval(db, video_id)
+    if plan and updated:
+        mark_manual_clean_review(plan, {str(segment_id) for segment_id, _, _ in updates if segment_id in segments})
+        if changed:
+            await _invalidate_edited_timeline(db, video_id, plan)
     await db.commit()
     return {"status": "updated", "segments_updated": updated}
 
@@ -1052,14 +1111,18 @@ async def update_segment(
     db: AsyncSession = Depends(get_db),
 ):
     """Teacher overrides a segment's action."""
+    plan = await _lock_edit_plan(db, video_id)
     result = await db.execute(select(Segment).where(Segment.id == segment_id, Segment.video_id == video_id))
     segment = result.scalar_one_or_none()
     if segment is None:
         raise HTTPException(404, "Segment not found")
 
     modified = update.is_teacher_modified if update.is_teacher_modified is not None else update.teacher_action is not None
-    if _set_segment_override(segment, update.teacher_action, update.teacher_note, modified):
-        await _reset_segment_approval(db, video_id)
+    changed = _set_segment_override(segment, update.teacher_action, update.teacher_note, modified)
+    if plan:
+        mark_manual_clean_review(plan, {str(segment.id)})
+        if changed:
+            await _invalidate_edited_timeline(db, video_id, plan)
     await db.commit()
     return {"status": "updated", "segment_id": str(segment_id)}
 
@@ -1072,10 +1135,22 @@ def _set_segment_override(segment: Segment, action: SegmentAction | None, note: 
     return previous != (action, note, modified)
 
 
-async def _reset_segment_approval(db: AsyncSession, video_id: uuid.UUID) -> None:
-    await db.execute(
-        sql_update(EditPlan).where(EditPlan.video_id == video_id).values(is_approved=False, approved_at=None)
-    )
+async def _invalidate_edited_timeline(db, video_id, plan, *, segments=None, recalculate=True):
+    if recalculate:
+        if segments is None:
+            segments = list((await db.scalars(select(Segment).where(Segment.video_id == video_id))).all())
+        timeline = await asyncio.to_thread(build_synced_timeline_plan, plan=plan, segments=segments)
+        plan.estimated_duration = timeline["export_plan"]["estimated_output_duration_seconds"]
+    if isinstance(plan.plan_json, dict):
+        payload = dict(plan.plan_json)
+        payload.pop("render_plan", None)
+        metadata = dict(payload.get("metadata") or {})
+        for key in ("render_plan_hash", "render_plan_scene_count", "render_plan_schema_version"):
+            metadata.pop(key, None)
+        payload["metadata"] = metadata
+        plan.plan_json = payload
+    plan.is_approved = False
+    plan.approved_at = None
 
 
 # ═══════════════════════════════════════════
@@ -1091,7 +1166,8 @@ async def get_edit_plan(video_id: str, db: AsyncSession = Depends(get_db)):
     plan = result.scalar_one_or_none()
     if not plan:
         raise HTTPException(404, "Edit plan not found")
-    return plan
+    content = await asyncio.to_thread(lambda: EditPlanResponse.model_validate(plan).model_dump_json())
+    return Response(content=content, media_type="application/json")
 
 
 @router.put("/videos/{video_id}/plan/workflow-progress", response_model=EditPlanResponse, tags=["Edit Plan"])
@@ -1134,29 +1210,24 @@ async def update_workflow_progress(
 async def get_semantic_render_plan(video_id: str, db: AsyncSession = Depends(get_db)):
     """Return the shared preview/export render plan for a reviewed lecture."""
     video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db)
-    return build_semantic_render_plan(
+    content = await asyncio.to_thread(lambda: json.dumps(build_semantic_render_plan(
         video=video,
         plan=plan,
         segments=segments,
         transcript=transcript,
         assets=assets,
-    )
+    ), allow_nan=False, ensure_ascii=False, separators=(",", ":")))
+    return Response(content=content, media_type="application/json")
 
 
 @router.post("/videos/{video_id}/render-plan/regenerate", tags=["Edit Plan"])
 async def regenerate_semantic_render_plan(video_id: str, db: AsyncSession = Depends(get_db)):
     """Regenerate and persist the semantic render plan after teacher changes."""
-    video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db)
-    original_plan_id = plan.id
-    original_revision = plan.updated_at
-    original_payload = deepcopy(plan.plan_json)
-    render_plan = build_semantic_render_plan(
-        video=video,
-        plan=plan,
-        segments=segments,
-        transcript=transcript,
-        assets=assets,
-    )
+    _, render_plan = await _refresh_semantic_plan(video_id, db)
+    return render_plan
+
+
+async def _lock_edit_plan(db: AsyncSession, video_id: str) -> EditPlan | None:
     statement = select(EditPlan).where(EditPlan.video_id == video_id)
     if settings.is_native_desktop:
         from desktop_native.agent_transactions import fresh_read
@@ -1164,13 +1235,52 @@ async def regenerate_semantic_render_plan(video_id: str, db: AsyncSession = Depe
         result = await fresh_read(db, statement)
     else:
         result = await db.execute(statement.with_for_update().execution_options(populate_existing=True))
-    current = result.scalar_one_or_none()
-    if (current is None or current.id != original_plan_id or current.updated_at != original_revision
-            or current.plan_json != original_payload):
+    return result.scalar_one_or_none()
+
+
+async def _refresh_semantic_plan(video_id: str, db: AsyncSession, transform=None):
+    """Compute from the current review snapshot and persist only if it is still current."""
+    from types import SimpleNamespace
+
+    video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db)
+    original_revision = (plan.id, plan.updated_at)
+    original_inputs = _semantic_input_revision(video, segments, transcript, assets)
+
+    def compute():
+        payload = deepcopy(plan.plan_json)
+        if transform is not None:
+            payload = transform(payload)
+        render_plan = build_semantic_render_plan(
+            video=video, plan=SimpleNamespace(plan_json=payload, original_duration=plan.original_duration),
+            segments=segments, transcript=transcript, assets=assets,
+        )
+        return with_semantic_render_plan(payload, render_plan), render_plan
+
+    started = perf_counter()
+    payload, render_plan = await asyncio.to_thread(compute)
+    current = await _lock_edit_plan(db, video_id)
+    if current is None or (current.id, current.updated_at) != original_revision:
         raise HTTPException(409, "The edit plan changed during regeneration. Reload the plan and try again.")
-    current.plan_json = with_semantic_render_plan(current.plan_json, render_plan)
+    current_video, _, current_segments, current_transcript, current_assets = await _load_render_plan_context(
+        video_id, db, existing_plan=current, revision_only=True,
+    )
+    if _semantic_input_revision(current_video, current_segments, current_transcript, current_assets) != original_inputs:
+        raise HTTPException(409, "Review or source data changed during regeneration. Reload the plan and try again.")
+    current.plan_json = payload
+    current.estimated_duration = render_plan["timeline"]["duration_seconds"]
+    if transform is not None:
+        current.is_approved = False
+        current.approved_at = None
     await db.commit()
-    return render_plan
+    await db.refresh(current)
+    logger.info("Refreshed semantic render plan for %s in %.3fs", video_id, perf_counter() - started)
+    return current, render_plan
+
+
+def _semantic_input_revision(video, segments, transcript, assets):
+    return (video.file_path, video.audio_path, video.duration_seconds, video.project_id,
+            tuple((row.id, row.updated_at) for row in segments),
+            transcript.id if transcript else None, tuple((row.id, row.updated_at) for row in assets))
 
 
 @router.get("/videos/{video_id}/render-plan/slides/{slide_id}", tags=["Edit Plan"])
@@ -1252,30 +1362,9 @@ async def update_plan_layout_cues(
     db: AsyncSession = Depends(get_db),
 ):
     """Persist studio layout cues for preview, timeline composition, and export."""
-    result = await db.execute(
-        select(EditPlan).where(EditPlan.video_id == video_id)
-    )
-    plan = result.scalar_one_or_none()
-    if not plan:
-        raise HTTPException(404, "Edit plan not found")
-
-    plan.plan_json = update_layout_cues(
-        plan.plan_json,
-        request.layout_cues,
-        source=request.source or "teacher_layout_override",
-    )
-    await db.flush()
-    video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db)
-    render_plan = build_semantic_render_plan(
-        video=video,
-        plan=plan,
-        segments=segments,
-        transcript=transcript,
-        assets=assets,
-    )
-    plan.plan_json = with_semantic_render_plan(plan.plan_json, render_plan)
-    await db.commit()
-    await db.refresh(plan)
+    plan, _ = await _refresh_semantic_plan(video_id, db, lambda payload: update_layout_cues(
+        payload, request.layout_cues, source=request.source or "teacher_layout_override",
+    ))
     return plan
 
 
@@ -1286,28 +1375,9 @@ async def update_plan_slide_cues(
     db: AsyncSession = Depends(get_db),
 ):
     """Persist teacher-corrected slide timing without changing layout or export settings."""
-    result = await db.execute(select(EditPlan).where(EditPlan.video_id == video_id))
-    plan = result.scalar_one_or_none()
-    if not plan:
-        raise HTTPException(404, "Edit plan not found")
-
-    plan.plan_json = update_slide_cues(
-        plan.plan_json,
-        request.slide_cues,
-        source=request.source or "teacher_slide_override",
-    )
-    await db.flush()
-    video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db)
-    render_plan = build_semantic_render_plan(
-        video=video,
-        plan=plan,
-        segments=segments,
-        transcript=transcript,
-        assets=assets,
-    )
-    plan.plan_json = with_semantic_render_plan(plan.plan_json, render_plan)
-    await db.commit()
-    await db.refresh(plan)
+    plan, _ = await _refresh_semantic_plan(video_id, db, lambda payload: update_slide_cues(
+        payload, request.slide_cues, source=request.source or "teacher_slide_override",
+    ))
     return plan
 
 
@@ -1318,28 +1388,9 @@ async def update_plan_editorial_blocks(
     db: AsyncSession = Depends(get_db),
 ):
     """Persist combined slide and layout decisions, then refresh preview/export parity."""
-    result = await db.execute(select(EditPlan).where(EditPlan.video_id == video_id))
-    plan = result.scalar_one_or_none()
-    if not plan:
-        raise HTTPException(404, "Edit plan not found")
-
-    plan.plan_json = update_editorial_blocks(
-        plan.plan_json,
-        request.editorial_blocks,
-        source=request.source or "teacher_editorial_override",
-    )
-    await db.flush()
-    video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db)
-    render_plan = build_semantic_render_plan(
-        video=video,
-        plan=plan,
-        segments=segments,
-        transcript=transcript,
-        assets=assets,
-    )
-    plan.plan_json = with_semantic_render_plan(plan.plan_json, render_plan)
-    await db.commit()
-    await db.refresh(plan)
+    plan, _ = await _refresh_semantic_plan(video_id, db, lambda payload: update_editorial_blocks(
+        payload, request.editorial_blocks, source=request.source or "teacher_editorial_override",
+    ))
     return plan
 
 
@@ -1368,12 +1419,18 @@ async def auto_generate_plan_layout_cues(
     blocks = list(visual_result.get("editorial_blocks") or [])
     if not blocks:
         raise HTTPException(422, "The AI could not produce a semantic editorial plan for this video")
-    plan.plan_json = update_editorial_blocks(
-        plan.plan_json,
+    plan, _ = await _refresh_semantic_plan(video_id, db, lambda payload: _update_agent_editorial_payload(
+        payload, blocks, visual_result,
+    ))
+    return plan
+
+
+def _update_agent_editorial_payload(plan_payload, blocks, visual_result):
+    payload = update_editorial_blocks(
+        plan_payload,
         blocks,
         source="agent4_editorial_plan",
     )
-    payload = normalize_plan_payload(plan.plan_json)
     metadata = dict(payload.get("metadata") or {})
     metadata["editorial_planning"] = {
         "status": visual_result.get("planning_status") or "verified",
@@ -1393,21 +1450,10 @@ async def auto_generate_plan_layout_cues(
         "planning_warnings": list(visual_result.get("planning_warnings") or []),
         "degraded_reason": visual_result.get("degraded_reason"),
         "document_preflight": visual_result.get("document_preflight"),
+        "document_compatibility": visual_result.get("document_compatibility"),
+        "visual_evidence": visual_result.get("visual_evidence"),
     }
-    plan.plan_json = payload
-    await db.flush()
-    video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db)
-    render_plan = build_semantic_render_plan(
-        video=video,
-        plan=plan,
-        segments=segments,
-        transcript=transcript,
-        assets=assets,
-    )
-    plan.plan_json = with_semantic_render_plan(plan.plan_json, render_plan)
-    await db.commit()
-    await db.refresh(plan)
-    return plan
+    return payload
 
 
 @router.put("/videos/{video_id}/plan/annotations", response_model=EditPlanResponse, tags=["Edit Plan"])
@@ -1516,13 +1562,25 @@ async def approve_edit_plan(
         }
 
     video, plan, segments, transcript, assets = await _load_render_plan_context(video_id, db, existing_plan=plan)
-    render_plan = build_semantic_render_plan(
-        video=video,
-        plan=plan,
-        segments=segments,
-        transcript=transcript,
-        assets=assets,
+    render_plan = await asyncio.to_thread(
+        build_semantic_render_plan, video=video, plan=plan, segments=segments,
+        transcript=transcript, assets=assets,
     )
+    begin = request.range_start_seconds
+    end = request.range_end_seconds
+    override = None
+    if begin is not None or end is not None:
+        duration = float(render_plan.get("timeline", {}).get("duration_seconds") or 0)
+        if (begin is None or end is None or end - begin < 0.1 or end > duration + 0.001
+                or selected_preset.get("container") != "mp4"):
+            raise HTTPException(422, "Choose a valid range in the edited timeline and an MP4 preset.")
+        override = {**selected_preset, "range_start_seconds": begin,
+                    "range_end_seconds": min(duration, end)}
+    if settings.is_native_desktop:
+        from api.routes.storage import budget
+        estimate = budget(end - begin if override else video.duration_seconds, selected_preset, source_seconds=video.duration_seconds)
+        if not estimate["ready"]:
+            raise HTTPException(409, "Insufficient free space for this export. Shorten the range or free disk space.")
 
     plan.is_approved = True
     plan.approved_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1541,7 +1599,7 @@ async def approve_edit_plan(
     await db.commit()
 
     if render_job_created:
-        background_tasks.add_task(_render_video_bg, video_id, render_job["job_id"])
+        background_tasks.add_task(_render_video_bg, video_id, render_job["job_id"], override)
 
     return {
         "status": "approved" if render_job_created else "already_rendering",
@@ -1580,6 +1638,7 @@ async def _load_render_plan_context(
     db: AsyncSession,
     *,
     existing_plan: EditPlan | None = None,
+    revision_only: bool = False,
 ) -> tuple[Video, EditPlan, list[Segment], Transcript | None, list[ProjectAsset]]:
     video = await db.get(Video, video_id)
     if not video:
@@ -1592,22 +1651,28 @@ async def _load_render_plan_context(
     if not plan:
         raise HTTPException(404, "Edit plan not found")
 
-    segment_result = await db.execute(
-        select(Segment).where(Segment.video_id == video_id).order_by(Segment.start_time)
-    )
+    segment_statement = select(Segment).where(Segment.video_id == video_id).order_by(Segment.start_time, Segment.id)
+    if revision_only:
+        segment_statement = segment_statement.options(load_only(Segment.id, Segment.updated_at))
+    segment_result = await db.execute(segment_statement)
     segments = list(segment_result.scalars().all())
     if not segments:
         raise HTTPException(404, "No transcript segments found for render plan")
 
-    transcript_result = await db.execute(select(Transcript).where(Transcript.video_id == video_id))
+    transcript_statement = select(Transcript).where(Transcript.video_id == video_id)
+    if revision_only:
+        transcript_statement = transcript_statement.options(load_only(Transcript.id))
+    transcript_result = await db.execute(transcript_statement)
     transcript = transcript_result.scalar_one_or_none()
 
     assets: list[ProjectAsset] = []
     if video.project_id:
-        asset_result = await db.execute(
-            select(ProjectAsset).where(ProjectAsset.project_id == video.project_id)
-            .order_by(ProjectAsset.created_at, ProjectAsset.id)
+        asset_statement = select(ProjectAsset).where(ProjectAsset.project_id == video.project_id).order_by(
+            ProjectAsset.created_at, ProjectAsset.id,
         )
+        if revision_only:
+            asset_statement = asset_statement.options(load_only(ProjectAsset.id, ProjectAsset.updated_at))
+        asset_result = await db.execute(asset_statement)
         assets = list(asset_result.scalars().all())
 
     return video, plan, segments, transcript, assets
@@ -1634,66 +1699,92 @@ async def revalidate_plan(
 
 @router.get("/videos/{video_id}/chapters", response_model=TopicSegmentationResponse, tags=["Edit Plan"])
 async def get_chapters(video_id: str, db: AsyncSession = Depends(get_db)):
-    """
-    Get auto-generated chapter and section markers for the video.
+    """Return saved chapter markers, generating only for projects without them."""
+    statement = select(EditPlan).where(EditPlan.video_id == video_id)
+    plan = await db.scalar(statement)
+    analysis = saved_topic_sections(plan.plan_json) if plan else None
+    if analysis is None:
+        lock_key = (db.bind, video_id)
+        lock = _chapter_locks.get(lock_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _chapter_locks[lock_key] = lock
+        await db.rollback()
+        async with lock:
+            plan = await db.scalar(statement)
+            analysis = saved_topic_sections(plan.plan_json) if plan else None
+            if analysis is None:
+                started = perf_counter()
+                video = await _load_video_for_chapter_analysis(video_id, db)
+                if not video.segments:
+                    raise HTTPException(404, "No segments found")
+                revision = (plan.id, plan.updated_at) if plan else None
+                analysis = await _chapter_analysis_for_video(video, db)
+                if revision is not None:
+                    current = await _lock_edit_plan(db, video_id)
+                    if current and (current.id, current.updated_at) == revision:
+                        current.plan_json = await asyncio.to_thread(update_sections_payload, current.plan_json, analysis)
+                        await db.commit()
+                    elif current:
+                        analysis = saved_topic_sections(current.plan_json) or analysis
+                logger.info("Generated chapters for %s in %.3fs", video_id, perf_counter() - started)
+    return _chapters_response(video_id, analysis)
 
-    Chapters are generated from transcript content shifts, topic transitions,
-    pauses, slide changes, and uploaded slide/PDF title cues.
-    Format compatible with YouTube chapter markers.
-    """
-    result = await db.execute(
-        select(Video)
-        .options(
-            selectinload(Video.transcript),
-            selectinload(Video.segments),
-            selectinload(Video.edit_plan),
-            selectinload(Video.project).selectinload(Project.assets),
-        )
-        .where(Video.id == video_id)
-    )
-    video = result.scalar_one_or_none()
 
-    if not video:
-        raise HTTPException(404, "Video not found")
-    if not video.segments:
-        raise HTTPException(404, "No segments found")
+@router.put("/videos/{video_id}/chapters", response_model=TopicSegmentationResponse, tags=["Edit Plan"])
+async def update_chapters(video_id: str, request: ChaptersUpdateRequest, db: AsyncSession = Depends(get_db)):
+    """Persist the teacher's ordered chapter list without replacing teaching blocks."""
+    plan = await _lock_edit_plan(db, video_id)
+    if plan is None:
+        raise HTTPException(404, "Edit plan not found")
+    payload = dict(plan.plan_json) if isinstance(plan.plan_json, dict) else normalize_plan_payload(plan.plan_json)
+    timestamps = set()
+    chapters = []
+    for chapter in request.chapters:
+        if not chapter.label.strip() or chapter.timestamp in timestamps:
+            raise HTTPException(422, "Chapter labels must be nonempty and timestamps must be unique")
+        if plan.original_duration and chapter.timestamp >= plan.original_duration:
+            raise HTTPException(422, "Chapter timestamps must be within the video")
+        timestamps.add(chapter.timestamp)
+        chapters.append({**chapter.model_dump(), "label": chapter.label.strip(), "teacher_modified": True,
+                         "source": "teacher_chapter_override"})
+    payload["chapters"] = chapters
+    payload["section_summary"] = {**(payload.get("section_summary") or {}), "chapters_teacher_modified": True}
+    plan.plan_json = payload
+    analysis = saved_topic_sections(payload)
+    await db.commit()
+    return _chapters_response(video_id, analysis)
 
-    timeline_words = []
-    if video.transcript:
-        timeline = build_transcript_timeline(
-            video_id=video.id,
-            transcript=video.transcript,
-            review_segments=video.segments,
-            duration_seconds=video.duration_seconds,
-        )
-        timeline_words = timeline["words"]
 
-    analysis = analyze_topic_sections(
-        segments=video.segments,
-        timeline_words=timeline_words,
-        duration_seconds=video.duration_seconds,
-        structure_references=build_structure_references_from_assets(
-            video.project.assets if video.project else []
-        ),
-        project_type=video.project.project_type if video.project else None,
-        existing_chapters=normalize_plan_payload(video.edit_plan.plan_json)["chapters"] if video.edit_plan else [],
-    )
-    if video.edit_plan:
-        video.edit_plan.plan_json = update_sections_payload(video.edit_plan.plan_json, analysis)
-        await db.commit()
+@router.post("/videos/{video_id}/chapters/regenerate", response_model=TopicSegmentationResponse, tags=["Edit Plan"])
+async def regenerate_chapters(video_id: str, db: AsyncSession = Depends(get_db)):
+    """Refresh automatic chapter suggestions while keeping teacher-authored markers."""
+    video = await _load_video_for_chapter_analysis(video_id, db)
+    if not video.edit_plan:
+        raise HTTPException(404, "Edit plan not found")
+    revision = video.edit_plan.id, video.edit_plan.updated_at
+    segment_revision = tuple((segment.id, segment.updated_at) for segment in video.segments)
+    analysis = await _chapter_analysis_for_video(video, db, regenerate=True)
+    plan = await _lock_edit_plan(db, video_id)
+    current_segments = tuple((await db.execute(select(Segment.id, Segment.updated_at).where(
+        Segment.video_id == video_id,
+    ).order_by(Segment.start_time))).all())
+    if plan is None or (plan.id, plan.updated_at) != revision or current_segments != segment_revision:
+        raise HTTPException(409, "The project changed during chapter regeneration. Reload and try again.")
+    plan.plan_json = await asyncio.to_thread(update_sections_payload, plan.plan_json, analysis)
+    await db.commit()
+    return _chapters_response(video_id, analysis)
 
-    return {
-        "video_id": video_id,
-        "chapters_count": len(analysis["chapters"]),
-        **analysis,
-    }
+
+def _chapters_response(video_id: str, analysis: dict) -> dict:
+    return {"video_id": video_id, "chapters_count": len(analysis["chapters"]), **analysis}
 
 
 @router.post("/videos/{video_id}/section-clips/export", tags=["Export"])
 async def export_section_clips(video_id: str, db: AsyncSession = Depends(get_db)):
     """Export one MP4 clip per generated lecture section or subtopic."""
     video = await _load_video_for_chapter_analysis(video_id, db)
-    analysis = await _chapter_analysis_for_video(video)
+    analysis = await _chapter_analysis_for_video(video, db)
     chapters = analysis.get("chapters") or []
     if not chapters:
         raise HTTPException(400, "No chapter markers are available for section clip export")
@@ -1782,7 +1873,7 @@ async def _load_video_for_chapter_analysis(video_id: str, db: AsyncSession) -> V
     result = await db.execute(
         select(Video)
         .options(
-            selectinload(Video.transcript),
+            _timeline_transcript_head,
             selectinload(Video.segments),
             selectinload(Video.edit_plan),
             selectinload(Video.project).selectinload(Project.assets),
@@ -1795,28 +1886,23 @@ async def _load_video_for_chapter_analysis(video_id: str, db: AsyncSession) -> V
     return video
 
 
-async def _chapter_analysis_for_video(video: Video) -> dict:
-    timeline_words = []
-    if video.transcript:
-        timeline = build_transcript_timeline(
-            video_id=video.id,
-            transcript=video.transcript,
-            review_segments=video.segments,
-            duration_seconds=video.duration_seconds,
-        )
-        timeline_words = timeline["words"]
-
-    analysis = analyze_topic_sections(
-        segments=video.segments,
-        timeline_words=timeline_words,
-        duration_seconds=video.duration_seconds,
-        structure_references=build_structure_references_from_assets(
-            video.project.assets if video.project else []
-        ),
-        project_type=video.project.project_type if video.project else None,
-        existing_chapters=normalize_plan_payload(video.edit_plan.plan_json)["chapters"] if video.edit_plan else [],
-    )
-    return analysis
+async def _chapter_analysis_for_video(video: Video, db: AsyncSession, *, regenerate: bool = False) -> dict:
+    payload = video.edit_plan.plan_json if video.edit_plan else None
+    analysis = saved_topic_sections(payload)
+    if analysis is not None and not regenerate:
+        return analysis
+    timeline = await _transcript_timeline_for_video(video, db)
+    segments, duration = list(video.segments), video.duration_seconds
+    assets = list(video.project.assets) if video.project else []
+    project_type = video.project.project_type if video.project else None
+    return await asyncio.to_thread(lambda: analyze_topic_sections(
+        segments=segments,
+        timeline_words=timeline["words"] if timeline else [],
+        duration_seconds=duration,
+        structure_references=build_structure_references_from_assets(assets),
+        project_type=project_type,
+        existing_chapters=analysis["chapters"] if analysis else [],
+    ))
 
 
 def _section_clip_specs(chapters: list[dict], duration_seconds: float) -> list[dict]:
@@ -2144,7 +2230,7 @@ async def download_original_transcript(
     result = await db.execute(select(Transcript).where(Transcript.video_id == video_id))
     transcript = result.scalar_one_or_none()
     try:
-        content = format_transcript_export(video, transcript, format)
+        content = await asyncio.to_thread(format_transcript_export, video, transcript, format)
     except TranscriptExportUnavailable as error:
         raise HTTPException(404, str(error)) from error
     filename = transcript_download_filename(video, format)
@@ -2835,7 +2921,50 @@ async def _process_video_bg(video_id: str):
                 logger.error("Failed to update video status after crash")
 
 
-async def _render_video_bg(video_id: str, render_job_id: str | None = None):
+_render_lane = asyncio.Lock()
+_second_render_lane = asyncio.Lock()
+
+
+async def _render_video_bg(video_id: str, render_job_id: str | None = None,
+                           preset_override: dict | None = None):
+    """Keep the backend responsive while another export owns the encoder."""
+    from services.render_jobs import cancel_render_job, get_render_job
+    from db.database import async_session
+
+    async def cancelled():
+        job = get_render_job(render_job_id) if render_job_id else None
+        if not job or not job.get("cancel_requested"):
+            return False
+        cancel_render_job(render_job_id, video_id, "Cancelled before rendering started")
+        async with async_session() as session:
+            video = await session.get(Video, video_id)
+            if video and video.status == VideoStatus.RENDERING:
+                video.status = VideoStatus.AWAITING_REVIEW
+                video.error_message = None
+                await session.commit()
+        return True
+
+    from services.workspace_preferences import preferences
+    parallel = settings.is_native_desktop and preferences()["simultaneous_exports"] == 2
+    lane = _second_render_lane if parallel and _render_lane.locked() else _render_lane
+    waiter = asyncio.create_task(lane.acquire())
+    try:
+        while not waiter.done():
+            await asyncio.wait({waiter}, timeout=.3)
+            if await cancelled():
+                return
+        await waiter
+        if not await cancelled():
+            await _render_worker(video_id, render_job_id, preset_override)
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+        if not waiter.cancelled() and waiter.exception() is None and waiter.result():
+            lane.release()
+
+
+async def _render_worker(video_id: str, render_job_id: str | None, preset_override: dict | None):
     """
     Background task: render final video after teacher approval.
 
@@ -2852,6 +2981,8 @@ async def _render_video_bg(video_id: str, render_job_id: str | None = None):
 
     async with async_session() as db:
         try:
+            if preset_override:
+                db.info["selected_preset_override"] = preset_override
             result = await run_render_pipeline(video_id, db, render_job_id=render_job_id)
             await db.commit()
 

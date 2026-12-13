@@ -51,6 +51,8 @@ interface Props {
   onPreferencesSaved?: (settings: AppSettings, resetTours: boolean) => void;
 }
 
+import { ActivityPreference, WorkspaceStorage } from "./WorkspaceStorage";
+
 type SettingsTabId = "ai" | "providers" | "export" | "appearance" | "models" | "tours";
 type CapabilityDrafts = Record<AIProviderKind, AICapabilitySettings>;
 type LocalPathDrafts = Record<AIProviderKind, string>;
@@ -1294,6 +1296,8 @@ function AppearanceTab({
         ]}
         onChange={(value) => onDesktopSettingsChange({ ...desktopSettings, appearance_theme: value })}
       />
+      <ActivityPreference />
+      <WorkspaceStorage />
       <SectionHeader title="Density" icon={Gauge} />
       <SegmentedControl
         value={desktopSettings.interface_density ?? "comfortable"}
