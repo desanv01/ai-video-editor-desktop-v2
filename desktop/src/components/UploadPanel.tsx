@@ -656,8 +656,12 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
     e.target.value = "";
     if (materials.some(m => m.filename.toLowerCase() === file.name.toLowerCase()) &&
         !window.confirm("A reference with this name already exists in the shared library. Add another copy?")) return;
-    ++materialMutationVersion.current;
-    await imports.uploadMaterial(file).catch(() => {});
+    const revision = ++materialMutationVersion.current;
+    const saved = await imports.uploadMaterial(file).catch(() => null);
+    if (saved && materialScopeRef.current && materialMutationVersion.current === revision) {
+      setMaterials(previous => [...previous.filter(item => item.id !== saved.id),
+        { id: saved.id, filename: file.name, chunk_count: saved.chunk_count }]);
+    }
   };
 
   const handleStructureAssetUpload = async (
@@ -710,8 +714,11 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
     if (materialUploading || submitting.current) return;
     const material = materials.find(item => item.id === id);
     if (!material || !window.confirm(`Remove “${material.filename}” from the shared library for all projects?`)) return;
-    ++materialMutationVersion.current;
-    await imports.deleteMaterial(id).catch(() => {});
+    const revision = ++materialMutationVersion.current;
+    const removed = await imports.deleteMaterial(id).then(() => true, () => false);
+    if (removed && materialScopeRef.current && materialMutationVersion.current === revision) {
+      setMaterials(previous => previous.filter(item => item.id !== id));
+    }
   };
 
   const matchesSource = (check: ProjectReadiness) => check.project_id === projectId &&
@@ -820,7 +827,7 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
         <CourseMaterialsPanel
           materials={materials}
           mutation={library.mutation}
-          busy={starting || materialUploading || materialRefreshing}
+          busy={starting || materialUploading}
           materialRefreshing={materialRefreshing}
           feedback={materialFeedback}
           indexingUnconfirmed={materialIndexingUnconfirmed}
