@@ -1352,6 +1352,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
         )
 
         # ── Cleanup temp clips ──
+        _record_full_export(plan, video.processed_video_path)
         video.status = VideoStatus.COMPLETED
         video.error_message = None
         await db.flush()
@@ -2397,6 +2398,7 @@ async def _render_audio_only_export(
         else:
             evaluation_artifacts = {"artifact_manifest": artifact_records(artifact_paths)}
 
+        _record_full_export(plan, video.processed_video_path)
         video.status = VideoStatus.COMPLETED
         if db is not None:
             await db.flush()
@@ -3756,6 +3758,20 @@ def _generate_chapter_file(render_ranges: List[dict]) -> str:
 # ═══════════════════════════════════════════
 #  EDIT PLAN EXPORT
 # ═══════════════════════════════════════════
+
+def _record_full_export(plan, output_path):
+    """Commit the workflow badge alongside the verified full output, never a range sample."""
+    if plan is None or not plan.is_approved or not output_path or not os.path.isfile(output_path):
+        return
+    payload = dict(plan.plan_json or {})
+    metadata = dict(payload.get("metadata") or {})
+    progress = dict(metadata.get("workflow_progress") or {})
+    steps = list(progress.get("completed_steps") or [])
+    if "export" not in steps:
+        progress["completed_steps"] = [*steps, "export"]
+        metadata["workflow_progress"] = progress
+        plan.plan_json = {**payload, "metadata": metadata}
+
 
 def _export_plan_json(
     video: Video,

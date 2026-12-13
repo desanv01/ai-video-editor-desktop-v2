@@ -27,11 +27,22 @@ async def check_cloud_connection(settings, family: str, model: str | None) -> di
     key, base = settings_fields[family]
     configured = bool(key)
 
-    def result(code: str, message: str, *, contacted: bool = True) -> dict:
+    def result(code: str, message: str, *, contacted: bool = True, details: dict | None = None) -> dict:
         return {
             "status": code, "configured": configured, "usable": code == "available",
-            "network_tested": contacted, "message": message, "details": {},
+            "network_tested": contacted, "message": message, "details": details or {},
         }
+
+    def invalid_deepseek_response(*, incomplete: bool) -> dict:
+        return result(
+            "unexpected_response",
+            "DeepSeek returned an incomplete JSON response." if incomplete
+            else "DeepSeek returned an invalid JSON response.",
+            details={
+                "response_kind": "incomplete_json" if incomplete else "invalid_json",
+                "retryable": True,
+            },
+        )
 
     if not configured:
         return result("not_configured", "Save a provider key, then test the connection.", contacted=False)
@@ -51,8 +62,17 @@ async def check_cloud_connection(settings, family: str, model: str | None) -> di
                 }
                 if family == "deepseek":
                     body.update({
-                        "messages": [{"role": "user", "content": 'Return only this JSON object: {"ok": true}'}],
-                        "max_tokens": 64,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    'Respond with a single JSON object containing the boolean field "ok". '
+                                    'Example: {"ok": true}. Omit Markdown and explanations.'
+                                ),
+                            },
+                            {"role": "user", "content": 'Confirm this connection by setting "ok" to true in JSON.'},
+                        ],
+                        "max_tokens": 256,
                         "response_format": {"type": "json_object"},
                         "thinking": {"type": "disabled"},
                     })
@@ -77,17 +97,21 @@ async def check_cloud_connection(settings, family: str, model: str | None) -> di
     except ValueError:
         entries = None
     if not isinstance(entries, list) or (chat and not entries):
+        if family == "deepseek":
+            return invalid_deepseek_response(incomplete=isinstance(entries, list))
         return result("unexpected_response", "The provider returned an unexpected response.")
     if family == "deepseek":
         first = entries[0] if isinstance(entries[0], dict) else {}
         message = first.get("message")
         content = message.get("content") if isinstance(message, dict) else None
+        if first.get("finish_reason") == "length" or content is None or content == "":
+            return invalid_deepseek_response(incomplete=True)
         try:
             confirmation = json.loads(content)
         except (TypeError, ValueError, RecursionError):
             confirmation = None
         if first.get("finish_reason") != "stop" or not isinstance(confirmation, dict) or confirmation.get("ok") is not True:
-            return result("unexpected_response", "DeepSeek returned an incomplete or invalid JSON response.")
+            return invalid_deepseek_response(incomplete=False)
     if not chat and model and not any(
         isinstance(item, dict) and (item.get("id") == model or model in (item.get("aliases") or []))
         for item in entries

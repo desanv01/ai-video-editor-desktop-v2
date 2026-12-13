@@ -73,7 +73,7 @@ async def main():
   async def probe_response(request):
    assert request.url.host=='api.deepseek.com' and request.headers['Authorization']=='Bearer '+OTHER
    body=json.loads(request.content)
-   assert request.url.path=='/chat/completions' and body['messages']==[{'role':'user','content':'Return only this JSON object: {"ok": true}'}]
+   assert request.url.path=='/chat/completions' and body['messages'][-1]['role']=='user' and 'json' in str(body['messages']).lower() and body['max_tokens'] >= 128
    assert body['response_format']=={'type':'json_object'} and body['thinking']=={'type':'disabled'}
    probe_calls.append(request.url.path)
    return httpx.Response(200,json={'choices':[{'finish_reason':'stop','message':{'content':json.dumps({'ok':True})}}]})

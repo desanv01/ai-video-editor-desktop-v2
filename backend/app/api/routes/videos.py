@@ -1127,10 +1127,17 @@ async def bulk_update_segments(
             changed |= _set_segment_override(segment, teacher_action, teacher_note, True)
             updated += 1
 
+    if request.complete_clean and (not plan or updated != len(updates)):
+        raise HTTPException(409, "The review changed. Reload the segments before accepting them.")
     if plan and updated:
         mark_manual_clean_review(plan, {str(segment_id) for segment_id, _, _ in updates if segment_id in segments})
         if changed:
             await _invalidate_edited_timeline(db, video_id, plan)
+        if request.complete_clean:
+            # Commit review progress and the accepted decisions together, even if the editor closes.
+            payload = normalize_plan_payload(plan.plan_json)
+            _complete_review_step(payload, "clean")
+            plan.plan_json = payload
     await db.commit()
     return {"status": "updated", "segments_updated": updated}
 
@@ -1233,20 +1240,25 @@ async def update_workflow_progress(
         if not (video and video.status == VideoStatus.COMPLETED and plan.is_approved
                 and video.processed_video_path and os.path.isfile(video.processed_video_path)):
             raise HTTPException(409, "Generate a full export before completing Export.")
+    _complete_review_step(payload, request.completed_step)
+    plan.plan_json = payload
+    await db.commit()
+    await db.refresh(plan)
+    return plan
+
+
+def _complete_review_step(payload: dict, step: str) -> None:
+    metadata = dict(payload.get("metadata") or {})
     progress = dict(metadata.get("workflow_progress")) if isinstance(metadata.get("workflow_progress"), dict) else {}
     step_order = ("transcribe", "clean", "sections", "layout", "polish", "export")
     saved_steps = progress.get("completed_steps")
     completed_steps = {
         step for step in saved_steps if isinstance(step, str) and step in step_order
     } if isinstance(saved_steps, list) else set()
-    completed_steps.add(request.completed_step)
+    completed_steps.add(step)
     progress["completed_steps"] = [step for step in step_order if step in completed_steps]
     metadata["workflow_progress"] = progress
     payload["metadata"] = metadata
-    plan.plan_json = payload
-    await db.commit()
-    await db.refresh(plan)
-    return plan
 
 
 def _remove_workflow_step(metadata: dict, step: str) -> None:

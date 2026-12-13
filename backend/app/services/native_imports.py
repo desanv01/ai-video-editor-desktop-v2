@@ -63,6 +63,11 @@ class NativeImportSession:
     restartable: bool = False
     error: dict[str, Any] | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
+    transport: str | None = None
+    content_fingerprint: str | None = None
+    destination_asset_id: str | None = None
+    destination_video_id: str | None = None
+    destination_relative_path: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +89,11 @@ class NativeImportSession:
             "restartable": self.restartable,
             "error": self.error,
             "events": self.events,
+            "transport": self.transport,
+            "content_fingerprint": self.content_fingerprint,
+            "destination_asset_id": self.destination_asset_id,
+            "destination_video_id": self.destination_video_id,
+            "destination_relative_path": self.destination_relative_path,
         }
 
     def operation_dict(self) -> dict[str, Any]:
@@ -232,6 +242,11 @@ def _required_free_bytes(settings, file_size_bytes: int) -> int:
     return max(int(file_size_bytes * multiplier), minimum)
 
 
+def native_import_disk_space(settings, file_size_bytes: int) -> tuple[int, int]:
+    _, _, free = shutil.disk_usage(_staging_root(settings))
+    return free, _required_free_bytes(settings, file_size_bytes)
+
+
 def create_native_import_session(
     *,
     settings,
@@ -239,6 +254,8 @@ def create_native_import_session(
     original_filename: str,
     file_size_bytes: int,
     mime_type: str | None,
+    transport: str | None = None,
+    content_fingerprint: str | None = None,
 ) -> tuple[NativeImportSession, int, int]:
     ensure_native_import_dirs(settings)
 
@@ -251,8 +268,7 @@ def create_native_import_session(
         )
 
     staging_root = _staging_root(settings)
-    _, _, free = shutil.disk_usage(staging_root)
-    required = _required_free_bytes(settings, file_size_bytes)
+    free, required = native_import_disk_space(settings, file_size_bytes)
     if free < required:
         raise NativeImportError(
             "NATIVE_IMPORT_DISK_SPACE_LOW",
@@ -283,6 +299,8 @@ def create_native_import_session(
         status="initialized",
         updated_at=created_at,
         bytes_received=0,
+        transport=transport,
+        content_fingerprint=content_fingerprint,
     )
     session.events.append(_event(session, "operation.accepted", "accepted"))
     _write_json_atomic(manifest_path, session.as_dict())
@@ -305,8 +323,12 @@ def _legacy_phase(status: str) -> str:
 
 
 def load_native_import_session(settings, token: str) -> NativeImportSession:
+    try:
+        valid_token = str(uuid.UUID(token)) == token
+    except ValueError:
+        valid_token = False
     manifest_path = _manifest_root(settings) / f"{token}.json"
-    if not manifest_path.exists():
+    if not valid_token or not manifest_path.exists():
         raise NativeImportError(
             "NATIVE_IMPORT_NOT_FOUND",
             f"Import session {token} was not found",
@@ -334,6 +356,39 @@ def resolve_staged_path(settings, session: NativeImportSession, *, part: bool = 
     return _resolve_within_storage(settings, relative)
 
 
+def resolve_import_destination(settings, session: NativeImportSession) -> Path | None:
+    if session.destination_relative_path:
+        return _resolve_within_storage(settings, session.destination_relative_path)
+    return None
+
+
+def prepare_native_import_destination(
+    settings,
+    session: NativeImportSession,
+    *,
+    asset_id: str,
+    video_id: str,
+    file_path: Path,
+) -> NativeImportSession:
+    return mark_native_import_status(
+        settings,
+        replace(
+            session,
+            destination_asset_id=asset_id,
+            destination_video_id=video_id,
+            destination_relative_path=_relative_to_storage(settings, file_path),
+        ),
+        "finalizing",
+    )
+
+
+def promote_native_import_file(source: Path, destination: Path) -> None:
+    os.replace(source, destination)
+    _sync_directory(destination.parent)
+    if source.parent != destination.parent:
+        _sync_directory(source.parent)
+
+
 def get_native_import_received_bytes(settings, session: NativeImportSession) -> int:
     staged_path = resolve_staged_path(settings, session, part=False)
     if staged_path.exists():
@@ -341,6 +396,9 @@ def get_native_import_received_bytes(settings, session: NativeImportSession) -> 
     part_path = resolve_staged_path(settings, session, part=True)
     if part_path.exists():
         return part_path.stat().st_size
+    destination = resolve_import_destination(settings, session)
+    if destination and destination.exists():
+        return destination.stat().st_size
     return 0
 
 
@@ -373,7 +431,7 @@ def append_native_import_chunk(
 ) -> tuple[NativeImportSession, int, bool]:
     if not chunk:
         raise NativeImportError("NATIVE_IMPORT_EMPTY_CHUNK", "Upload chunk was empty")
-    if session.status in {"cancelled", "finalizing", "finalized"} or session.status.startswith("orphaned:"):
+    if session.phase in TERMINAL_PHASES | {"finalizing", "cancelling"}:
         raise NativeImportError(
             "NATIVE_IMPORT_NOT_WRITABLE",
             f"Upload session is not writable because it is {session.status}",
@@ -383,13 +441,11 @@ def append_native_import_chunk(
     part_path = resolve_staged_path(settings, session, part=True)
     part_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if staged_path.exists():
-        staged_size = staged_path.stat().st_size
-        if staged_size >= session.file_size_bytes:
-            raise NativeImportError(
-                "NATIVE_IMPORT_ALREADY_COMPLETE",
-                "Upload session is already complete",
-            )
+    if staged_path.exists() or session.destination_relative_path:
+        raise NativeImportError(
+            "NATIVE_IMPORT_ALREADY_COMPLETE",
+            "Upload session is already complete.",
+        )
 
     current_size = part_path.stat().st_size if part_path.exists() else 0
     if offset != current_size:
@@ -406,10 +462,17 @@ def append_native_import_chunk(
             f"Chunk would exceed declared file size. Expected at most {session.file_size_bytes} bytes.",
         )
 
-    with open(part_path, "ab") as handle:
-        handle.write(chunk)
-        handle.flush()
-        os.fsync(handle.fileno())
+    try:
+        with open(part_path, "ab") as handle:
+            handle.write(chunk)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        if part_path.exists():
+            with open(part_path, "r+b") as handle:
+                handle.truncate(current_size)
+                os.fsync(handle.fileno())
+        raise
 
     bytes_received = part_path.stat().st_size
     completed = bytes_received == session.file_size_bytes
@@ -419,8 +482,7 @@ def append_native_import_chunk(
         )
 
     if completed:
-        os.replace(part_path, staged_path)
-        _sync_directory(staged_path.parent)
+        promote_native_import_file(part_path, staged_path)
 
     updated = _transition(
         settings,
@@ -451,9 +513,14 @@ def cancel_native_import_session(settings, token: str) -> tuple[NativeImportSess
         event_type="operation.cancelling",
     )
     removed_files: list[str] = []
-    for path in (resolve_staged_path(settings, session, part=True), resolve_staged_path(settings, session, part=False)):
-        if path.exists():
+    for path in (
+        resolve_staged_path(settings, session, part=True),
+        resolve_staged_path(settings, session, part=False),
+        resolve_import_destination(settings, session),
+    ):
+        if path and path.exists():
             path.unlink()
+            _sync_directory(path.parent)
             removed_files.append(_relative_to_storage(settings, path))
     session = _transition(
         settings,
@@ -507,7 +574,7 @@ def record_native_import_progress(
             "NATIVE_IMPORT_PHASE_INVALID",
             f"The shell cannot publish native import phase {phase!r}.",
         )
-    if session.phase in TERMINAL_PHASES:
+    if session.phase in TERMINAL_PHASES | {"finalizing", "cancelling"}:
         raise NativeImportError(
             "NATIVE_IMPORT_NOT_WRITABLE",
             f"Import operation is already {session.phase}.",
@@ -537,6 +604,10 @@ def restart_native_import_session(settings, token: str) -> NativeImportSession:
             "NATIVE_IMPORT_NOT_RESTARTABLE",
             f"Import operation in phase {session.phase} is not restartable.",
         )
+    destination = resolve_import_destination(settings, session)
+    if destination and destination.exists():
+        # Promotion already ran; the route can retry the rest of finalization.
+        return session
     staged = resolve_staged_path(settings, session)
     part = resolve_staged_path(settings, session, part=True)
     if staged.exists() and staged.stat().st_size == session.file_size_bytes:
@@ -566,7 +637,7 @@ def recover_native_import_sessions(settings) -> int:
             session = load_native_import_session(settings, manifest_path.stem)
         except (NativeImportError, OSError, ValueError, json.JSONDecodeError):
             continue
-        if session.phase not in {"copying", "finalizing", "cancelling"}:
+        if session.phase not in {"copying", "finalizing"}:
             continue
         error = NativeImportError(
             "NATIVE_IMPORT_ENGINE_RESTARTED",
@@ -585,6 +656,18 @@ def recover_native_import_sessions(settings) -> int:
         )
         recovered += 1
     return recovered
+
+
+def list_active_native_import_sessions(settings, project_id: str) -> list[NativeImportSession]:
+    sessions = []
+    for manifest_path in _manifest_root(settings).glob("*.json"):
+        try:
+            session = load_native_import_session(settings, manifest_path.stem)
+        except (NativeImportError, OSError, ValueError):
+            continue
+        if session.project_id == project_id and session.phase not in TERMINAL_PHASES:
+            sessions.append(session)
+    return sorted(sessions, key=lambda session: session.created_at, reverse=True)
 
 
 def list_native_import_orphans(settings, project_id: str | None = None) -> tuple[list[dict[str, Any]], list[str]]:

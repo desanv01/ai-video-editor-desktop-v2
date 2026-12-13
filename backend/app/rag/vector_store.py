@@ -270,7 +270,7 @@ class RAGService:
 
         await self._store_chunks(chunks, source_id, source_type="course_material")
 
-        logger.info(f"Ingested {len(chunks)} chunks from {filename} into Qdrant")
+        logger.info(f"Indexed {len(chunks)} document chunks in the active vector store")
         return len(chunks)
 
     def _chunk_pages(
@@ -359,7 +359,7 @@ class RAGService:
 
         await self._store_chunks(chunks, source_id, source_type="transcript")
 
-        logger.info(f"Ingested {len(chunks)} transcript chunks into Qdrant")
+        logger.info(f"Indexed {len(chunks)} transcript chunks in the active vector store")
         return len(chunks)
 
     @staticmethod

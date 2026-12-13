@@ -172,6 +172,7 @@ class NativeImportInitRequest(BaseModel):
     original_filename: str = Field(min_length=1, max_length=255)
     file_size_bytes: int = Field(gt=0, le=10 * 1024 * 1024 * 1024)
     mime_type: Optional[str] = Field(default=None, max_length=255)
+    content_fingerprint: Optional[str] = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
 
 
 class NativeImportInitResponse(BaseModel):
@@ -214,6 +215,7 @@ class PrimaryImportStatusResponse(BaseModel):
     error: Optional[Dict[str, Any]] = None
     events: List[Dict[str, Any]] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    content_fingerprint: Optional[str] = None
 
 
 class PrimaryImportChunkResponse(PrimaryImportStatusResponse):
@@ -740,6 +742,7 @@ class SegmentUpdateRequest(BaseModel):
 
 class BulkSegmentUpdateRequest(BaseModel):
     """Teacher bulk-updates multiple segments."""
+    complete_clean: bool = False
     updates: List[dict]  # [{"segment_id": "...", "teacher_action": "keep", "teacher_note": "..."}]
 
 
