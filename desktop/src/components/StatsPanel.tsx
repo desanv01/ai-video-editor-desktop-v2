@@ -1,8 +1,9 @@
 import { useState, useEffect } from "react";
 import { PieChart, Pie, Cell, ResponsiveContainer } from "recharts";
-import { Clock, Scissors, MessageSquareOff, Volume2, CheckCircle2, Download } from "lucide-react";
+import { Clock, Scissors, MessageSquareOff, Volume2, CheckCircle2 } from "lucide-react";
 import * as api from "../lib/api";
 import type { EditPlan, Chapter } from "../types/api";
+import { DownloadAction as StatsDownloadLink } from "./DownloadAction";
 
 interface Props {
   videoId: string;
@@ -117,7 +118,7 @@ export function StatsPanel({ videoId, plan, onApprove, approving }: Props) {
       {plan.is_approved && (
         <div className="space-y-2">
           <h3 className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Downloads</h3>
-          <StatsDownloadLink href={api.getVideoDownloadUrl(videoId)} label="Edited Video (MP4)" primary />
+          <StatsDownloadLink href={api.getVideoDownloadUrl(videoId)} label="Save rendered export…" primary />
           <StatsDownloadLink href={api.getSubtitleDownloadUrl(videoId)} label="Subtitles (SRT)" />
           <StatsDownloadLink href={api.getSubtitleVttUrl(videoId)} label="Subtitles (VTT)" />
           <StatsDownloadLink href={api.getChaptersDownloadUrl(videoId)} label="Chapter Markers" />
@@ -132,33 +133,6 @@ export function StatsPanel({ videoId, plan, onApprove, approving }: Props) {
         </div>
       )}
     </div>
-  );
-}
-
-function StatsDownloadLink({ href, label, primary = false }: { href: string; label: string; primary?: boolean }) {
-  const [busy, setBusy] = useState(false);
-  const isBridgeResource = href.startsWith("bridge:");
-  const handleClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
-    if (!isBridgeResource) return;
-    event.preventDefault();
-    setBusy(true);
-    void api.downloadEngineResource(href, label).finally(() => setBusy(false));
-  };
-  return (
-    <a
-      href={href}
-      target="_blank"
-      rel="noreferrer"
-      onClick={handleClick}
-      aria-disabled={busy}
-      className={`flex items-center gap-2 w-full rounded-lg text-center justify-center transition-all ${
-        primary
-          ? "py-2.5 bg-green-600 hover:bg-green-700 text-white font-medium"
-          : "py-2 bg-surface-overlay hover:bg-surface-border text-gray-200 text-sm"
-      }`}
-    >
-      <Download className={primary ? "w-4 h-4" : "w-3 h-3"} /> {busy ? "Preparing…" : label}
-    </a>
   );
 }
 

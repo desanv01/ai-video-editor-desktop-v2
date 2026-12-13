@@ -123,6 +123,9 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
               : <Loader2 aria-hidden className="animate-spin text-accent motion-reduce:animate-none" />}
             {title}
           </h2>
+          {running && active.includes("transcribing") && !cancelling && !error && age !== null && age >= 5 && (
+            <p role="status" className="text-sm text-gray-300">Waiting for transcription results. Progress updates when the next result arrives.</p>
+          )}
           {running && !error && <p className="text-sm text-gray-300">{cancelling ? "Waiting for the current operation to stop" : activeLabel || "Waiting for the next stage"}</p>}
           {quiet && !error && <p className="text-sm text-amber-200">No recent progress reported. The engine may still be working.</p>}
           {error && <p className="text-sm text-amber-200">{error} Checking again automatically.</p>}

@@ -30,7 +30,7 @@ type AppRoute = {
 
 export default function App() {
   useLayoutEffect(() => {
-    document.documentElement.dataset.motion = localStorage.getItem("aivora-motion") || "system";
+    document.documentElement.dataset.motion = localStorage.getItem("aivora-motion") || "on";
   }, []);
   return window.aiveDesktop ? <ElectronSetup><BrowserEditorApp /></ElectronSetup> : <LegacyApp />; }
 function LegacyApp() {
@@ -299,6 +299,7 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
         )}
         {view === "review" && videoId && (
           <ReviewEditor
+            projectName={selectedProject?.title}
             videoId={videoId}
             videoFilename={videoFilename}
             onOpenSettings={openSettings}

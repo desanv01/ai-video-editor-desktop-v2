@@ -6,7 +6,16 @@ contextBridge.exposeInMainWorld('aiveDesktop', Object.freeze({
   prepare: () => invoke('prepare'), cancel: () => invoke('cancel'), retry: () => invoke('retry'), restartEngine: () => invoke('restartEngine'),
   pickMedia: () => invoke('pickMedia'),
   chooseExportFolder: (currentFolder: string | null) => invoke('chooseExportFolder', currentFolder),
-  saveResource: (path: string, name: string, defaultFolder?: string | null) => invoke('saveResource', path, name, defaultFolder ?? null),
+  saveExports: (request: unknown) => invoke('saveExports', request),
+  cancelExportSave: (id: string) => invoke('cancelExportSave', id),
+  onExportSaveProgress: (listener: (progress: unknown) => void) => {
+    const handler = (_event: unknown, progress: unknown) => listener(progress);
+    ipcRenderer.on('aive:exportSaveProgress', handler);
+    return () => ipcRenderer.removeListener('aive:exportSaveProgress', handler);
+  },
+  showSavedExport: (id: string, action: 'open' | 'reveal') => invoke('showSavedExport', id, action),
+  inspectRenderedExport: (id: string) => invoke('inspectRenderedExport', id),
+  revealRenderedExport: (id: string) => invoke('revealRenderedExport', id),
   openDiagnostics: () => invoke('openDiagnostics'), setCredential: (provider: string, value: string) => invoke('setCredential', provider, value),
   removeCredential: (provider: string) => invoke('removeCredential', provider), openExternal: (url: string) => invoke('openExternal', url),
 }));

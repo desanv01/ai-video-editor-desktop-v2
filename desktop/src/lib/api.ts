@@ -58,6 +58,9 @@ import type {
 } from "../desktopV2";
 
 import { readWorkspacePreferences } from "../workspacePreferences";
+import type {
+  ExportSaveProgress, RenderedExportInfo, SaveExportsResult,
+} from "../../../contracts/rebuild/desktop";
 
 const ELECTRON_RUNTIME = typeof window !== "undefined" && Boolean(window.aiveDesktop);
 let BASE_URL = ELECTRON_RUNTIME ? "aive://app/api/v1" : "http://localhost:8000/api/v1";
@@ -448,19 +451,165 @@ function nativeDownloadPath(resource: string): string {
   return parsed.pathname + parsed.search;
 }
 
-export async function downloadEngineResource(resource: string, filename: string): Promise<boolean> {
-  const suggestedName = safeDownloadFilename(filename);
-  if (window.aiveDesktop) {
-    const path = nativeDownloadPath(resource);
-    try {
-      const saved = await window.aiveDesktop.saveResource(path, suggestedName, readWorkspacePreferences().export_folder);
-      if (saved === true || saved === false) return saved;
-      throw new Error("Unexpected save result");
-    } catch {
-      throw new ApiClientError("The file could not be saved. Check that the engine is ready and choose a writable folder, then try again.", { code: "DOWNLOAD_SAVE_FAILED" });
-    }
-  }
+const exportErrors: Record<string, string> = {
+  EXPORT_SAVE_BUSY: "Another export save is in progress. Finish or cancel that save first.",
+  EXPORT_URL_REJECTED: "This address is not a supported export.",
+  EXPORT_RESOURCE_UNAVAILABLE: "The local engine could not provide this file. Check that the export is ready and try again.",
+  EXPORT_FORMAT_REJECTED: "The engine returned an unexpected file format. Try generating the export again.",
+  EXPORT_FILENAME_INVALID: "Choose a filename without reserved names or invalid characters.",
+  EXPORT_EXTENSION_CONFLICT: "Use the file extension shown in the save dialog.",
+  EXPORT_INTEGRITY_FAILED: "The transfer did not pass verification. Try saving the file again.",
+  EXPORT_DESTINATION_CHANGED: "The file or destination changed during the operation. Try saving again.",
+  EXPORT_DESTINATION_UNSAFE: "Choose a writable folder outside Aivora’s private data folder.",
+  EXPORT_REPLACEMENT_DECLINED: "The existing file was kept.",
+  EXPORT_OPEN_FAILED: "Windows could not open the file. Use Show in Folder to locate it.",
+  EXPORT_ACTION_REJECTED: "This saved file is no longer available through Aivora.",
+  EXPORT_SAVE_FAILED: "The file could not be saved. Check the destination and available space, then try again.",
+};
 
+export function exportErrorMessage(code: string): string {
+  return exportErrors[code] ?? exportErrors.EXPORT_SAVE_FAILED;
+}
+
+function nativeExportError(error: unknown): ApiClientError {
+  const text = error instanceof Error ? error.message : "";
+  const code = text.includes("ENGINE_NOT_READY") ? "EXPORT_RESOURCE_UNAVAILABLE"
+    : Object.keys(exportErrors).find(key => text.includes(key)) ?? "EXPORT_SAVE_FAILED";
+  return new ApiClientError(exportErrorMessage(code), { code });
+}
+
+interface ExportSaveOptions {
+  projectName?: string;
+  multiple?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (progress: ExportSaveProgress) => void;
+}
+
+async function exportProjectName(path: string, signal?: AbortSignal): Promise<string | undefined> {
+  try {
+    const projectId = /^\/api\/v1\/projects\/([^/]+)/.exec(path)?.[1];
+    if (projectId) return (await request<ProjectDetail>(`/projects/${projectId}`, { signal }, 5000)).title;
+    const videoId = /^\/api\/v1\/(?:videos|storage\/range)\/([^/?]+)/.exec(path)?.[1];
+    if (!videoId) return undefined;
+    const video = await request<Video>(`/videos/${videoId}`, { signal }, 5000);
+    if (video.project_id) {
+      try {
+        return (await request<ProjectDetail>(`/projects/${video.project_id}`, { signal }, 5000)).title;
+      } catch { /* The source name can still identify the recording. */ }
+    }
+    return video.original_filename.replace(/\.[^.]+$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+export async function saveNativeExports(resources: string[], options: ExportSaveOptions = {}): Promise<SaveExportsResult> {
+  const desktop = window.aiveDesktop;
+  if (!desktop) throw new ApiClientError("Native saving requires Aivora Desktop.");
+  const paths = resources.map(nativeDownloadPath);
+  const operationId = crypto.randomUUID();
+  const { signal } = options;
+  const projectName = options.projectName?.trim() || (paths[0] && await exportProjectName(paths[0], signal));
+  if (signal?.aborted) return { cancelled: true, files: [], failures: [] };
+  const stopListening = options.onProgress && desktop.onExportSaveProgress(progress => {
+    if (progress.operationId === operationId) options.onProgress?.(progress);
+  });
+  const cancel = () => { void desktop.cancelExportSave(operationId).catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    const result = await desktop.saveExports({
+      operationId,
+      resources: paths,
+      projectName: projectName?.slice(0, 512),
+      multiple: options.multiple ?? false,
+      defaultFolder: readWorkspacePreferences().export_folder ?? null,
+    });
+    if (!result || typeof result.cancelled !== "boolean" || !Array.isArray(result.files) || !Array.isArray(result.failures) ||
+        (!result.cancelled && result.files.length === 0 && result.failures.length === 0) ||
+        result.files.length + result.failures.length > paths.length ||
+        result.files.some(file => !file || typeof file.id !== "string" || typeof file.path !== "string" ||
+          typeof file.canOpen !== "boolean" || !Number.isSafeInteger(file.bytes) || file.bytes < 0) ||
+        result.failures.some(failure => !failure || !Number.isSafeInteger(failure.index) ||
+          failure.index < 0 || failure.index >= paths.length || typeof failure.code !== "string")) {
+      throw new Error("EXPORT_SAVE_FAILED");
+    }
+    return result;
+  } catch (error) {
+    throw nativeExportError(error);
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    stopListening?.();
+  }
+}
+
+export async function showSavedExport(id: string, action: "open" | "reveal"): Promise<void> {
+  try {
+    await window.aiveDesktop?.showSavedExport(id, action);
+  } catch (error) { throw nativeExportError(error); }
+}
+
+export async function inspectRenderedExport(videoId: string): Promise<RenderedExportInfo> {
+  try {
+    if (window.aiveDesktop) return await window.aiveDesktop.inspectRenderedExport(videoId);
+    const response = await fetchWithTimeout(`${BASE_URL}/videos/${videoId}/download`, { method: "HEAD" }, 15_000);
+    if (!response.ok) throw new Error("EXPORT_RESOURCE_UNAVAILABLE");
+    const mime = response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase();
+    const format = mime === "video/mp4" ? "mp4" : mime === "audio/mp4" ? "m4a"
+      : mime === "audio/mpeg" ? "mp3" : mime === "audio/wav" ? "wav" : null;
+    if (!format) throw new Error("EXPORT_FORMAT_REJECTED");
+    const length = response.headers.get("Content-Length");
+    const bytes = length === null ? null : Number(length);
+    return { format, bytes: Number.isSafeInteger(bytes) ? bytes : null };
+  } catch (error) { throw nativeExportError(error); }
+}
+
+export async function revealRenderedExport(videoId: string): Promise<void> {
+  try {
+    await window.aiveDesktop?.revealRenderedExport(videoId);
+  } catch (error) { throw nativeExportError(error); }
+}
+
+export interface EvidenceBundleStatus {
+  status: "idle" | "preparing" | "adding" | "verifying" | "completed" | "cancelled" | "failed";
+  progress_percent: number | null;
+  processed_bytes: number;
+  total_bytes: number | null;
+  message: string;
+}
+
+export function getEvidenceBundleStatus(resource: string, signal?: AbortSignal): Promise<EvidenceBundleStatus> {
+  const path = nativeDownloadPath(resource);
+  if (!/^\/api\/v1\/videos\/[0-9a-f-]+\/evidence\/bundle$/i.test(path)) {
+    return Promise.reject(new ApiClientError(exportErrorMessage("EXPORT_URL_REJECTED")));
+  }
+  return request<EvidenceBundleStatus>(path.slice("/api/v1".length) + "/status", { signal }, 5000);
+}
+
+const originalTranscriptFilenames: Record<TranscriptExportFormat, string> = {
+  txt: "original_transcript.txt",
+  timestamped_txt: "original_transcript_timestamped.txt",
+  json: "original_transcript.json",
+  csv: "original_transcript_segments.csv",
+};
+
+function browserDownloadName(url: URL, fallback: string): string {
+  if (url.pathname.endsWith("/transcript/export")) {
+    const format = url.searchParams.get("format");
+    if (format === "txt" || format === "timestamped_txt" || format === "json" || format === "csv") return originalTranscriptFilenames[format];
+  }
+  if (/^(?:\/api\/v1)?\/storage\/range\//.test(url.pathname)) return "Aivora test range.mp4";
+  return safeDownloadFilename(fallback);
+}
+
+export async function downloadEngineResource(resource: string, filename: string, options: ExportSaveOptions = {}): Promise<boolean> {
+  if (window.aiveDesktop) {
+    const result = await saveNativeExports([resource], options);
+    if (result.failures[0]) {
+      const { code } = result.failures[0];
+      throw new ApiClientError(exportErrorMessage(code), { code });
+    }
+    return result.files.length > 0;
+  }
   const parsed = new URL(resource, `${BASE_URL}/`);
   let url: string;
   if (parsed.protocol === "bridge:") {
@@ -471,12 +620,12 @@ export async function downloadEngineResource(resource: string, filename: string)
   } else {
     url = parsed.href;
   }
-  const response = await fetchWithTimeout(url, {}, VIDEO_UPLOAD_TIMEOUT_MS);
+  const response = await fetchWithTimeout(url, { signal: options.signal }, VIDEO_UPLOAD_TIMEOUT_MS);
   if (!response.ok) throw await errorFromResponse("Download could not start", response);
   const disposition = response.headers.get("Content-Disposition") ?? "";
   const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
   const plainName = disposition.match(/filename="([^"]+)"/i)?.[1];
-  let downloadName = suggestedName;
+  let downloadName = browserDownloadName(parsed, filename);
   try {
     if (encodedName) downloadName = safeDownloadFilename(decodeURIComponent(encodedName));
     else if (plainName) downloadName = safeDownloadFilename(plainName);
@@ -1056,10 +1205,17 @@ export async function updateSlideCues(videoId: string, slideCues: SlideCue[]): P
   });
 }
 
-export async function updateEditorialBlocks(videoId: string, editorialBlocks: EditorialBlock[]): Promise<EditPlan> {
+export async function updateEditorialBlocks(videoId: string, editorialBlocks: EditorialBlock[], expectedRevision?: number): Promise<EditPlan> {
   return request(`/videos/${videoId}/plan/editorial-blocks`, {
     method: "PUT",
-    body: JSON.stringify({ editorial_blocks: editorialBlocks, source: "teacher_editorial_override" }),
+    body: JSON.stringify({ editorial_blocks: editorialBlocks, expected_layout_revision: expectedRevision, source: "teacher_editorial_override" }),
+  });
+}
+
+export async function layoutReviewHistory(videoId: string, action: "undo" | "redo", expectedRevision?: number): Promise<EditPlan> {
+  return request(`/videos/${videoId}/plan/editorial-blocks/history`, {
+    method: "POST",
+    body: JSON.stringify({action, expected_layout_revision: expectedRevision}),
   });
 }
 
@@ -1118,12 +1274,12 @@ export function rangeDownloadUrl(videoId: string) {
   return resourceUrl(`/storage/range/${videoId}`);
 }
 
-export async function approvePlan(videoId: string, notes?: string, exportPresetId?: string, range?: ExportRange): Promise<ApprovePlanResponse> {
+export async function approvePlan(videoId: string, notes?: string, exportPresetId?: string, range?: ExportRange, acknowledgedLayoutBlockIds?: string[], acknowledgedLayoutRevision?: number): Promise<ApprovePlanResponse> {
   const url = `${BASE_URL}/videos/${videoId}/plan/approve`;
   const res = await fetchWithTimeout(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ teacher_notes: notes || null, export_preset_id: exportPresetId || null, ...range }),
+    body: JSON.stringify({ teacher_notes: notes || null, acknowledged_layout_block_ids: acknowledgedLayoutBlockIds, acknowledged_layout_revision: acknowledgedLayoutRevision, export_preset_id: exportPresetId || null, ...range }),
   }, APPROVAL_TIMEOUT_MS);
   if (!res.ok) {
     throw await errorFromResponse("Export could not start", res);
@@ -1293,14 +1449,8 @@ export function getTranscriptExportUrl(videoId: string, format: TranscriptExport
   return resourceUrl(`/videos/${videoId}/transcript/export?format=${format}`);
 }
 
-export async function downloadOriginalTranscript(videoId: string, format: TranscriptExportFormat): Promise<boolean> {
-  const suffixes: Record<TranscriptExportFormat, string> = {
-    txt: "original_transcript.txt",
-    timestamped_txt: "original_transcript_timestamped.txt",
-    json: "original_transcript.json",
-    csv: "original_transcript_segments.csv",
-  };
-  return downloadEngineResource(getTranscriptExportUrl(videoId, format), suffixes[format]);
+export async function downloadOriginalTranscript(videoId: string, format: TranscriptExportFormat, projectName?: string): Promise<boolean> {
+  return downloadEngineResource(getTranscriptExportUrl(videoId, format), originalTranscriptFilenames[format], { projectName });
 }
 
 export function getVideoDownloadUrl(videoId: string): string {

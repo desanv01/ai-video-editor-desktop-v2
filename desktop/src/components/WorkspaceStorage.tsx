@@ -18,9 +18,9 @@ const size = (bytes: number) => bytes >= 1073741824 ? (bytes / 1073741824).toFix
 const field = "rounded-md border border-surface-border bg-surface-overlay p-2 text-xs text-gray-100";
 
 export function ActivityPreference() {
-  const [motion, setMotion] = useState(() => localStorage.getItem("aivora-motion") || "system");
+  const [motion, setMotion] = useState(() => localStorage.getItem("aivora-motion") || "on");
   return <label className="flex items-center justify-between gap-4 text-sm text-gray-200">
-    Activity indicators
+    <span>Activity indicators<small className="block text-gray-400">Animate active jobs or follow Windows motion settings.</small></span>
     <select className={field} value={motion} onChange={e => {
       const next = e.target.value;
       setMotion(next);

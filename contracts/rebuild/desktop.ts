@@ -10,12 +10,48 @@ export interface DesktopState {
   readonly canCancel: boolean; readonly canRetry: boolean;
   readonly credentials: readonly { readonly provider: string; readonly configured: boolean }[];
 }
+export interface SaveExportsRequest {
+  operationId: string;
+  resources: string[];
+  projectName?: string;
+  defaultFolder: string | null;
+  multiple: boolean;
+}
+export interface ExportSaveProgress {
+  operationId: string;
+  phase: 'choosing' | 'preparing' | 'transferring' | 'verifying';
+  index: number;
+  count: number;
+  bytes: number;
+  totalBytes: number | null;
+  destination?: string;
+}
+export interface SavedExport {
+  id: string;
+  path: string;
+  bytes: number;
+  canOpen: boolean;
+}
+export interface SaveExportsResult {
+  files: SavedExport[];
+  cancelled: boolean;
+  failures: { index: number; code: string }[];
+}
+export interface RenderedExportInfo {
+  format: 'mp4' | 'm4a' | 'mp3' | 'wav';
+  bytes: number | null;
+}
 export interface DesktopBridge {
   getState(): Promise<DesktopState>; onState(listener: (state: DesktopState) => void): () => void;
   prepare(): Promise<void>; cancel(): Promise<void>; retry(): Promise<void>; restartEngine(): Promise<void>;
   pickMedia(): Promise<readonly string[]>;
   chooseExportFolder(currentFolder: string | null): Promise<string | null>;
-  saveResource(path: string, suggestedName: string, defaultFolder?: string | null): Promise<boolean>;
+  saveExports(request: SaveExportsRequest): Promise<SaveExportsResult>;
+  cancelExportSave(operationId: string): Promise<void>;
+  onExportSaveProgress(listener: (progress: ExportSaveProgress) => void): () => void;
+  showSavedExport(id: string, action: 'open' | 'reveal'): Promise<void>;
+  inspectRenderedExport(videoId: string): Promise<RenderedExportInfo>;
+  revealRenderedExport(videoId: string): Promise<void>;
   openDiagnostics(): Promise<void>; setCredential(provider: string, value: string): Promise<void>;
   removeCredential(provider: string): Promise<void>; openExternal(url: string): Promise<void>;
 }

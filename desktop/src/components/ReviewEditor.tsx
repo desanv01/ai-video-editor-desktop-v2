@@ -69,6 +69,7 @@ import {
 
 interface Props {
   videoId: string;
+  projectName?: string;
   videoFilename?: string;
   onOpenSettings: () => void;
 }
@@ -140,13 +141,14 @@ function savedWorkflowSteps(plan: EditPlan | null): GuidedWorkflowStepId[] {
   return GUIDED_WORKFLOW_STEPS.filter(step => completed.includes(step.id)).map(step => step.id);
 }
 
-export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) {
+export function ReviewEditor({ videoId, videoFilename, projectName, onOpenSettings }: Props) {
   const { segments, loading, loadError, reload: reloadSegments, applySegmentOverride, acceptAllHighConfidence } = useSegments(videoId);
   const { currentTime, setCurrentTime, isPlaying, setIsPlaying, videoRef, seekTo: seekPlayback, togglePlay: togglePlayback } = usePlaybackSync();
   const [selectedSegment, setSelectedSegment] = useState<Segment | null>(null);
   const [activeWorkflowStep, setActiveWorkflowStep] = useState<GuidedWorkflowStepId>("transcribe");
   const [completedWorkflowSteps, setCompletedWorkflowSteps] = useState<Set<GuidedWorkflowStepId>>(() => new Set());
   const [layoutPreviewSettings, setLayoutPreviewSettings] = useState<LayoutPreviewSettings>(DEFAULT_LAYOUT_PREVIEW_SETTINGS);
+  const [layoutGesture, setLayoutGesture] = useState<{blockId: string; patch: Partial<LayoutPreviewSettings>} | null>(null);
   const [layoutDraftDirty, setLayoutDraftDirty] = useState(false);
   const [draftSlideIndex, setDraftSlideIndex] = useState<number | null>(null);
   const [layoutDraftBlockId, setLayoutDraftBlockId] = useState<string | null>(null);
@@ -362,7 +364,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
   }, [videoId]);
 
   useEffect(() => {
-    if (activeWorkflowStep === "layout" && layoutDraftDirty) return;
+    if (activeWorkflowStep === "layout") return;
     setLayoutPreviewSettings(layoutPreviewSettingsFromCue(layoutCueAtTime(plan?.layout_cues ?? [], currentTime) ?? plan?.layout_cues[0]));
   }, [activeWorkflowStep, currentTime, layoutDraftDirty, plan?.layout_cues]);
 
@@ -442,6 +444,8 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     setCompletedWorkflowSteps(prev => {
       const next = new Set(prev);
       for (const step of savedWorkflowSteps(plan)) next.add(step);
+      if (Number((plan?.metadata?.layout_review as {outstanding?:number} | undefined)?.outstanding) > 0)
+        next.delete("layout");
       if (plan?.is_approved && !processingStatus?.render_job?.result?.range_output && (processingStatus?.render_job?.status === "completed" ||
           (!processingStatus?.render_job && processingStatus?.status === "completed"))) next.add("export");
       else next.delete("export");
@@ -492,9 +496,10 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
   const enabledEndCardDuration = endCards.reduce((total, card) => total + (card.enabled ? card.duration_seconds : 0), 0);
   const contentDuration = duration || plan?.original_duration || 0;
   const effectiveDuration = contentDuration + enabledEndCardDuration;
-  const savedLayoutCue = (layoutDraftDirty && layoutDraftBlockId ? plan?.layout_cues.find(cue => cue.editorial_block_id === layoutDraftBlockId) : null)
+  const layoutPreviewActive = activeWorkflowStep === "layout" && !!layoutDraftBlockId;
+  const savedLayoutCue = (layoutPreviewActive && layoutDraftBlockId ? plan?.layout_cues.find(cue => cue.editorial_block_id === layoutDraftBlockId) : null)
     ?? layoutCueAtTime(plan?.layout_cues ?? [], currentTime) ?? plan?.layout_cues?.[0] ?? null;
-  const activeLayoutCue = layoutDraftDirty && savedLayoutCue ? {
+  const activeLayoutCue = layoutPreviewActive && savedLayoutCue ? {
     ...savedLayoutCue, layout: layoutPreviewSettings.layout,
     sources: {
       ...savedLayoutCue.sources,
@@ -510,7 +515,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
   ).length;
   const editorialBlocks = plan?.editorial_blocks ?? [];
   const activeEditorialBlock = (
-    layoutDraftDirty && layoutDraftBlockId
+    layoutPreviewActive && layoutDraftBlockId
       ? editorialBlocks.find((block) => block.id === layoutDraftBlockId)
       : null
   ) ?? editorialBlocks.find(
@@ -521,22 +526,28 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     [currentTime, semanticRenderPlan],
   );
   const slidePreview = useMemo(
-    () => buildSemanticSlidePreview(semanticRenderPlan, activeRenderScene, layoutDraftDirty ? draftSlideIndex : activeEditorialBlock?.teacher_modified ? activeEditorialBlock.slide_index : undefined) ?? buildGeneratedSlidePreview({
+    () => buildSemanticSlidePreview(semanticRenderPlan, activeRenderScene, layoutPreviewActive ? draftSlideIndex : activeEditorialBlock?.teacher_modified ? activeEditorialBlock.slide_index : undefined) ?? buildGeneratedSlidePreview({
       cue: activeLayoutCue,
       currentTime,
       segments,
       chapters,
       projectAssets,
     }),
-    [activeLayoutCue, activeRenderScene, chapters, currentTime, projectAssets, segments, semanticRenderPlan, draftSlideIndex, layoutDraftDirty, activeEditorialBlock],
+    [activeLayoutCue, activeRenderScene, chapters, currentTime, projectAssets, segments, semanticRenderPlan, draftSlideIndex, layoutPreviewActive, activeEditorialBlock],
   );
-  const ownsLayoutDraft = activeWorkflowStep === "layout" && layoutDraftDirty
+  const ownsLayoutDraft = layoutPreviewActive
     && (!layoutDraftBlockId || activeEditorialBlock?.id === layoutDraftBlockId);
   const previewLayoutSettings = useMemo(
-    () => ownsLayoutDraft ? layoutPreviewSettings : activeEditorialBlock?.teacher_modified
-      ? { ...layoutPreviewSettingsFromCue(activeLayoutCue), layout:activeEditorialBlock.layout }
-      : layoutSettingsFromRenderScene(layoutPreviewSettings, activeRenderScene),
-    [activeRenderScene, layoutPreviewSettings, ownsLayoutDraft, activeEditorialBlock, activeLayoutCue],
+    () => {
+      const current = ownsLayoutDraft ? layoutPreviewSettings : activeEditorialBlock?.teacher_modified
+        ? { ...layoutPreviewSettingsFromCue(activeLayoutCue), layout:activeEditorialBlock.layout }
+        : layoutSettingsFromRenderScene(layoutPreviewSettings, activeRenderScene);
+      if (current.cameraPlacement !== "manual" && current.layout === "picture_in_picture" &&
+          activeRenderScene?.camera.placement === "auto" && (!ownsLayoutDraft || activeEditorialBlock?.slide_index === draftSlideIndex))
+        return layoutSettingsFromRenderScene(current, activeRenderScene);
+      return current;
+    },
+    [activeRenderScene, layoutPreviewSettings, ownsLayoutDraft, activeEditorialBlock, activeLayoutCue, draftSlideIndex],
   );
 
   const caption = polish?.captionPolicy;
@@ -922,7 +933,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     ]);
   }, [loadTranscriptEditingData, pushHistory, refreshEditPlan, refreshEditWarnings, reloadSegments, segments]);
 
-  const handleApprove = useCallback(async (exportPresetId?: string, range?: api.ExportRange) => {
+  const handleApprove = useCallback(async (exportPresetId?: string, range?: api.ExportRange, acknowledgedLayoutBlockIds?: string[]) => {
     if (editBusy || segmentLock.current || layoutDraftDirty) return;
     ++planRequestId.current;
     setApproving(true);
@@ -942,7 +953,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
           retryable: false,
         });
       }
-      await api.approvePlan(videoId, undefined, exportPresetId, range);
+      await api.approvePlan(videoId, undefined, exportPresetId, range, acknowledgedLayoutBlockIds, acknowledgedLayoutBlockIds ? (plan?.metadata?.layout_review as {revision?:number} | undefined)?.revision : undefined);
       setRenderPollVersion(value => value + 1);
       const updatedPlan = await api.getEditPlan(videoId);
       setPlan(updatedPlan);
@@ -969,7 +980,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
     } finally {
       setApproving(false);
     }
-  }, [editBusy, layoutDraftDirty, refreshReadiness, videoId]);
+  }, [editBusy, layoutDraftDirty, refreshReadiness, videoId, plan]);
 
   const handleCancelRender = useCallback(async () => {
     setRenderCancelling(true);
@@ -1254,7 +1265,10 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
 
   const activeWorkflowLabel = GUIDED_WORKFLOW_STEPS.find((step) => step.id === activeWorkflowStep)?.label ?? "Editor";
   const reviewedSegments = segments.filter((segment) => segment.is_teacher_modified).length;
-  const warningCount = (warnings?.warnings.length ?? 0) + (warnings?.consequence_alerts.length ?? 0);
+  const reviewCount = editorialBlocks.filter(b => b.review_required || b.slide_relation === "uncertain" ||
+    b.planning_status === "needs_review" || b.planning_status === "degraded" ||
+    (!b.teacher_modified && b.slide_index != null && b.confidence < 0.5)).length;
+  const warningCount = (warnings?.warnings.length ?? 0) + (warnings?.consequence_alerts.length ?? 0) + reviewCount;
   const sourceName = videoFilename || videoDetail?.original_filename || "Lecture source";
 
   return (
@@ -1434,8 +1448,13 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
                 {previewState === "loading" ? <><Loader2 className="h-4 w-4 animate-spin" />Preparing source preview...</> :
                   <>Preview could not load. <button className="underline" type="button" onClick={() => {setPreviewAttempt(v => v + 1); videoRef.current?.load();}}>Retry video</button></>}
               </div>}
+              {activeWorkflowStep === "layout" && activeEditorialBlock && <span className="absolute right-3 top-3 z-20 rounded bg-black/80 px-2 py-1 text-xs text-white">
+                Block {editorialBlocks.indexOf(activeEditorialBlock)+1} · {draftSlideIndex == null ? (layoutPreviewSettings.originalScreen ? "Screen" : "Lecturer") : "Slide "+(draftSlideIndex+1)}
+                {activeRenderScene?.camera.collision_warning ? " · Check inset overlap" : activeRenderScene?.camera.safe_area_strategy === "slide_clear_panels" ? " · Side by side for readability" : ""}
+              </span>}
               <LayoutProgramPreview
-                ref={videoRef}
+                onInsetChange={activeWorkflowStep === "layout" && activeEditorialBlock && !isPlaying && !editBusy
+                  ? patch => setLayoutGesture({blockId:activeEditorialBlock.id,patch}) : undefined}                ref={videoRef}
                 src={videoSrc}
                 settings={fallbackToSource ? { ...previewLayoutSettings, layout: "full_camera_source" } : previewLayoutSettings}
                 generatedSlidePreview={{ ...slidePreview, enabled:!originalScreen && slidePreview.enabled, imageUrl: slide.url }}
@@ -1470,7 +1489,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
             <div className="grid grid-cols-2 gap-px border-t border-surface-border bg-surface-border text-xs">
               <PreviewMetric icon={<Activity className="h-3.5 w-3.5" />} label="Segment decisions" value={`${reviewedSegments}/${segments.length}`} />
               <PreviewMetric icon={<Layers className="h-3.5 w-3.5" />} label="Step" value={activeWorkflowLabel} />
-              <PreviewMetric icon={<RadioTower className="h-3.5 w-3.5" />} label="Warnings" value={String(warningCount)} tone={warningCount > 0 ? "warn" : "good"} />
+              <PreviewMetric icon={<RadioTower className="h-3.5 w-3.5" />} label={reviewCount ? `Warnings · ${reviewCount} in Layout` : "Warnings"} value={String(warningCount)} tone={warningCount > 0 ? "warn" : "good"} />
               <PreviewMetric
                 icon={<MonitorPlay className="h-3.5 w-3.5" />}
                 label="Output"
@@ -1481,6 +1500,10 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
 
           <aside className="review-inspector min-h-0 min-w-0 overflow-hidden border-l border-surface-border bg-surface-raised" aria-label="Workflow inspector">
             <GuidedWorkflowPanel
+              editingSummary={syncedExportPlan?.editing_summary}
+              timedWordCount={transcriptTimeline?.words.length}
+              projectName={projectName}
+              layoutGesture={layoutGesture}
               activeStep={activeWorkflowStep}
               completedStepIds={completedWorkflowSteps}
               onStepChange={setActiveWorkflowStep}
@@ -1510,7 +1533,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
               onLayoutDraftDirtyChange={(dirty, blockId) => {
                 if (dirty) videoRef.current?.pause();
                 setLayoutDraftDirty(dirty);
-                setLayoutDraftBlockId(dirty ? blockId ?? activeEditorialBlock?.id ?? null : null);
+                setLayoutDraftBlockId(blockId ?? null);
               }}
               onPolishPlanUpdated={handlePlanUpdated}
               onSelectedAnnotationChange={setSelectedAnnotationId}
@@ -1605,7 +1628,7 @@ export function ReviewEditor({ videoId, videoFilename, onOpenSettings }: Props) 
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-gray-500">
               <span>{activeWorkflowStep === "layout" ? `${editorialBlocks.length} teaching blocks` : `${segments.length} transcript segments`}</span>
               <span>
-                {syncedExportPlan?.transcript_cut_count ?? visibleTranscriptCuts.length} transcript cuts synced to preview, timeline, and export
+                {syncedExportPlan?.merged_cut_interval_count ?? visibleTranscriptCuts.length} removed intervals synced to preview, timeline, and export
                 {enabledEndCardDuration > 0 ? `, plus ${formatDuration(enabledEndCardDuration)} end card` : ""}
               </span>
             </div>
@@ -1709,6 +1732,7 @@ type LayoutProgramPreviewProps = Pick<
   "onLoadedData" | "onCanPlay" | "onWaiting" | "onError" | "onTimeUpdate" | "onLoadedMetadata" | "onPlay" | "onPause" | "onClick"
 > & {
   src: string;
+  onInsetChange?: (patch:Partial<LayoutPreviewSettings>) => void;
   settings: LayoutPreviewSettings;
   generatedSlidePreview: GeneratedSlidePreview;
   caption?: PolishPreview["captionPolicy"];
@@ -1724,7 +1748,7 @@ type LayoutProgramPreviewProps = Pick<
 };
 
 const LayoutProgramPreview = forwardRef<HTMLVideoElement, LayoutProgramPreviewProps>(function LayoutProgramPreview(
-  { src, settings, caption, captionText, generatedSlidePreview, screenSource, cameraSource, isPlaying, annotations, educationalOverlays, endCards, currentTime, contentDuration, ...videoProps },
+  { src, settings, onInsetChange, caption, captionText, generatedSlidePreview, screenSource, cameraSource, isPlaying, annotations, educationalOverlays, endCards, currentTime, contentDuration, ...videoProps },
   ref,
 ) {
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -1826,6 +1850,8 @@ const LayoutProgramPreview = forwardRef<HTMLVideoElement, LayoutProgramPreviewPr
           height: fittedWidth === null ? undefined : fittedWidth / ratio,
         }}
       >
+      {onInsetChange && settings.layout === "picture_in_picture" &&
+        <InsetHandles settings={settings} apply={onInsetChange} />}
       {/* Keep one stable master element across layout changes, including when
           its visual is hidden. It alone owns audio, time and playback events. */}
       <video
@@ -1880,11 +1906,11 @@ const LayoutProgramPreview = forwardRef<HTMLVideoElement, LayoutProgramPreviewPr
             <EducationalOverlayPreview key={overlay.id} overlay={overlay} />
           ))}
           {caption && captionText && <div style={{
-            position:"absolute", left:"5%", right:"5%", [caption.placement.startsWith("top") ? "top" : "bottom"]:"6%",
+            position:"absolute", left:"5%", right:"5%", [caption.placement.startsWith("top") ? "top" : "bottom"]:`${caption.style.safe_margin_percent ?? 5}%`,
             textAlign:caption.placement.endsWith("left") ? "left" : caption.placement.endsWith("right") ? "right" : "center",
             fontSize:caption.style.font_size*1.6, fontFamily:caption.style.font_family, color:caption.style.primary_color,
             textShadow:`0 1px ${caption.style.outline_width+2}px ${caption.style.outline_color}`
-          }}><span style={{background:caption.style.background === "box" ? "#000c" : undefined,padding:"0.1em 0.35em"}}>{captionText}</span></div>}
+          }}><span style={{background:caption.style.background === "box" ? `rgba(0,0,0,${caption.style.background_opacity ?? .75})` : undefined,padding:"0.1em 0.35em"}}>{captionText}</span></div>}
           {activeEndCard && <EndCardPreview card={activeEndCard} />}
         </div>
       )}
@@ -2245,6 +2271,9 @@ function layoutSettingsFromRenderScene(
     layout,
     cameraShape: scene.camera.shape === "circle" ? "circle" : current.cameraShape,
     cameraCorner: normalizeCameraCorner(scene.camera.corner, current.cameraCorner),
+    cameraSize: scene.camera.size === "small" || scene.camera.size === "large" || scene.camera.size === "medium" ? scene.camera.size : current.cameraSize,
+    cameraMarginPercent:scene.camera.margin_percent ?? current.cameraMarginPercent,
+    cameraPlacement:scene.camera.placement ?? current.cameraPlacement,
     transitionPreset: scene.transition.type || current.transitionPreset,
     transitionDurationSeconds: normalizePreviewTransitionDuration(scene.transition.duration_seconds, current.transitionDurationSeconds),
   };
@@ -2387,26 +2416,50 @@ function cameraShapeClass(shape: LayoutPreviewSettings["cameraShape"]): string {
 }
 
 function cameraInsetStyle(settings: LayoutPreviewSettings): CSSProperties {
-  const margin = `${settings.cameraMarginPercent}%`;
-  const width = settings.cameraSize === "small" ? "18%" : settings.cameraSize === "large" ? "31%" : "24%";
-  const style: CSSProperties = {
-    width,
+  const [w,h] = previewAspectRatio(settings.aspectRatio).split(" / ").map(Number);
+  const aspect = w / h;
+  const maxWidth = 45 / aspect * (settings.cameraShape === "circle" ? 1 : 16 / 9);
+  const width = Math.min(maxWidth, settings.cameraSize === "small" ? 20 : settings.cameraSize === "large" ? 34 : 26);
+  return {
+    width: `${width}%`,
     aspectRatio: settings.cameraShape === "circle" ? "1 / 1" : "16 / 9",
+    [settings.cameraCorner.startsWith("top") ? "top" : "bottom"]: `${settings.cameraMarginPercent * Math.min(aspect,1)}%`,
+    [settings.cameraCorner.endsWith("left") ? "left" : "right"]: `${settings.cameraMarginPercent * Math.min(1/aspect,1)}%`,
   };
+}
 
-  if (settings.cameraCorner.includes("top")) {
-    style.top = margin;
-  } else {
-    style.bottom = margin;
-  }
-
-  if (settings.cameraCorner.includes("left")) {
-    style.left = margin;
-  } else {
-    style.right = margin;
-  }
-
-  return style;
+// The same four anchors, three sizes and safe margin used by the compositor.
+// Commit once on release so a pointer move never produces a sequence of saves.
+function InsetHandles({settings, apply}: {settings: LayoutPreviewSettings; apply: (patch: Partial<LayoutPreviewSettings>) => void}) {
+  const [ghost, setGhost] = useState<Partial<LayoutPreviewSettings> | null>(null);
+  const grip = useRef<{x:number; resize:boolean; bounds:DOMRect; width:number} | null>(null);
+  const current = { ...settings, ...ghost };
+  const start = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    if (event.button !== 0 || !event.currentTarget.parentElement) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    grip.current = {x:event.clientX, resize:(event.target as HTMLElement).dataset.resize === "true",
+      bounds:event.currentTarget.parentElement.getBoundingClientRect(), width:event.currentTarget.getBoundingClientRect().width};
+  };
+  const move = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!grip.current) return;
+    const {x, resize, bounds, width} = grip.current;
+    if (resize) {
+      const ratio = (width + (event.clientX-x)*(settings.cameraCorner.endsWith("right") ? -1 : 1)) / bounds.width;
+      setGhost({ cameraSize:ratio < .23 ? "small" : ratio > .30 ? "large" : "medium" });
+    } else {
+      const px = event.clientX-bounds.left, py = event.clientY-bounds.top;
+      const corner = ((py < bounds.height/2 ? "top_" : "bottom_") + (px < bounds.width/2 ? "left" : "right")) as LayoutPreviewSettings["cameraCorner"];
+      setGhost({cameraCorner:corner});
+    }
+  };
+  return <div style={{...cameraInsetStyle(current), touchAction:"none"}} onPointerDown={start} onPointerMove={move}
+    onPointerCancel={() => {grip.current=null; setGhost(null);}}
+    onPointerUp={() => {if (ghost && grip.current) apply({...ghost, cameraPlacement:"manual"}); grip.current=null;setGhost(null);}}
+    className="absolute z-20 cursor-move rounded-md border border-dashed border-teal-300 hover:ring-2 hover:ring-teal-300"
+    title="Drag to a corner. Drag the square to resize. You can also use the Layout controls.">
+    <span data-resize="true" className={`absolute bottom-0 h-5 w-5 cursor-ew-resize rounded-sm border border-black bg-teal-300 ${settings.cameraCorner.endsWith("right") ? "left-0" : "right-0"}`} />
+  </div>;
 }
 
 function annotationPreviewTransform(position: string): string {

@@ -11,6 +11,7 @@ const responseHeaders=new Set(['content-type','content-length','content-range','
 const mediaPaths = [
  /^\/api\/v1\/videos\/[^/]+\/(?:stream|download|render-plan\/slides\/[^/]+|section-clips\/[^/]+\/download|evidence\/bundle)$/,
  /^\/api\/v1\/projects\/[^/]+\/assets\/[^/]+\/download$/,
+ /^\/api\/v1\/storage\/range\/[^/]+$/,
 ];
 const mediaBufferBytes = 64 * 1024;
 const types:Record<string,string>={'.html':'text/html; charset=utf-8','.js':'text/javascript','.css':'text/css','.json':'application/json','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.woff2':'font/woff2','.ico':'image/x-icon'};

@@ -158,6 +158,25 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
     setStructurePageEnd("");
     return () => { scope.active = false; };
   }, [projectId]);
+  const [checkingSource, setCheckingSource] = useState(false);
+  const [checkError, setCheckError] = useState("");
+  const recheckSource = async () => {
+    const scope = sourceSyncScopeRef.current;
+    if (!scope?.active || !projectId || checkingSource) return;
+    const revision = ++scope.revision;
+    setCheckingSource(true);
+    setCheckError("");
+    try {
+      const result = await api.getProjectReadiness(projectId);
+      if (scope.active && scope === sourceSyncScopeRef.current && revision === scope.revision) {
+        setReadiness(result);
+        if (result.source.valid) setIngestValidation(null);
+      }
+    } catch (e) {
+      if (scope.active && scope === sourceSyncScopeRef.current && revision === scope.revision)
+        setCheckError(api.friendlyErrorMessage(e));
+    } finally { setCheckingSource(false); }
+  };
   const handleSourceSyncSaved = async (assets: ProjectAsset[]) => {
     const scope = sourceSyncScopeRef.current;
     if (!scope || !scope.active || scope.projectId !== projectId || !projectId) return;
@@ -873,6 +892,10 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
           onDelete={handleDeleteMaterial}
         />
 
+        {!importingPrimary && !nativeImportActive && uploadedVideo && <div className="flex flex-wrap items-center gap-3 text-sm">
+          <button className="rounded-md border border-surface-border px-4 py-3" type="button" onClick={() => void recheckSource()} disabled={checkingSource}>{checkingSource ? "Inspecting source…" : "Recheck source"}</button>
+          <span role="status">{checkError || (checkingSource ? "Checking the current file and media tools" : "Project slides guide Layout. The shared reference library is optional.")}</span>
+        </div>}
         {readiness && !importingPrimary && !nativeImportActive && uploadedVideo && <ProjectPreflight readiness={readiness} connectionChecks={connectionChecks} />}
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-surface-border pt-4">
@@ -913,6 +936,10 @@ function IngestFeedback({ validation }: { validation: IngestValidation }) {
 
 function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: ProjectReadiness; connectionChecks?: Record<string, boolean> }) {
   const { source, storage, media, capabilities, transcription } = readiness;
+  const sourceStatus = source.validation_state && ({
+    importing: "Importing", waiting_for_source: "Waiting for source", revalidation_required: "Source changed · Recheck source",
+    blocked: "Blocked · See details below", advisory: "Verified with advisory", verified: "Video verified",
+  })[source.validation_state];
   const storageOk = storage.writable && storage.enough_free_space;
   const videoInfo = [
     media?.resolution,
@@ -934,7 +961,7 @@ function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: Pro
     <section className="space-y-3 rounded-lg border border-surface-border bg-surface-raised p-4" aria-labelledby="project-preflight-title">
       <h3 id="project-preflight-title" className="text-sm font-semibold text-gray-100">Processing readiness</h3>
       <div className="grid gap-2 sm:grid-cols-2">
-        <PreflightItem label="Primary source" ready={source.valid} state={source.valid ? "Video verified" : source.filename ? "Check source" : "Not imported"} detail={videoInfo || source.filename} />
+        <PreflightItem label="Primary source" ready={source.valid} state={sourceStatus || (source.valid ? "Video verified" : source.filename ? "Needs verification · Recheck source" : "Waiting for source")} detail={videoInfo || source.filename} />
         <PreflightItem label="Storage" ready={storageOk} state={storageOk ? "Available" : "Needs attention"} detail={[
           `${formatBytes(storage.free_bytes)} free`,
           storage.estimated_work_bytes != null && `${formatBytes(storage.estimated_work_bytes)} estimated work space`,
@@ -955,6 +982,10 @@ function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: Pro
         })}
       </div>
       {readiness.blockers.map(issue => <p role="alert" key={issue.code} className="text-sm text-red-300">{issue.message} {issue.remediation}</p>)}
+      {!!readiness.materials?.length && <div className="text-xs text-gray-300">
+        <p className="mb-1 font-semibold">Project material extraction</p>
+        {readiness.materials.map(item => <p className="break-words" key={item.asset_id}>{item.filename} · {item.text_extraction_status.replace(/_/g, " ")}</p>)}
+      </div>}
       {readiness.warnings.map(issue => <p key={issue.code} className="text-xs leading-5 text-gray-300">{issue.message} {issue.remediation}</p>)}
       {transcription && transcription.order.length > 0 && (
         <div className="space-y-1 border-t border-surface-border pt-3 text-sm leading-6 text-gray-200">

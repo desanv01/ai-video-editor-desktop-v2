@@ -22,10 +22,10 @@ function load({native, response, saveResult=true, saveError, bridgeResponse, exp
   }
   const window={location:{href:native?'aive://app/index.html':'http://localhost:5173/'},
     setTimeout(fn,ms){calls.timers.push({fn,ms});return calls.timers.length;},clearTimeout(){}};
-  if(native) window.aiveDesktop={async saveResource(apiPath,name,folder){calls.save.push({path:apiPath,name,folder});if(saveError)throw saveError;return saveResult;}};
+  if(native) window.aiveDesktop={async saveExports({resources,projectName,defaultFolder}){calls.save.push({path:resources[0],name:projectName,folder:defaultFolder});if(saveError)throw saveError;return saveResult===null?null:{cancelled:!saveResult,files:saveResult?[{id:'saved',path:'Lecture.txt',canOpen:true,bytes:42}]:[],failures:[]};}};
   const document={body:{appendChild(anchor){anchor.appended=true;}},createElement(tag){assert.equal(tag,'a');const anchor={click(){this.clicked=true;},remove(){this.removed=true;}};calls.anchors.push(anchor);return anchor;}};
   const module={exports:{}};
-  const context={exports:module.exports,module,window,document,URL:TestURL,Headers,Request,Response,FormData,Blob,AbortController,DOMException,TextEncoder,Uint8Array,atob,btoa,
+  const context={exports:module.exports,module,window,document,crypto:require("node:crypto").webcrypto,URL:TestURL,Headers,Request,Response,FormData,Blob,AbortController,DOMException,TextEncoder,Uint8Array,atob,btoa,
     fetch:async(url,options)=>{calls.fetch.push({url,options});if(!response)throw new Error('Unexpected fetch');return response();},
     require(id){
       if(id==='../workspacePreferences')return {readWorkspacePreferences:()=>({export_folder:exportFolder})};
@@ -38,8 +38,8 @@ test('Electron saves all four original formats using the existing bridge without
   const {api,calls}=load({native:true,exportFolder});
   const id='07db0367-a27b-4b27-8940-6cfd1577682a';
   for(const [format,name] of [['txt','original_transcript.txt'],['timestamped_txt','original_transcript_timestamped.txt'],['json','original_transcript.json'],['csv','original_transcript_segments.csv']]) {
-    assert.equal(await api.downloadOriginalTranscript(id,format),true);
-    assert.deepEqual(calls.save.at(-1),{path:`/api/v1/videos/${id}/transcript/export?format=${format}`,name,folder:exportFolder});
+    assert.equal(await api.downloadOriginalTranscript(id,format,'Lecture'),true);
+    assert.deepEqual(calls.save.at(-1),{path:`/api/v1/videos/${id}/transcript/export?format=${format}`,name:"Lecture",folder:exportFolder});
   }
   assert.equal(calls.fetch.length,0);assert.equal(calls.anchors.length,0);assert.equal(calls.blobs.length,0);
 });
@@ -48,7 +48,7 @@ test('Electron cancellation remains false; save failures and invalid bridge resu
   for(const config of [{saveError:new Error('secret process detail')},{saveResult:undefined}]) {
     // Explicit invalid result avoids the fixture default parameter.
     const instance=load({native:true,...config,saveResult:config.saveError?true:null});
-    await assert.rejects(instance.api.downloadEngineResource('/api/v1/videos/a/download','lecture.mp4'),e=>e.code==='DOWNLOAD_SAVE_FAILED'&&!e.message.includes('secret'));
+    await assert.rejects(instance.api.downloadEngineResource('/api/v1/videos/a/download','lecture.mp4'),e=>e.code==='EXPORT_SAVE_FAILED'&&!e.message.includes('secret'));
   }
 });
 test('Electron rejects foreign URLs and non-engine paths before save; safe Unicode suggestions stay bounded',async()=>{
@@ -57,10 +57,10 @@ test('Electron rejects foreign URLs and non-engine paths before save; safe Unico
     await assert.rejects(api.downloadEngineResource(url,'name'),e=>e.code==='DOWNLOAD_URL_REJECTED');
   }
   assert.equal(calls.save.length,0);
-  await api.downloadEngineResource('aive://app/api/v1/videos/a/download?token=public','讲义/😀:*?'.repeat(40)+' .');
-  const name=calls.save[0].name;
-  assert.ok(name.includes('讲义'));assert.ok(name.includes('😀'));assert.ok(name.length<=180);assert.ok(!/[\\/:*?"<>|\x00-\x1f\x7f]/.test(name));assert.ok(!/[. ]$/.test(name));assert.ok(!/[\uD800-\uDBFF]$/.test(name));
-  await api.downloadEngineResource('/api/v1/videos/a/download','..');assert.equal(calls.save[1].name,'export');
+  await api.downloadEngineResource('aive://app/api/v1/videos/a/download','movie.mp4',{projectName:'讲义'.repeat(400)});
+  assert.equal(calls.save[0].name.length,512);
+  // The trusted main process now determines the suggested name and enforces extensions.
+
 });
 test('Browser normalizes the API prefix once and honors Unicode attachment names without claiming completed saves',async()=>{
   const {api,calls}=load({response:()=>new Response('text',{headers:{'Content-Disposition':"attachment; filename*=UTF-8''%E8%AE%B2%E4%B9%89.txt"}})});

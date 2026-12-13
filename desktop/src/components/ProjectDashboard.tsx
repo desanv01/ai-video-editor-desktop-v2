@@ -54,8 +54,8 @@ const STATUS_META: Record<ProjectStatus, { label: string; className: string; ico
   importing: { label: "Importing", className: "border-sky-400/40 bg-sky-500/10 text-sky-200", icon: Loader2 },
   ready: { label: "Ready", className: "border-emerald-400/40 bg-emerald-500/10 text-emerald-200", icon: CheckCircle2 },
   processing: { label: "Processing", className: "border-sky-400/40 bg-sky-500/10 text-sky-200", icon: Loader2 },
-  awaiting_review: { label: "Review", className: "border-amber-400/40 bg-amber-500/10 text-amber-200", icon: Sparkles },
-  completed: { label: "Done", className: "border-emerald-400/40 bg-emerald-500/10 text-emerald-200", icon: CheckCircle2 },
+  awaiting_review: { label: "Review needed", className: "border-amber-400/40 bg-amber-500/10 text-amber-200", icon: Sparkles },
+  completed: { label: "Rendered", className: "border-emerald-400/40 bg-emerald-500/10 text-emerald-200", icon: CheckCircle2 },
   archived: { label: "Archived", className: "border-gray-500/40 bg-gray-500/10 text-gray-400", icon: FolderOpen },
   failed: { label: "Failed", className: "border-red-400/40 bg-red-500/10 text-red-200", icon: AlertCircle },
 };
@@ -287,21 +287,37 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
     onContinue({ project, video: linkedVideo, nextView: "upload" });
   };
 
-  const renameProject = async (project: Project) => {
-    const nextTitle = window.prompt("Rename project", project.title);
-    if (nextTitle === null) return;
-
-    const title = nextTitle.trim();
-    if (!title || title === project.title) return;
-
-    setRenamingProjectId(project.id);
-    setError(null);
+  const renameDialog = useRef<HTMLDialogElement>(null);
+  const [renameTarget, setRenameTarget] = useState<Project | null>(null);
+  const [newTitle, setNewTitle] = useState("");
+  const [renameError, setRenameError] = useState("");
+  const savingRename = useRef(false);
+  const renameProject = (project: Project) => {
+    setRenameTarget(project);
+    setNewTitle(project.title);
+    setRenameError("");
+    renameDialog.current?.showModal();
+    requestAnimationFrame(() => renameDialog.current?.querySelector("input")?.select());
+  };
+  const saveName = async () => {
+    if (!renameTarget || savingRename.current) return;
+    const title = newTitle.trim();
+    if (!title || /[\x00-\x1f\x7f]/.test(title)) {
+      setRenameError("Enter a project name without control characters.");
+      return;
+    }
+    if (title === renameTarget.title) { renameDialog.current?.close(); return; }
+    savingRename.current = true;
+    setRenamingProjectId(renameTarget.id);
+    setRenameError("");
     try {
-      const updated = await api.updateProject(project.id, { title });
-      setProjects(prev => prev.map(item => item.id === project.id ? updated : item));
+      const updated = await api.updateProject(renameTarget.id, { title });
+      setProjects(prev => prev.map(item => item.id === updated.id ? updated : item));
+      renameDialog.current?.close();
     } catch (err) {
-      setError(api.friendlyErrorMessage(err));
+      setRenameError(api.friendlyErrorMessage(err));
     } finally {
+      savingRename.current = false;
       setRenamingProjectId(null);
     }
   };
@@ -341,6 +357,22 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
 
   return (
     <div className="h-full min-w-0 overflow-auto bg-surface text-gray-100">
+      <dialog ref={renameDialog} aria-labelledby="rename-heading" onClose={() => setRenameTarget(null)}
+        onCancel={e => { if (savingRename.current) e.preventDefault(); }}
+        className="m-auto w-[min(26rem,94vw)] rounded-xl border border-surface-border bg-surface-raised p-6 text-gray-100 shadow-2xl backdrop:bg-black/60">
+        <form onSubmit={e => { e.preventDefault(); void saveName(); }}>
+          <h2 id="rename-heading" className="text-lg font-semibold">Rename project</h2>
+          <label htmlFor="new-title" className="mb-2 mt-4 block text-sm">Project name</label>
+          <input id="new-title" value={newTitle} maxLength={160} required disabled={!!renamingProjectId}
+            onChange={e => { setNewTitle(e.target.value); setRenameError(""); }}
+            className="w-full rounded-md border border-surface-border bg-surface p-3 focus:outline-accent" />
+          {renameError && <p role="alert" className="mt-2 text-sm text-red-300">{renameError}</p>}
+          <div className="mt-5 flex justify-end gap-3">
+            <button type="button" className="px-4 py-3" disabled={!!renamingProjectId} onClick={() => renameDialog.current?.close()}>Cancel</button>
+            <button className="rounded-md bg-accent px-5 py-3 font-semibold text-white disabled:opacity-50" disabled={!!renamingProjectId || !newTitle.trim()}>{renamingProjectId ? "Saving…" : "Save"}</button>
+          </div>
+        </form>
+      </dialog>
       <div className="dashboard-layout grid min-h-full min-w-0">
         <section className="dashboard-projects flex min-h-0 min-w-0 flex-col border-surface-border">
           <div className="border-b border-surface-border px-4 py-4 lg:px-6">
@@ -413,7 +445,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
           ) : null}
 
           <div className="min-h-0 flex-1 overflow-auto">
-            {loading ? (
+            {loading && !projects.length ? (
               <div className="flex h-full items-center justify-center text-sm text-gray-400">
                 <Loader2 className="mr-2 h-4 w-4 animate-spin text-accent" />
                 Loading projects
@@ -713,7 +745,7 @@ function ProjectRow({
 function ProjectStatusPill({ status, rendering }: { status: ProjectStatus; rendering?: boolean }) {
   const meta = STATUS_META[status];
   const Icon = meta.icon;
-  const spin = status === "importing" || status === "processing";
+  const spin = rendering || status === "importing" || status === "processing";
   return (
     <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-xs font-medium ${meta.className}`}>
       <Icon className={`h-3.5 w-3.5 ${spin ? "animate-spin" : ""}`} />

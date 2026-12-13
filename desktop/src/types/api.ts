@@ -340,7 +340,21 @@ export interface EditDecisionSegmentOverlay {
   covered_duration: number;
 }
 
+export interface EditingSummary {
+  transcript_cut_count: number;
+  transcript_removed_seconds: number;
+  silence_cut_count: number;
+  silence_removed_seconds: number;
+  whole_segment_cut_count: number;
+  whole_segment_removed_seconds: number;
+  total_edit_count: number;
+  merged_cut_interval_count: number;
+  total_removed_seconds: number;
+  estimated_output_duration_seconds: number;
+}
+
 export interface EditDecisionExportPlan {
+  editing_summary?: EditingSummary;
   source_duration_seconds: number | null;
   estimated_output_duration_seconds: number;
   transcript_cut_count: number;
@@ -486,6 +500,7 @@ export interface LayoutCueCamera {
   shape: CameraShape;
   corner: CameraCorner;
   size: string;
+  placement?: "auto" | "manual";
   margin_percent: number;
   [key: string]: unknown;
 }
@@ -515,6 +530,8 @@ export type CaptionPlacement =
 export type CaptionExportBehavior = "sidecar" | "burn_in" | "sidecar_and_burn_in" | "none";
 
 export interface CaptionStyle {
+  background_opacity?: number;
+  safe_margin_percent?: number;
   font_size: number;
   font_family: string;
   primary_color: string;
@@ -780,6 +797,10 @@ export interface SemanticRenderScene {
     shape: CameraShape | string;
     corner: CameraCorner | string;
     size: string;
+    margin_percent?: number;
+    placement?: "auto" | "manual";
+    collision_warning?: boolean;
+    safe_area_strategy?: string;
   };
   semantic_match: {
     score: number;
@@ -931,6 +952,7 @@ export interface ExportPresetCatalog {
 export type RenderJobStatus = "queued" | "running" | "cancel_requested" | "completed" | "failed" | "cancelled" | string;
 
 export interface RenderJob {
+  eta_seconds?: number | null;
   job_id: string;
   video_id: string;
   preset_id: string | null;
@@ -1074,7 +1096,9 @@ export interface ProjectReadiness extends ProductReadiness {
   video_id: string | null;
   workflow_state: WorkflowState;
   workflow_label: string;
+  materials?: Array<{asset_id:string;filename:string;text_extraction_status:string}>;
   source: {
+    validation_state?: "importing"|"waiting_for_source"|"revalidation_required"|"blocked"|"advisory"|"verified";
     required: boolean;
     valid: boolean;
     filename: string | null;
