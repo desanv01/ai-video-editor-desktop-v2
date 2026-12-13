@@ -35,6 +35,7 @@ _active_checkpoints: set[Path] = set()
 logger = logging.getLogger(__name__)
 
 
+@FFmpegService.verified_video_encoder()
 async def prewarm_render_proxy(
     source_video_path: str,
     *,
@@ -53,6 +54,7 @@ async def prewarm_render_proxy(
     )
 
 
+@FFmpegService.verified_video_encoder()
 async def render_semantic_plan_with_ffmpeg(
     *,
     render_plan: dict[str, Any],

@@ -77,7 +77,18 @@ async def check(folder):
             assert 0<estimate["output_bytes"]<20000000
             await call("/storage/range/"+vid,expected=404)
             await call(base+"/plan/approve","POST",json={"range_start_seconds":-1},expected=422)
-            print("PASS fresh long editor, chapter persistence, deletion, storage and range guards")
+            # An export cancelled while waiting must never start an encoder.
+            from services.render_jobs import create_render_job_with_status, get_latest_render_job, request_render_cancel
+            job, created = create_render_job_with_status(vid, "youtube_1080p")
+            assert created
+            async with videos._render_lane:
+                worker = asyncio.create_task(videos._render_video_bg(vid, job["job_id"]))
+                await asyncio.sleep(.05)
+                assert get_latest_render_job(vid)["status"] == "queued"
+                request_render_cancel(vid)
+                await asyncio.wait_for(worker, timeout=5)
+            assert get_latest_render_job(vid)["status"] == "cancelled"
+            print("PASS fresh long editor, chapters, storage, range guards and queued cancellation")
     finally:
         await dispose_db()
 

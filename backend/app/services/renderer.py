@@ -627,6 +627,7 @@ async def _publish_rendered_file(source_path: str, destination: str, cancel_chec
         _remove_file(partial)
 
 
+@FFmpegService.verified_video_encoder()
 async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str | None = None) -> dict:
     """
     Render the final edited video based on the approved edit plan.

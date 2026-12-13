@@ -11,11 +11,14 @@ import os
 import re
 import subprocess
 from collections import Counter
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, List, Tuple, Optional
 from config import settings
 from services.tooling import ffmpeg_binary, ffprobe_binary
 
 logger = logging.getLogger(__name__)
+_verified_h264_encoder: ContextVar[str | None] = ContextVar("verified_h264_encoder", default=None)
 
 
 class FFmpegService:
@@ -1166,7 +1169,24 @@ class FFmpegService:
         return ["-c:v", "libx264", "-preset", encoder_preset or "veryfast", *FFmpegService._video_quality_args(video_bitrate)]
 
     @staticmethod
+    @asynccontextmanager
+    async def verified_video_encoder():
+        """Use a working encoder for an export and its nested rendering passes."""
+        if _verified_h264_encoder.get() is not None:
+            yield
+            return
+        encoder = await FFmpegService.resolve_video_encoder()
+        token = _verified_h264_encoder.set(encoder)
+        try:
+            yield
+        finally:
+            _verified_h264_encoder.reset(token)
+
+    @staticmethod
     def _preferred_h264_encoder() -> str | None:
+        verified = _verified_h264_encoder.get()
+        if verified is not None:
+            return None if verified == "libx264" else verified
         mode = str(getattr(settings, "FFMPEG_HARDWARE_ACCELERATION", "auto") or "auto").strip().lower()
         if mode in {"off", "none", "false", "cpu", "libx264"}:
             logger.info("FFmpeg HW acceleration explicitly disabled (mode=%s) — using CPU libx264", mode)
@@ -1263,14 +1283,14 @@ class FFmpegService:
                 ffmpeg_binary(), "-y",
                 "-f", "lavfi", "-i", f"testsrc2=size=128x128:rate=1:d=1",
                 "-c:v", encoder_name,
-                "-preset", "p1" if encoder_name == "h264_nvenc" else "veryfast",
-                "-t", "1",
+                "-pix_fmt", "yuv420p", "-frames:v", "1",
                 "-f", "null", "-",
             ]
-            stdout, stderr, code = await FFmpegService._run_process(
-                test_cmd,
-                error_prefix=f"Test encode with {encoder_name}",
-                allow_failure=True,
+            _, stderr, code = await asyncio.wait_for(
+                FFmpegService._run_process(
+                    test_cmd, error_prefix=f"Test encode with {encoder_name}", allow_failure=True,
+                ),
+                timeout=15,
             )
             if code == 0:
                 result["verified"] = True
@@ -1361,6 +1381,9 @@ class FFmpegService:
             "-qp_b",
             "-quality",
             "-rc",
+            "-hwaccel",
+            "-hwaccel_output_format",
+            "-hwaccel_device",
         }
         for index, part in enumerate(cmd):
             if skip_next:
