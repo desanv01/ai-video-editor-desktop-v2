@@ -1930,16 +1930,19 @@ class FFmpegService:
         outline = FFmpegService._ass_color(style.get("outline_color"), "000000")
         outline_width = int(style.get("outline_width") if style.get("outline_width") is not None else 2)
         boxed = style.get("background") == "box"
-        border_style = 4 if boxed else 1
+        # Libass uses its shadow rectangle for boxes with independent opacity.
+        # Retain the original opaque box for legacy styles with no opacity setting.
+        border_style = (4 if "background_opacity" in style else 3) if boxed else 1
         opacity = style.get("background_opacity", 0.75)
         background_alpha = round(255 * (1 - max(0.0, min(1.0, float(opacity))))) if boxed else 255
         alignment = {
             "bottom_left": 1,
             "bottom_center": 2,
             "bottom_right": 3,
-            "top_left": 7,
-            "top_center": 8,
-            "top_right": 9,
+            # FFmpeg subtitles force_style accepts the legacy alignment values.
+            "top_left": 5,
+            "top_center": 6,
+            "top_right": 7,
         }.get(str(placement or "bottom_center"), 2)
         margin = max(0.0, min(20.0, float(style.get("safe_margin_percent", 5.0)))) / 100
         # SRT subtitles use the default libass script resolution, 384 × 288.

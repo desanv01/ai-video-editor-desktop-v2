@@ -224,6 +224,18 @@ class LayoutModeCommandTests(unittest.TestCase):
         self.assertIn("BorderStyle=3", style)
         self.assertIn("PrimaryColour=&H00FCFAF8", style)
 
+    def test_srt_force_style_anchors_with_independent_box_opacity(self):
+        for vertical, first in (("top", 5), ("bottom", 1)):
+            for offset, horizontal in enumerate(("left", "center", "right")):
+                style = FFmpegService._subtitle_force_style(
+                    24, f"{vertical}_{horizontal}",
+                    {"background": "box", "background_opacity": 0.75, "safe_margin_percent": 5},
+                )
+                self.assertIn(f"Alignment={first+offset},", style)
+                self.assertIn("BorderStyle=4", style)
+                self.assertIn("BackColour=&H40000000", style)
+                self.assertIn("MarginV=14", style)
+
     def test_hardware_encoder_auto_prefers_nvenc_when_available(self):
         original_mode = settings.FFMPEG_HARDWARE_ACCELERATION
         original_cache = FFmpegService._encoder_cache
