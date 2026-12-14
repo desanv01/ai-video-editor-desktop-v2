@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import logging
+from time import monotonic
 from typing import Any, Coroutine, TypeVar
 
 from desktop_native.jobs import ACTIVE_JOB_STATUSES, DurableJobStore
@@ -174,15 +176,24 @@ class NativeAnalysisJobs:
         state = "failed"
         finished = asyncio.Event()
         heartbeat = None
+        processing_timing = None
         try:
             if not attempt.stop_state:
                 await asyncio.to_thread(self._store.update_analysis, job_id, self._owner, running=True)
             if not attempt.stop_state:
                 heartbeat = asyncio.create_task(self._heartbeat(video_id, job_id, finished))
+                started_at = datetime.now(timezone.utc)
+                started = monotonic()
                 attempt.worker = asyncio.create_task(self._run(video_id, job, resume=resume))
                 result = await attempt.worker
                 if result.get("status") == "awaiting_review":
                     state = "completed"
+                    if not result.get("review_required"):
+                        processing_timing = {
+                            "started_at": started_at.isoformat(),
+                            "ended_at": datetime.now(timezone.utc).isoformat(),
+                            "total_seconds": monotonic() - started,
+                        }
                 else:
                     error = analysis_error(result.get("error"))
         except asyncio.CancelledError:
@@ -198,6 +209,7 @@ class NativeAnalysisJobs:
                 await asyncio.to_thread(
                     self._store.finish_analysis, job_id, self._owner, attempt.stop_state or state,
                     progress=snapshot_analysis_progress(video_id), error=error,
+                    processing_timing=processing_timing,
                 )
             except Exception as exc:
                 logger.error("Analysis attempt %s could not persist its terminal state (%s)", job_id, type(exc).__name__)
