@@ -59,6 +59,7 @@ from services.export_artifacts import (
     build_provider_mode_trace,
     build_timeline_decision_rows,
     build_timeline_decisions_artifact,
+    finalize_exported_plan,
     TIMELINE_DECISION_CSV_FIELDS,
     write_csv_artifact,
     write_json_artifact,
@@ -1321,7 +1322,7 @@ async def render_final_video(video_id: str, db: AsyncSession, render_job_id: str
             },
             artifact_paths=artifact_paths,
         )
-        write_json_artifact(plan_path, plan_export)
+        write_json_artifact(plan_path, finalize_exported_plan(plan_export))
 
         logger.info(f"  Exported chapters + plan JSON")
 
@@ -2379,7 +2380,7 @@ async def _render_audio_only_export(
             },
             artifact_paths=artifact_paths,
         )
-        write_json_artifact(plan_path, plan_export)
+        write_json_artifact(plan_path, finalize_exported_plan(plan_export))
 
         video.processed_video_path = output_path
         if db is not None:
@@ -3981,7 +3982,7 @@ async def _write_evaluation_artifacts(
     plan.plan_json = plan_payload
     plan_export["edit_plan_payload"] = plan_payload
     plan_export["export_metadata"] = plan_payload.get("export_metadata", {})
-    write_json_artifact(plan_path, plan_export)
+    write_json_artifact(plan_path, finalize_exported_plan(plan_export))
 
     return {
         "quality_report": quality_report,
