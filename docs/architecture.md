@@ -1,53 +1,60 @@
 # Aivora architecture
 
-The current application uses Electron with a React editing workspace and a packaged FastAPI engine. Projects remain local, and AI suggestions become a reviewable plan before rendering.
+Aivora `2.1.0-rebuild.9` is a Windows x64 Electron application. React runs the editing workspace, Electron manages the Windows application and its private engine, and FastAPI owns the project workflow. Projects and exports live on the local machine. Hosted AI providers receive requests when the configured processing mode calls for them.
 
 ```mermaid
 flowchart LR
-    UI[React editing workspace] --> Bridge[Typed preload bridge]
-    Bridge --> Shell[Electron main process]
-    Shell --> Packs[Verified managed components]
-    Shell -->|authenticated loopback| Engine[Packaged FastAPI engine]
-    Engine --> SQL[(SQLite project state)]
-    Engine --> Vectors[(LanceDB retrieval)]
-    Engine --> Media[Media and export files]
-    Engine --> Providers[Configured AI providers]
+    UI[React editing workspace] -->|Typed preload actions| Shell[Electron main]
+    UI -->|aive API and media requests| Shell
+    Shell -->|Authenticated loopback| Engine[FastAPI engine]
+    Shell --> Packs[Managed component preparation]
     Packs --> Engine
+    Engine --> SQL[(SQLite project and job state)]
+    Engine --> Vectors[(LanceDB retrieval)]
+    Engine --> Files[Local media, models and exports]
+    Engine --> Providers[Configured AI providers]
 ```
 
-## Runtime
+## Electron and the native engine
 
-| Layer | Current implementation |
+Electron 44.5.1 serves the bundled React 19, TypeScript, Vite and Tailwind interface at `aive://app/`. Its renderer uses context isolation and sandboxing with Node integration disabled. The typed preload handles actions such as dialogs, preparation, credential changes and downloads. Electron main proxies `aive://app/api/v1/` requests to the engine and streams media and downloads, including range responses for playback.
+
+Electron main owns the activated engine process. It starts the packaged PyInstaller onedir executable on a dynamically assigned loopback port, verifies the authenticated child handshake, then checks API and database readiness. The renderer receives neither the engine port nor its bearer token. Electron uses `safeStorage` for provider credentials and synchronizes them to the authenticated engine session in memory. A configured credential and a successful provider call are separate states.
+
+## Processing and review
+
+1. **Transcription** creates the source transcript and timestamps. Transcript indexing follows so retrieval can support the next stages.
+2. **Content Understanding** creates the editable transcript segments and content analysis.
+3. **Fluency** analyzes delivery, pauses and filler words. **Visual Structure** analyzes scenes, slides and source material. These two agents can compute in parallel after Content Understanding has saved the segments.
+4. **Edit Planning** combines the results into a reviewable plan. Analysis completes at **Awaiting Review**, with teacher decisions and approval handled separately.
+
+The user-facing stages are **Transcribe → Clean → Sections → Layout → Polish → Export**. The approved plan and current teacher decisions drive a separate render job. Managed FFmpeg renders media and emits the configured export artifacts. Original transcript downloads use the source transcript independently of cuts, reordering and final rendering. [Export formats and editing evidence](exports.md)
+
+## Storage and component preparation
+
+| Location under `%LOCALAPPDATA%\AIVE\Desktop` | Contents |
 | --- | --- |
-| Interface | React 19, TypeScript, Vite, Tailwind, six editing stages |
-| Shell | Electron 44.5.1; sandboxed renderer, context isolation, typed preload |
-| Engine | Python 3.12/FastAPI, separate supervised process |
-| Storage | SQLite project state and durable jobs; LanceDB vectors |
-| Media | Managed FFmpeg/FFprobe; LibreOffice document conversion |
-| Transcription | Hosted adapters and prepared whisper.cpp runtime/model |
-| Credentials | Main-process encrypted storage and private engine-session synchronization |
-| Setup | Versioned component manifest, size/hash checks, confined extraction, probes, activation and recovery |
+| `Shell` | Electron/Chromium user data |
+| `Data\Config\engine.sqlite3` | SQLite project, transcript, edit-plan and durable job state |
+| `Data\VectorStore` | LanceDB retrieval index |
+| `Data\Uploads`, `Data\Projects`, `Data\Models`, `Data\Exports` | Managed media, projects, models and generated files |
+| `Data\Backups`, `Data\Temp`, `Data\Logs` | Backend backups, scratch files and logs |
+| `Components`, `State`, `Cache`, `Logs` | Installed component versions, controller state, acquisition cache and shell diagnostics |
 
-The five processing agents retain their content, fluency, section, visual, and planning responsibilities. The editor exposes Transcribe, Clean, Sections, Layout, Polish, and Export. Approval and manual overrides remain part of the workflow.
+Native SQLite uses WAL, foreign keys and short write transactions. Restart recovery marks interrupted processing as recoverable. The original Docker service's PostgreSQL and Qdrant paths are maintained separately. Assisted per-user NSIS uninstall preserves application data by default.
+
+The installer bundles the Engine and Whisper small archives. First preparation obtains the pinned Microsoft VC runtime, FFmpeg and LibreOffice packages directly from their suppliers through verified HTTPS sources, with reuse of a verified cache. The controller verifies archive size and SHA-256, prepares tools in owned directories, composes the private VC runtime for its consumers, runs probes, and activates verified versions. The packaged application carries Python and uses managed tools. Hosted features still require their configured providers and connectivity. [Component manifest](../contracts/rebuild/components.json)
 
 ## Repository map
 
 | Path | Purpose |
 | --- | --- |
 | `desktop/src/` | Editing interface and native bridge integration |
-| `desktop/electron/` | Main/preload processes, setup, credentials, engine supervision |
-| `desktop/electron-builder.yml` | Current Windows installer configuration |
-| `backend/app/` | API, agents, providers, processing, retrieval, rendering |
-| `backend/app/desktop_native/` | Native startup, storage, jobs, private session integration |
-| `backend/tests/` | Backend regression tests |
-| `contracts/rebuild/` | Current runtime and component contracts |
-| `scripts/rebuild/` | Packaging and focused runtime checks |
-| `fixtures/` | Synthetic media and component fixtures |
-| `docs/assets/` | Aivora vector brand assets |
-| `.github/` | CI and issue/PR templates |
+| `desktop/electron/` | Main/preload processes, preparation, credentials and engine supervision |
+| `desktop/electron-builder.yml`, `desktop/installer/` | Current Windows installer configuration and setup handoff |
+| `backend/native_engine.py`, `backend/app/desktop_native/` | Native startup, SQLite, jobs, retrieval and private session integration |
+| `backend/app/agents/`, `backend/app/services/`, `backend/app/api/` | Processing pipeline, rendering and domain APIs |
+| `contracts/rebuild/`, `scripts/rebuild/` | Current runtime contracts, build scripts and focused checks |
+| `desktop/src-tauri/`, `scripts/desktop-v2/`, `docs/desktop-v2/` | Retained Tauri shell and historical installer path |
 
-`desktop/src-tauri/`, `contracts/desktop-v2/`, `scripts/desktop-v2/`, and `docs/desktop-v2/` retain the older Tauri implementation and checks. They are not the current Electron installation route. Internal `AIVE` storage names, environment variables, schemas, and component IDs remain stable for compatibility.
-
-## Release boundaries
-
-The current manifest is backed by exact archive inventories; those archives must accompany a usable handoff. CI builds and checks the shell and backend, but does not establish live-provider, GPU, other-laptop, signing, or installed six-stage acceptance. Consult [runtime contracts](rebuild/CONTRACTS.md) and the release's actual qualification before distribution.
+[Development and checks](development.md) · [Windows builds and packaging](building.md)

@@ -29,3 +29,5 @@ For documentation, verify links, assets, commands, and feature claims. For runti
 ## Pull requests
 
 Describe the concrete problem, resulting behavior, checks performed, and material limitations. Build success does not establish installed workflow, clean-machine, provider, GPU, or signing results. Keep credentials, signing material, user databases, media, generated installers, and runtime archives out of Git.
+
+See [development](docs/development.md) for the active Windows workflow, [building](docs/building.md) for packaging prerequisites and [security](SECURITY.md) for private reporting. State the version and distinguish installed evidence from build-only results. Use invented data for documentation captures.
