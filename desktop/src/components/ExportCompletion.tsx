@@ -37,7 +37,7 @@ const additionalArtifacts = [
 ] as const;
 
 function formatDuration(seconds: number): string {
-  const whole = Math.floor(seconds);
+  const whole = Math.round(seconds);
   const minutes = Math.floor(whole / 60);
   return `${minutes}:${String(whole % 60).padStart(2, "0")}`;
 }

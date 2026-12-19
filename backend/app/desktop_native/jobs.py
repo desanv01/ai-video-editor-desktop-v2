@@ -388,17 +388,31 @@ class DurableJobStore:
             connection.commit()
 
     def _end_analysis(self, connection, row: sqlite3.Row, state: str, *, progress: dict | None = None,
-                      error: str | None = None) -> None:
+                      error: str | None = None, processing_timing: dict | None = None) -> None:
         now = _now()
         job_id = row["job_id"]
         result = json.loads(row["result_json"] or "{}")
         if progress is not None:
             result["progress"] = progress
         result["completed_at"] = now
-        if state == "completed" and not connection.execute(
-            "SELECT 1 FROM edit_plans WHERE video_id = ?", (row["video_id"],)
-        ).fetchone():
-            state = "failed"
+        if state == "completed":
+            plan = connection.execute(
+                "SELECT plan_json FROM edit_plans WHERE video_id = ?", (row["video_id"],)
+            ).fetchone()
+            if plan is None:
+                state = "failed"
+            elif processing_timing is not None:
+                payload = json.loads(plan["plan_json"] or "null")
+                if isinstance(payload, dict):
+                    metadata = payload.get("metadata")
+                    payload["metadata"] = {
+                        **(metadata if isinstance(metadata, dict) else {}),
+                        "processing_timing": processing_timing,
+                    }
+                    connection.execute(
+                        "UPDATE edit_plans SET plan_json = ? WHERE video_id = ?",
+                        (_json(payload), row["video_id"]),
+                    )
         failure = (error if state == "failed" else None) or ANALYSIS_TERMINAL_ERRORS.get(state)
         connection.execute(
             "UPDATE desktop_jobs SET status = ?, result_json = ?, error = ?, updated_at = ? WHERE job_id = ?",
@@ -410,7 +424,7 @@ class DurableJobStore:
         self._event(connection, job_id, state, {"status": state}, now)
 
     def finish_analysis(self, job_id: str, owner: str, state: str, *, progress: dict | None = None,
-                        error: str | None = None) -> None:
+                        error: str | None = None, processing_timing: dict | None = None) -> None:
         with self._lock, self._session() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(_ANALYSIS_SELECT + "WHERE a.job_id = ? AND a.owner = ?", (job_id, owner)).fetchone()
@@ -418,7 +432,8 @@ class DurableJobStore:
                 return
             if row["status"] == "cancel_requested" and state != "interrupted":
                 state = "cancelled"
-            self._end_analysis(connection, row, state, progress=progress, error=error)
+            self._end_analysis(connection, row, state, progress=progress, error=error,
+                               processing_timing=processing_timing)
             connection.commit()
 
     def _recover_analysis(self, connection) -> int:

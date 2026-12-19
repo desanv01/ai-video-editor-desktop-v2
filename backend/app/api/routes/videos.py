@@ -115,6 +115,7 @@ from services.export_artifacts import (
     build_timeline_decisions_artifact,
     create_artifact_bundle,
     reusable_artifact_bundle,
+    shareable_artifact_bytes,
     EvidenceBundleCancelled,
     TIMELINE_DECISION_CSV_FIELDS,
     write_csv_artifact,
@@ -2418,16 +2419,17 @@ async def download_chapters(video_id: str):
 @router.get("/videos/{video_id}/plan/export", tags=["Export"])
 async def download_plan_export(video_id: str):
     """Download the full edit plan as JSON for inspection and reproducibility."""
-    from fastapi.responses import FileResponse
-
-    path = os.path.join(settings.VIDEO_STORAGE_PATH, f"{video_id}_edit_plan.json")
-    if not os.path.exists(path):
-        raise HTTPException(404, "Plan export not available yet — render the video first")
-
-    return FileResponse(
-        path=path,
+    filename = f"{video_id}_edit_plan.json"
+    path = Path(settings.VIDEO_STORAGE_PATH) / filename
+    try:
+        stored = await asyncio.to_thread(path.read_bytes)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Plan export not available yet — render the video first") from exc
+    content = await asyncio.to_thread(shareable_artifact_bytes, stored, filename, "plan_json")
+    return Response(
+        content,
         media_type="application/json",
-        filename=f"{video_id}_edit_plan.json",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}"},
     )
 
 
@@ -2827,7 +2829,7 @@ async def _evidence_bundle_revision(video_id: str, db: AsyncSession) -> str:
             except FileNotFoundError:
                 continue
             fingerprints.append((kind, path, stat.st_size, stat.st_mtime_ns))
-    revision = ("r7-evidence-v1", video.id, video.updated_at, video.edit_plan.updated_at,
+    revision = ("r8-portable-evidence-v1", video.id, video.updated_at, video.edit_plan.updated_at,
                 getattr(settings_record, "updated_at", None), transcript_id, segments, fingerprints)
     return sha256(repr(revision).encode("utf-8")).hexdigest()
 

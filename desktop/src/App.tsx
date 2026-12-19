@@ -280,6 +280,7 @@ export function BrowserEditorApp({ nativeMode = false }: { nativeMode?: boolean 
         )}
         {view === "upload" && (
           <UploadPanel
+            onOpenSettings={openSettings}
             connectionChecks={connectionChecks}
             settingsOpen={settingsOpen || nativeModelsOpen}
             project={selectedProject}

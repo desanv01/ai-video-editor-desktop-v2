@@ -6,10 +6,11 @@ import json
 import math
 import os
 import csv
+import re
 import tempfile
 import zipfile
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable
 from services.transcript_exports import TRANSCRIPT_EXPORT_FORMATS
@@ -56,6 +57,113 @@ MEDIA_TYPES = {
 }
 
 
+_LOCAL_PATH_START = r"(?:file:(?:/{1,3}|\\)|[A-Za-z]:[/\\]|\\{2}|//|/)"
+_QUOTED_LOCAL_PATH = re.compile(
+    rf"""(?P<quote>["'`])(?P<path>{_LOCAL_PATH_START}[^\r\n]+?)(?P=quote)""",
+    re.IGNORECASE,
+)
+_PATH_WORD = r"""[^\s/\\<>"'`|;,()[\]{}]+"""
+_PATH_COMPONENT = rf"(?:{_PATH_WORD}[ ])*{_PATH_WORD}"
+_LOCAL_PATH_IN_TEXT = re.compile(
+    rf"(?<![\w.:/\\<]){_LOCAL_PATH_START}(?:{_PATH_COMPONENT}[/\\]+)*"
+    rf"(?:{_PATH_COMPONENT}\.[A-Za-z0-9]{{1,12}}\b|{_PATH_WORD})",
+    re.IGNORECASE,
+)
+_LOCAL_PATH_VALUE = re.compile(rf"^{_LOCAL_PATH_START}", re.IGNORECASE)
+
+
+def _portable_filename(path: str) -> str:
+    name = re.split(r"[/\\]+", path.rstrip("/\\"))[-1]
+    if name in {"", ".", ".."} or re.fullmatch(r"[A-Za-z]:", name):
+        return "[local path]"
+    return name
+
+
+def _portable_text(text: str) -> str:
+    text = _QUOTED_LOCAL_PATH.sub(
+        lambda match: match["quote"] + _portable_filename(match["path"]) + match["quote"],
+        text,
+    )
+    return _LOCAL_PATH_IN_TEXT.sub(lambda match: _portable_filename(match[0]), text)
+
+
+def shareable_value(value: Any) -> Any:
+    """Return a copy suitable for sharing, retaining portable names and identifiers."""
+    if isinstance(value, PurePath):
+        value = str(value)
+    if isinstance(value, str):
+        if _LOCAL_PATH_VALUE.match(value) and "\n" not in value and "\r" not in value:
+            return _portable_filename(value)
+        return _portable_text(value)
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            portable_key = shareable_value(key)
+            if portable_key != key:
+                suffix = 2
+                original = portable_key
+                while portable_key in result or portable_key in value:
+                    portable_key = f"{original} ({suffix})"
+                    suffix += 1
+            result[portable_key] = shareable_value(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [shareable_value(item) for item in value]
+    return value
+
+
+def finalize_exported_plan(payload: dict[str, Any]) -> dict[str, Any]:
+    """Align the published estimates to the synchronized timeline in this export."""
+    synchronization = dict_value(payload.get("transcript_edit_sync"))
+    duration = dict_value(synchronization.get("export_plan")).get("estimated_output_duration_seconds")
+    if duration is None:
+        return payload
+
+    def with_duration(values: Any, key: str, historical_key: str) -> dict[str, Any]:
+        result = dict(dict_value(values))
+        previous = result.get(key)
+        if previous is not None and previous != duration:
+            result.setdefault(historical_key, previous)
+        result[key] = duration
+        return result
+
+    editable_payload = dict(dict_value(payload.get("edit_plan_payload")))
+    editable_payload["summary"] = with_duration(
+        editable_payload.get("summary"), "estimated_duration_seconds", "pre_sync_estimated_duration_seconds",
+    )
+    export_metadata = with_duration(
+        editable_payload.get("export_metadata") or payload.get("export_metadata"),
+        "estimated_output_duration_seconds", "pre_sync_estimated_output_duration_seconds",
+    )
+    if isinstance(export_metadata.get("render"), dict):
+        export_metadata["render"] = with_duration(
+            export_metadata["render"],
+            "estimated_output_duration_seconds", "pre_sync_estimated_output_duration_seconds",
+        )
+    editable_payload["export_metadata"] = export_metadata
+    return {
+        **payload,
+        "plan": with_duration(payload.get("plan"), "estimated_duration", "pre_sync_estimated_duration"),
+        "edit_plan_payload": editable_payload,
+        "export_metadata": export_metadata,
+    }
+
+
+def shareable_artifact_bytes(data: bytes, filename: str, kind: str) -> bytes:
+    """Sanitize a retained text export without rewriting any local source file."""
+    extension = Path(filename).suffix.lower()
+    if extension == ".json":
+        document = json.loads(data)
+        final = finalize_exported_plan(document) if kind == "plan_json" and isinstance(document, dict) else document
+        portable = shareable_value(final)
+        if document == portable:
+            return data
+        return (json.dumps(portable, indent=2) + "\n").encode("utf-8")
+    content = data.decode("utf-8")
+    portable = _portable_text(content)
+    return data if portable == content else portable.encode("utf-8")
+
+
 def artifact_records(artifact_paths: dict[str, str | None], *, pending: set[str] | None = None) -> list[dict[str, Any]]:
     """Return stable artifact metadata for export manifests and edit-plan JSON."""
     records: list[dict[str, Any]] = []
@@ -91,13 +199,13 @@ def media_type_for_path(path: str | None) -> str:
 def write_json_artifact(path: str, payload: dict[str, Any]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, default=str)
+        json.dump(shareable_value(payload), handle, indent=2, default=str)
 
 
 def write_text_artifact(path: str, content: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
-        handle.write(content)
+        handle.write(_portable_text(content))
 
 
 def write_csv_artifact(path: str, rows: Iterable[dict[str, Any]], fieldnames: list[str]) -> None:
@@ -106,7 +214,7 @@ def write_csv_artifact(path: str, rows: Iterable[dict[str, Any]], fieldnames: li
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         for row in rows:
-            writer.writerow(row)
+            writer.writerow(shareable_value(row))
 
 
 def build_editing_evidence_artifact(
@@ -235,6 +343,7 @@ def build_editing_evidence_artifact(
 
 def build_evidence_markdown(evidence: dict[str, Any]) -> str:
     """Build a human-readable summary for demos and supervisor review."""
+    evidence = shareable_value(evidence)
     video = dict_value(evidence.get("video"))
     metrics = dict_value(evidence.get("metrics_summary"))
     provider = dict_value(evidence.get("provider_trace"))
@@ -612,7 +721,7 @@ def create_artifact_bundle(
     """Create and verify a ZIP before atomically publishing it."""
     os.makedirs(os.path.dirname(bundle_path), exist_ok=True)
     included = [
-        {**artifact, "bundle_filename": os.path.basename(artifact.get("filename") or artifact["path"])}
+        {**artifact, "bundle_filename": _portable_filename(artifact.get("filename") or artifact["path"])}
         for artifact in artifacts
         if isinstance(artifact, dict) and artifact.get("path") and os.path.isfile(artifact["path"])
     ]
@@ -623,6 +732,8 @@ def create_artifact_bundle(
         raise ValueError("Evidence archive contains duplicate artifact filenames")
     total = sum(stat.st_size for stat in expected.values())
     stored_extensions = {".mp4", ".m4a", ".mp3", ".aac", ".mov", ".webm", ".mkv", ".ogg", ".opus", ".flac"}
+    text_extensions = {".json", ".md", ".csv", ".txt", ".srt", ".vtt"}
+    archived_sizes = {}
     chunk_size = 1024 * 1024
     fd, temporary = tempfile.mkstemp(prefix=".evidence-", suffix=".zip", dir=os.path.dirname(bundle_path))
     os.close(fd)
@@ -632,26 +743,42 @@ def create_artifact_bundle(
             bundle.comment = revision.encode("ascii")
             for artifact in included:
                 path, filename = artifact["path"], artifact["bundle_filename"]
+                extension = Path(filename).suffix.lower()
                 info = zipfile.ZipInfo(filename)
-                info.compress_type = (zipfile.ZIP_STORED if Path(filename).suffix.lower() in stored_extensions
+                info.compress_type = (zipfile.ZIP_STORED if extension in stored_extensions
                                       else zipfile.ZIP_DEFLATED)
+                if cancelled():
+                    raise EvidenceBundleCancelled()
                 with open(path, "rb") as source, bundle.open(info, "w", force_zip64=True) as destination:
-                    while data := source.read(chunk_size):
+                    if extension in text_extensions:
+                        data = source.read()
+                        portable = shareable_artifact_bytes(data, filename, artifact["kind"])
                         if cancelled():
                             raise EvidenceBundleCancelled()
-                        destination.write(data)
+                        destination.write(portable)
+                        archived_sizes[filename] = len(portable)
                         processed += len(data)
                         if on_progress:
                             on_progress("adding", processed, total, filename)
+                    else:
+                        archived_sizes[filename] = expected[filename].st_size
+                        while data := source.read(chunk_size):
+                            if cancelled():
+                                raise EvidenceBundleCancelled()
+                            destination.write(data)
+                            processed += len(data)
+                            if on_progress:
+                                on_progress("adding", processed, total, filename)
                 actual = os.stat(path)
                 stat = expected[filename]
                 if (stat.st_size, stat.st_mtime_ns) != (actual.st_size, actual.st_mtime_ns):
                     raise OSError(f"Artifact changed during archive creation: {filename}")
 
         checked = 0
+        archived_total = sum(archived_sizes.values())
         with zipfile.ZipFile(temporary) as bundle:
             for info in bundle.infolist():
-                if info.file_size != expected[info.filename].st_size:
+                if info.file_size != archived_sizes[info.filename]:
                     raise OSError(f"Unexpected size for archived artifact: {info.filename}")
                 # Reading each member to EOF validates its CRC.
                 with bundle.open(info) as entry:
@@ -660,7 +787,7 @@ def create_artifact_bundle(
                             raise EvidenceBundleCancelled()
                         checked += len(data)
                         if on_progress:
-                            on_progress("verifying", checked, total, info.filename)
+                            on_progress("verifying", checked, archived_total, info.filename)
         if cancelled():
             raise EvidenceBundleCancelled()
         os.replace(temporary, bundle_path)

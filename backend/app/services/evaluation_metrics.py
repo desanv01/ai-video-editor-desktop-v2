@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from datetime import datetime, timezone
+from math import isfinite
+from pathlib import Path
+import re
 from typing import Any, Iterable
 
 from services.layout_model import normalize_layout_cues
@@ -58,6 +60,8 @@ def build_evaluation_metrics(
     filler_dead_air = _filler_dead_air_removal(plan, segment_list)
     segment_quality = _segment_quality(segment_list)
     override_rate = _user_override_rate(segment_list)
+    processing_time = _processing_time(video, plan, payload)
+    layout_correctness = _layout_correctness(payload, original_duration)
 
     return {
         "schema_version": EVALUATION_METRICS_SCHEMA_VERSION,
@@ -66,7 +70,7 @@ def build_evaluation_metrics(
             segments=segment_list,
             original_duration=original_duration,
         ),
-        "processing_time": _processing_time(video, plan),
+        "processing_time": processing_time,
         "cost": _cost_estimate(
             transcript=transcript,
             plan_payload=payload,
@@ -75,7 +79,7 @@ def build_evaluation_metrics(
         "duration_reduction": duration_reduction,
         "filler_dead_air_removal": filler_dead_air,
         "segment_quality": segment_quality,
-        "layout_correctness": _layout_correctness(payload, original_duration),
+        "layout_correctness": layout_correctness,
         "user_override_rate": override_rate,
         "summary": {
             "transcription_accuracy_proxy_score": _score_value(_transcription_accuracy_proxy(
@@ -83,7 +87,7 @@ def build_evaluation_metrics(
                 segments=segment_list,
                 original_duration=original_duration,
             )),
-            "processing_time_seconds": _nullable_round(_processing_time(video, plan).get("total_seconds"), 3),
+            "processing_time_seconds": processing_time["total_seconds"],
             "estimated_cost_usd": _nullable_round(_cost_estimate(
                 transcript=transcript,
                 plan_payload=payload,
@@ -93,7 +97,7 @@ def build_evaluation_metrics(
             "filler_removal_rate": filler_dead_air["filler_removal_rate"],
             "dead_air_removal_rate": filler_dead_air["dead_air_removal_rate"],
             "segment_quality_score": segment_quality["score"],
-            "layout_correctness_score": _layout_correctness(payload, original_duration)["score"],
+            "layout_correctness_score": layout_correctness["score"],
             "teacher_override_rate": override_rate["override_rate"],
         },
     }
@@ -147,7 +151,7 @@ def _transcription_accuracy_proxy(
     }
 
 
-def _processing_time(video: Any | None, plan: Any) -> dict[str, Any]:
+def _processing_time(video: Any | None, plan: Any, payload: dict[str, Any]) -> dict[str, Any]:
     started_at = _datetime_value(getattr(video, "created_at", None))
     candidates = [
         _datetime_value(getattr(plan, "updated_at", None)),
@@ -156,11 +160,16 @@ def _processing_time(video: Any | None, plan: Any) -> dict[str, Any]:
     ]
     ended_at = max((item for item in candidates if item is not None), default=None)
     project_elapsed_seconds = (ended_at - started_at).total_seconds() if started_at and ended_at and ended_at >= started_at else None
+    persisted_metadata = _dict_value(_dict_value(getattr(plan, "plan_json", None)).get("metadata"))
+    metadata = _dict_value(payload.get("metadata"))
+    timing = _dict_value(metadata.get("processing_timing", persisted_metadata.get("processing_timing")))
+    elapsed = timing.get("total_seconds")
+    available = type(elapsed) in (float, int) and isfinite(elapsed) and elapsed >= 0
     return {
-        "started_at": None,
-        "ended_at": None,
-        "total_seconds": None,
-        "source": "unavailable_no_persisted_processing_timing",
+        "started_at": timing.get("started_at") if available else None,
+        "ended_at": timing.get("ended_at") if available else None,
+        "total_seconds": round(elapsed, 3) if available else None,
+        "source": "automatic_processing_attempt" if available else "unavailable_no_persisted_processing_timing",
         "project_started_at": started_at.isoformat() if started_at else None,
         "project_ended_at": ended_at.isoformat() if ended_at else None,
         "project_elapsed_seconds": _nullable_round(project_elapsed_seconds, 3),
@@ -300,7 +309,7 @@ def _layout_correctness(plan_payload: dict[str, Any], duration_seconds: float | 
 
     coverage = _cue_coverage(cues, duration_seconds)
     valid_timing_count = sum(1 for cue in cues if _valid_cue_timing(cue))
-    source_rate = _enabled_source_reference_rate(cues)
+    source_rate = _enabled_source_reference_rate(cues, plan_payload)
     if coverage < 0.95 and duration_seconds:
         warnings.append("layout_timeline_coverage_below_95_percent")
     if valid_timing_count < len(cues):
@@ -370,9 +379,13 @@ def _valid_cue_timing(cue: dict[str, Any]) -> bool:
     return start is not None and (end is None or end >= start)
 
 
-def _enabled_source_reference_rate(cues: list[dict[str, Any]]) -> float | None:
+def _enabled_source_reference_rate(cues: list[dict[str, Any]], plan_payload: dict[str, Any]) -> float | None:
     enabled_refs = 0
     refs_with_asset = 0
+    render_plan = _dict_value(plan_payload.get("render_plan"))
+    visual_analysis = _dict_value(plan_payload.get("visual_analysis"))
+    slide_cues = _records(plan_payload.get("slide_cues")) or _records(render_plan.get("slide_cues"))
+    slides = _records(render_plan.get("slides")) + _records(visual_analysis.get("slide_assets"))
     for cue in cues:
         for source in _dict_value(cue.get("sources")).values():
             if not isinstance(source, dict) or not source.get("enabled"):
@@ -380,11 +393,85 @@ def _enabled_source_reference_rate(cues: list[dict[str, Any]]) -> float | None:
             if source.get("role") == "audio":
                 continue
             enabled_refs += 1
-            if source.get("asset_id"):
+            if source.get("track") == "generated_slides":
+                if _valid_generated_slide_source(cue, source, slide_cues, slides):
+                    refs_with_asset += 1
+            elif source.get("asset_id"):
                 refs_with_asset += 1
     if enabled_refs == 0:
         return None
     return _rate(refs_with_asset, enabled_refs)
+
+
+def _valid_generated_slide_source(
+    cue: dict[str, Any], source: dict[str, Any], slide_cues: list[dict[str, Any]], slides: list[dict[str, Any]],
+) -> bool:
+    if any(source.get(key) is not None for key in (
+        "slide_id", "slide_index", "source_asset_id", "source_reference_index", "reference_index",
+    )):
+        return _available_slide(source, slides)
+    start = cue["start_time"]
+    end = cue["end_time"]
+    selected = [
+        item for item in slide_cues
+        if (item_start := _first_number(item.get("start_time"), item.get("time_seconds"))) is not None
+        and (end is None or item_start < end)
+        and ((item_end := _first_number(item.get("end_time"))) is None or item_end > start)
+    ]
+    return bool(selected) and all(_available_slide(item, slides) for item in selected)
+
+
+def _available_slide(reference: dict[str, Any], slides: list[dict[str, Any]]) -> bool:
+    if reference.get("slide_relation") in {"unrelated", "uncertain"}:
+        return False
+    slide_id = reference.get("slide_id")
+    raw_index = reference.get("slide_index")
+    raw_page = reference.get("source_reference_index", reference.get("reference_index"))
+    index = _nonnegative_index(raw_index)
+    page = _nonnegative_index(raw_page)
+    asset_id = reference.get("source_asset_id") or (reference.get("asset_id") if raw_page is not None else None)
+    if (raw_index is not None and index is None) or (raw_page is not None and not page):
+        return False
+    if bool(asset_id) != (page is not None):
+        return False
+    if not slide_id and not asset_id and index is None:
+        return False
+
+    for slide in slides:
+        image_path = slide.get("image_path")
+        if not isinstance(image_path, str) or not image_path:
+            continue
+        if slide_id and slide_id != (slide.get("id") or slide.get("slide_id")):
+            continue
+        candidate_index = _nonnegative_index(slide.get("slide_index"))
+        if index is not None and (candidate_index is not None or not (slide_id or asset_id)) and candidate_index != index:
+            continue
+        image = Path(image_path)
+        candidate_asset = slide.get("source_asset_id")
+        candidate_page = _nonnegative_index(slide.get("source_reference_index", slide.get("reference_index")))
+        if slide_id and (not candidate_asset or not candidate_page):
+            continue
+        if asset_id:
+            if candidate_asset or candidate_page is not None:
+                if asset_id != candidate_asset or page != candidate_page:
+                    continue
+            elif not (image.parent.name == str(asset_id) and image.name == f"page_{page - 1:03d}.png"):
+                # Older per-page records kept only the index and the image path.
+                continue
+        if image.is_file():
+            return True
+    return False
+
+
+def _nonnegative_index(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    number = _first_number(value)
+    return int(number) if number is not None and number.is_integer() and number >= 0 else None
+
+
+def _records(value: Any) -> list[dict[str, Any]]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
 def _estimated_duration_from_actions(segments: list[Any]) -> float:

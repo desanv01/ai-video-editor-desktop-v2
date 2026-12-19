@@ -622,7 +622,9 @@ async def _run_slide_alignment(
                 "document_preflight": document_preflight,
                 "document_compatibility": _document_coverage(editorial_blocks, len(pages)),
                 "slide_assets": [
-                    {"slide_index": index, "image_path": page.get("image_path"), "text": page.get("text", "")}
+                    {"slide_index": index, "image_path": page.get("image_path"), "text": page.get("text", ""),
+                     "source_asset_id": page.get("source_asset_id"),
+                     "source_reference_index": page.get("source_reference_index")}
                     for index, page in enumerate(pages)
                 ],
                 "structure_reference_count": context.structure_reference_count,
@@ -701,7 +703,9 @@ async def _run_slide_alignment(
         "document_preflight": document_preflight,
         "document_compatibility": _document_coverage(fallback_blocks, len(pages)),
         "slide_assets": [
-            {"slide_index": index, "image_path": page.get("image_path"), "text": page.get("text", "")}
+            {"slide_index": index, "image_path": page.get("image_path"), "text": page.get("text", ""),
+             "source_asset_id": page.get("source_asset_id"),
+             "source_reference_index": page.get("source_reference_index")}
             for index, page in enumerate(pages)
         ],
         "structure_reference_count": context.structure_reference_count,
@@ -833,7 +837,7 @@ async def _llm_slide_matching(
             f"  Slide [{i}]: {(p.get('text') or '')[:1800]}"
             for i, p in enumerate(pages)
         ) + "\n\n"
-        "Create coherent sentence/topic editorial blocks. Slide indexes are zero-based. Return JSON only."
+        "Create coherent sentence/topic editorial blocks. Use zero-based slide_index values. Explain matches by topic without slide or page numbers. Return JSON only."
     )
 
     messages: list[dict] = [
@@ -1165,7 +1169,7 @@ def _window_user_message(
         + "\n\nCANDIDATE SLIDES:\n"
         + "\n".join(page_lines)
         + f"\n\nUse absolute lecture seconds. Every block must start at or after {start:.3f}s and end after its start and at or before {end:.3f}s. "
-        "Candidate indexes are absolute deck indexes. Use null plus full_camera_source for unrelated speech. "
+        "Candidate indexes are absolute zero-based deck indexes. Explain matches by topic without page or slide numbers. Use null plus full_camera_source for unrelated speech. "
         f"Use the smallest number of coherent blocks that cover this window's speech. Return JSON using this shape: {example}"
         + correction
     )
@@ -1427,6 +1431,19 @@ def _navigation_signals(text: str) -> list[str]:
     return [name for name, phrases in patterns.items() if any(phrase in lowered for phrase in phrases)]
 
 
+def _display_slide_reason(reason: Any, slide_index: int | None) -> str:
+    """Keep internal indexes out of user-facing explanations."""
+    text = str(reason or "Semantic page match")
+    # Remove numeric labels from prose. A single authoritative label avoids
+    # guessing whether a provider already converted an index to a page number.
+    cleaned, references = re.subn(
+        r"\b(slide|page)\s*(?:#\s*)?\[?\d+\]?(?!\w)", r"\1", text, flags=re.IGNORECASE,
+    )
+    if references and slide_index is not None:
+        return f"Slide {slide_index + 1} — {cleaned}"
+    return cleaned
+
+
 def _normalize_llm_slide_timeline(
     raw: list,
     *,
@@ -1473,7 +1490,7 @@ def _normalize_llm_slide_timeline(
                 "candidate_slide_index": candidate_slide_index if review_required else None,
                 "confidence": round(confidence, 3),
                 "strategy": "rolling_token_fallback" if local_fallback else "deepseek_semantic_rerank",
-                "reason": str(item.get("reason") or "Semantic page match"),
+                "reason": _display_slide_reason(item.get("reason"), slide_index),
                 "cue_type": "lecturer_only" if slide_index is None else "semantic_block",
                 "block_title": str(item.get("block_title") or item.get("title") or "Lecture content")[:160],
                 "summary": str(item.get("summary") or "")[:900],

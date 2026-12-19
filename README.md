@@ -16,95 +16,72 @@
 </p>
 
 <p align="center">
-  <a href="#features">Features</a> ·
   <a href="#get-started">Get started</a> ·
-  <a href="docs/README.md">Documentation</a> ·
-  <a href="https://github.com/desanv01/ai-video-editor-desktop-v2/issues">Feedback</a>
+  <a href="#features">Features</a> ·
+  <a href="#workflow">Workflow</a> ·
+  <a href="#documentation">Documentation</a>
 </p>
 
-<p align="center">
-  <img src="docs/assets/aivora-workflow.svg" alt="Aivora workflow: import sources, transcribe, clean, arrange sections, choose layouts, polish, and export after review" width="1000" />
-  <br /><sub>AI proposes. You decide. Aivora renders the approved plan.</sub>
-</p>
+**Windows x64 engineering preview · `2.1.0-rebuild.9`**
 
-## Features
+The current installer is unsigned and available locally only. Earlier public prereleases are obsolete. See the [changelog](CHANGELOG.md) and [known limitations](docs/known-limitations.md) before upgrading.
 
-### Edit from the words
+![Aivora dashboard with three example projects](docs/assets/aivora-overview.png)
 
-Review timestamped speech, correct the transcript, and select text to cut. Keep or override AI suggestions before they become final edits. Download the original transcript as plain TXT, timestamped TXT, JSON, or segment CSV, independently of the final video.
-
-### Bring the whole recording together
-
-Import video, screen recordings, camera footage, audio, slides, and reference documents into a project. Use supporting materials to help the processing pipeline understand the content and propose relevant visuals.
-
-### Shape a clear story
-
-Review proposed cuts, content sections, and chapter order. The six-stage workspace takes you through **Transcribe → Clean → Sections → Layout → Polish → Export**, with manual decisions saved alongside the plan.
-
-### Put the right visual on screen
-
-Review slide matches and choose fullscreen, side-by-side, or picture-in-picture layouts. Adjust captions, annotations, title cards, and other finishing elements before rendering.
-
-### Export with a record of your decisions
-
-Render approved edits through managed FFmpeg. Save video, audio, captions, chapters, plans, quality reports, and editing evidence. Original transcript downloads retain source content even when speech is removed from the final cut.
-
-### A workspace on your machine
-
-The Windows app manages its private engine and media tools, verifies component archives before activation, and stores projects locally. SQLite holds project state; LanceDB supports content retrieval. Configure your own provider credentials for hosted AI features, or use supported local transcription routes when their runtime and model are prepared.
-
----
+_The dashboard uses fictional project names and illustrative progress data._
 
 ## Get started
 
-**Current source version: `2.1.0-rebuild.2`.** Aivora is an engineering preview for Windows x64. The current app uses Electron; the older Tauri shell remains in source for compatibility checks. Release signing, installed end-to-end workflow acceptance, other-machine validation, and live provider/GPU results require separate release evidence.
+1. **Get the matching Windows package.** If you have the local preview, keep the installer, component manifest, and runtime archives together. Check their source and supplied hashes before installation. If you have only the source code, follow the [build guide](docs/building.md).
+2. **Install and prepare Aivora.** Run the per-user installer, open the app, and let Setup Center verify and prepare the required components. The packaged app manages its own engine and media tools.
+3. **Choose how to transcribe.** Open Settings to configure and test a hosted provider or prepare a supported local runtime and model. Hosted features can send content to providers. Read the [privacy guide](docs/privacy.md) before using sensitive recordings.
+4. **Create a project.** Import a recording, add a slide deck if you have one, and check processing readiness. Start processing when the video is ready and any blockers are resolved.
 
-### Windows application
+[Installation and first launch](docs/getting-started.md) · [Troubleshooting](docs/troubleshooting.md)
 
-Check [Releases](https://github.com/desanv01/ai-video-editor-desktop-v2/releases) for available handoffs and their stated validation. A usable handoff needs the matching installer, component manifest, and runtime archives. CI installer artifacts alone do not include the full runtime. Follow the [setup guide](docs/getting-started.md) and the instructions shipped with the handoff.
+## Features
 
-The managed app is designed to run without system Python, Node.js, Docker, or FFmpeg. Required components must finish verification and preparation before the editor opens. Hosted processing needs your chosen provider's credentials and connectivity; local project storage does not imply that every AI feature works offline.
+### Edit from the transcript
 
-### Build from source
+Select words to cut, correct transcription errors, and jump from text to the recording. Review proposed edits for pauses, filler words, and repeated takes. Report-only observations help you find moments to check without changing the video.
 
-Use Windows x64, **Node.js `24.14.1`**, npm, and **Python 3.12** for backend development. Node's exact version is declared in the desktop package and used by CI.
+### Match the lecture to the slides
 
-```powershell
-git clone https://github.com/desanv01/ai-video-editor-desktop-v2.git
-Set-Location ai-video-editor-desktop-v2
-npm ci --prefix desktop --install-links
-npm run build --prefix desktop
-npm run dev:electron --prefix desktop
-```
+Attach slides to a project, review matches, and choose between fullscreen, side-by-side, and picture-in-picture layouts. Keep optional background reading in a shared library across projects.
 
-The native shell loads the built interface. It needs the matching managed component set to run processing. For frontend iteration, `npm run dev --prefix desktop` starts Vite on port 1420; browser mode requires a separately configured API and does not launch the managed engine.
+### Keep the original words
 
-[Development and checks →](CONTRIBUTING.md)
+Download the original transcript as plain text, timestamped text, JSON, or segment CSV. Speech you remove from the final video stays in the original transcript. Save captions, chapter markers, and an edit plan alongside the rendered video.
 
----
+## Workflow
 
-## Built with
+| Stage | What you do |
+| --- | --- |
+| **1. Transcribe** | Check wording and timing against the recording. |
+| **2. Clean** | Review suggested cuts and undo unwanted cleanup. |
+| **3. Sections** | Review chapter boundaries, names, and order. |
+| **4. Layout** | Check which slide or camera view appears in each section. |
+| **5. Polish** | Adjust captions, annotations, and title cards. |
+| **6. Export** | Render the approved edit and save the files you need. |
 
-| Desktop | Engine | Data | Managed tools |
-| --- | --- | --- | --- |
-| Electron · React 19 · TypeScript · Tailwind | Packaged FastAPI · Python 3.12 | SQLite · LanceDB · local files | FFmpeg/FFprobe · LibreOffice · whisper.cpp + model |
+See the [user guide](docs/user-guide.md) for the complete workflow.
 
-The shell supervises the engine through authenticated loopback communication. Component preparation checks archive size, SHA-256, safe extraction, and probes before activation. [Architecture →](docs/architecture.md)
+## Preview results
+
+On one laptop, installed **rebuild.8** processed a 472.19-second 4K lecture with a 10-page PDF. Automatic analysis using hosted APIs took 59.1 seconds. A local NVIDIA NVENC render took 400 seconds and produced a 440.61-second 1080p export with H.264 video and AAC audio.
+
+These timings describe one run on the previous build. They do not establish performance or compatibility for **rebuild.9**. Performance depends on the recording, hardware, and provider.
 
 ## Documentation
 
-- [Install, prepare components, and configure providers](docs/getting-started.md)
-- [Architecture and repository map](docs/architecture.md)
-- [Transcript downloads and editing evidence](docs/exports.md)
-- [Development and contribution guide](CONTRIBUTING.md)
-- [Engineering contracts and release gates](docs/rebuild/CONTRACTS.md)
+| For | Guides |
+| --- | --- |
+| Editors | [Getting started](docs/getting-started.md) · [User guide](docs/user-guide.md) · [Troubleshooting](docs/troubleshooting.md) |
+| Developers | [Architecture](docs/architecture.md) · [Development](docs/development.md) · [Building](docs/building.md) · [Contributing](CONTRIBUTING.md) |
+| Preview users | [Changelog](CHANGELOG.md) · [Known limitations](docs/known-limitations.md) · [Privacy](docs/privacy.md) |
 
-## Feedback & contributions
-
-Found a bug or have a feature in mind? [Open an issue](https://github.com/desanv01/ai-video-editor-desktop-v2/issues). Include your app version, workflow, expected result, and reproduction steps. Use synthetic or permission-cleared samples and remove credentials and private media from public reports.
-
-Want to contribute? Start with [CONTRIBUTING.md](CONTRIBUTING.md). [Star the repo](https://github.com/desanv01/ai-video-editor-desktop-v2) to follow development.
+[Report a bug](https://github.com/desanv01/ai-video-editor-desktop-v2/issues) with the app version and steps to reproduce it. Keep private recordings, transcripts, and credentials out of public reports. For vulnerabilities, follow the [security reporting guide](SECURITY.md).
 
 ## License
 
-Aivora is distributed under the [GNU Affero General Public License, version 3](LICENSE). Component distributions carry their own third-party notices and applicable licenses; see the `NOTICE.txt` supplied with a handoff.
+Aivora is distributed under the [GNU Affero General Public License, version 3](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for component licenses.

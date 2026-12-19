@@ -1,4 +1,12 @@
-import type { Project, ProjectReadiness, ProjectStatus, Video, VideoStatus, WorkflowState } from "../types/api";
+import type { ProcessingStatus, Project, ProjectReadiness, ProjectStatus, Video, VideoStatus, WorkflowState } from "../types/api";
+
+export function waitingForTranscription(status?: ProcessingStatus | null): boolean {
+  if (!status || !(status.active_steps ?? [status.current_step]).includes("transcribing")
+      || status.steps_completed?.includes("transcribing") || status.steps_failed?.transcribing) return false;
+  const detail = status.step_progress?.transcribing;
+  return /waiting for (the )?transcription provider/i.test(detail?.message ?? "")
+    || (detail?.fraction == null && !detail?.processed_seconds);
+}
 
 export const WORKFLOW_LABELS: Record<WorkflowState, string> = {
   source_required: "Add a source",

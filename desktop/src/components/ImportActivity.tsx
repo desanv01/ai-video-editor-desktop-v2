@@ -60,15 +60,17 @@ export function ImportActivity({ projectId, primary, onReselect, compact = false
   const { phase, progress, error, canPause, canCancel, canResume, needsFile } = primary;
   const stopped = ["interrupted", "paused", "failed"].includes(phase);
   const copying = phase === "copying";
+  const checkingFile = phase === "preparing" && primary.bytesChecked !== undefined;
   const title = {
-    idle: "", checking: "Checking for existing imports…", preparing: "Preparing video…",
+    idle: "", checking: "Checking for existing imports…", preparing: checkingFile ? "Checking video before copying…" : "Preparing video…",
     copying: "Importing video", finalizing: "Verifying and finalizing video…",
     paused: "Video import paused", interrupted: "Video import interrupted",
     cancelling: "Cancelling import…", cancelled: "Video import cancelled",
     completed: "Video imported", failed: "Video import failed",
   }[phase];
-  const percent = progress && progress.totalBytes > 0
-    ? Math.max(0, Math.min(100, progress.bytesCopied * 100 / progress.totalBytes)) : null;
+  const bytes = checkingFile ? primary.bytesChecked : phase === "preparing" ? undefined : progress?.bytesCopied;
+  const percent = progress && progress.totalBytes > 0 && bytes !== undefined
+    ? Math.max(0, Math.min(100, bytes * 100 / progress.totalBytes)) : null;
   const action = "min-h-11 rounded-md border border-surface-border px-3 text-sm text-gray-200 hover:border-accent hover:text-white";
   const discard = () => {
     if (stopped && !window.confirm("Discard the partial import? You’ll need to import the video again.")) return;
@@ -95,13 +97,13 @@ export function ImportActivity({ projectId, primary, onReselect, compact = false
           {stopped && !canCancel && !canResume && !needsFile && <button type="button" className={action} onClick={() => void imports.reconcilePrimaryImport(projectId).catch(() => {})}>Check import status</button>}
         </div>
       </div>
-      {progress && percent !== null && phase !== "cancelled" && <>
-        <div role="progressbar" aria-label="Video transfer" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
+      {progress && bytes !== undefined && percent !== null && phase !== "cancelled" && !(phase === "cancelling" && primary.bytesChecked !== undefined) && <>
+        <div role="progressbar" aria-label={checkingFile ? "Video check" : "Video transfer"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
           className="mt-3 h-2 overflow-hidden rounded-full bg-surface-overlay">
           <div className="h-full origin-left rounded-full bg-accent motion-safe:transition-transform motion-safe:duration-200" style={{ transform: `scaleX(${percent / 100})` }} />
         </div>
         <div className="mt-2 flex flex-wrap justify-between gap-2 text-xs tabular-nums text-gray-300">
-          <span>{transferSize(progress.bytesCopied)} / {transferSize(progress.totalBytes)} · {percent.toFixed(1)}%</span>
+          <span>{transferSize(bytes)} / {transferSize(progress.totalBytes)} {checkingFile ? "checked" : "copied"} · {percent.toFixed(1)}%</span>
           {copying && <span>{progress.bytesPerSecond > 0 && `${transferSize(progress.bytesPerSecond)}/s · `}
             {progress.etaSeconds != null ? `ETA ${remaining(progress.etaSeconds)}` : "Estimating time…"}</span>}
         </div>

@@ -1,14 +1,16 @@
-# Aivora documentation
+# Aivora Desktop guides
 
-Start with [setup](getting-started.md), then follow the six stages in the editor: Transcribe, Clean, Sections, Layout, Polish, Export.
-
-| Guide | What it covers |
+| I want to… | Start here |
 | --- | --- |
-| [Getting started](getting-started.md) | Windows handoffs, component preparation, credentials, and source development |
-| [Architecture](architecture.md) | Current Electron runtime, storage, and repository layout |
-| [Exports](exports.md) | Original transcript downloads, final media, and editing evidence |
-| [Contributing](../CONTRIBUTING.md) | Development checks and reporting issues |
-| [Runtime contracts](rebuild/CONTRACTS.md) | Engine, components, security, and release acceptance requirements |
-| [Delivery guide template](rebuild/DELIVERY_GUIDE_TEMPLATE.md) | Release-owner checklist; finalize using actual installed results |
+| Install a matching Windows package and prepare local tools | [Getting started](getting-started.md) |
+| Import a lecture, review AI suggestions and export a video | [User guide](user-guide.md) · [Transcripts and exports](exports.md) |
+| Understand what leaves my device | [Privacy](privacy.md) |
+| Recover a project or resolve a missing component | [Troubleshooting](troubleshooting.md) · [Known limitations](known-limitations.md) |
+| Read the current version history | [Changelog](../CHANGELOG.md) |
+| Work on the Electron desktop app | [Architecture](architecture.md) · [Development](development.md) · [Building](building.md) |
+| Review dependency and release requirements | [Component index](../THIRD_PARTY_NOTICES.md) · [Contracts](rebuild/CONTRACTS.md) · [Delivery template](rebuild/DELIVERY_GUIDE_TEMPLATE.md) |
+| Report a problem | [Contributing](../CONTRIBUTING.md) · [Security](../SECURITY.md) |
 
-`rebuild/` contains implementation contracts and coordination records. `desktop-v2/` describes the retained Tauri runtime and its older installers; use those documents only when working with that runtime. The root README and guides above describe the current Electron application.
+## Historical material
+
+The [desktop-v2 records](desktop-v2/) describe the older Tauri implementation. [Rebuild records](rebuild/) preserve engineering contracts and dated decisions. Use the current guides above for the active Electron workflow.

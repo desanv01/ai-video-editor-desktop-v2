@@ -1,49 +1,39 @@
 # Get started with Aivora
 
-## Windows handoff
+Aivora is an engineering preview for Windows x64. The current source and local unsigned build are **2.1.0-rebuild.9**. There is no public installer for this version. The earlier **2.1.0-rebuild.8** was installed on one laptop. Installation, upgrade, and recovery results are specific to the build and machine used.
 
-Use a Windows x64 handoff from [Releases](https://github.com/desanv01/ai-video-editor-desktop-v2/releases) or a complete developer delivery. Read its qualification, source identity, signing status, and hashes. Current source is `2.1.0-rebuild.2`; packaging success alone does not establish installed workflow acceptance.
+## Install or upgrade
 
-1. Extract the complete handoff and keep its installer, component manifest, `offline-components/`, notices, and guide together.
-2. Run the supplied installer. The current Electron installer is assisted and per-user; it allows choosing the installation directory.
-3. Open **Aivora**. Use the setup screen to select the supplied offline component folder when needed.
-4. Allow the engine, FFmpeg, document tools, and supported transcription runtime/model to complete verification and preparation. Read errors and retry through setup if preparation fails.
-5. Configure provider credentials in Settings for the hosted features you choose. Then create a project, import sources, process, review, and export.
+1. Use a complete setup handoff from the developer of the build. Check the exact version and compare the supplied SHA-256 for the installer before running it. The local engineering installer is unsigned, so confirm its provenance if Windows flags it and follow your organization's installation policy.
+2. For an upgrade, save any open changes, finish or cancel jobs, and close Aivora. [Back up your workspace](troubleshooting.md#back-up-or-recover-a-workspace) and separately save the exports you need to keep.
+3. Run the supplied installer as your normal Windows user. The assisted installer lets you choose an installation folder. Allow enough free space on the Windows profile drive for download archives, extracted tools, working media, and exports, even if you install the app on another drive.
+4. Open **Aivora**. On **Prepare your editing workspace**, select **Prepare automatically**. Keep internet access available on first setup. The app obtains the Microsoft Visual C++ runtime, FFmpeg/FFprobe, and LibreOffice from their suppliers. The full installer carries the Aivora engine and the whisper.cpp Small runtime/model. Aivora verifies components and checks that they run before opening the workspace.
+5. If preparation stops, use **Retry preparation** after resolving the displayed error. Verified downloads can be reused. Use [setup troubleshooting](troubleshooting.md#setup-or-startup) if the error repeats.
 
-Required pack details are declared in [`contracts/rebuild/components.json`](../contracts/rebuild/components.json). Use archives matching that manifest, including size and SHA-256. An installer downloaded from CI is an engineering artifact; CI does not bundle all runtime archives.
+The installed app manages its own processing tools. The exact Windows component filenames, versions, sizes, and checksums are in the [component manifest](../contracts/rebuild/components.json). A shell build or historical release may require a different component set. See [Releases](https://github.com/desanv01/ai-video-editor-desktop-v2/releases) for the status of older handoffs.
 
-## Providers and local processing
+## Choose how to process recordings
 
-The Electron main process uses Windows-backed `safeStorage` for provider credentials and forwards configured keys to the authenticated private engine session. The renderer receives redacted status. Hosted processing can send selected source content to providers and requires their credentials and connectivity.
+Open **Settings → AI Mode**. Check the routing for each capability before you import sensitive material. The [user guide](user-guide.md#choose-ai-routing) explains **Local**, **API**, **Hybrid**, and fallback.
 
-Local transcription requires both a compatible whisper.cpp runtime and model, plus a successful joint probe. Local storage and manual editing do not make the full AI pipeline offline. Review the capability status displayed by setup and Settings.
+For hosted processing, enter your own credentials in **Settings → Providers**, select **Save Settings**, and use **Test** on the provider. Aivora stores credentials with Windows-backed encryption and displays configuration status. Keep keys out of project files, evidence bundles, screenshots, and support reports. A successful connection test applies to that provider and setup. Hosted requests may include portions of the recording or supporting content and can incur charges.
 
-## Data and backups
+For local transcription, check **Settings → Local Models**. A compatible whisper.cpp runtime and model must pass their joint probe. Local transcription covers speech-to-text. Other AI capabilities have their own routing and readiness.
 
-Current Electron storage is rooted at `%LOCALAPPDATA%\AIVE\Desktop`. The retained AIVE directory, application ID, protocol, and component IDs are stable compatibility names beneath the Aivora branding. The shell uses its `Shell` subdirectory; the runtime creates managed component, data, and log paths below the same root.
+## Edit your first recording
 
-The Electron installer sets `deleteAppDataOnUninstall: false`. Back up important projects and exports before upgrades or uninstall; installed retention/recovery behavior still needs release-specific verification. A source clone does not include your user database, media, managed archives, or credentials. Use consistent SQLite backups rather than copying only a live database file.
+Create a project, choose **Import video**, and select a short MP4 you have permission to use. Wait for **Processing readiness**, then select **Start Processing**. Follow **Transcribe → Clean → Sections → Layout → Polish → Export**. Save your decisions as you go. At Export, select a preset, review any pending layout decisions, and render. Play the result and use **Save video as…** to choose a delivery folder. See the [user guide](user-guide.md) for separate sources, PDFs, audio, captions, and evidence.
 
-## Source development
+## Run from source
 
-Use Node.js **24.14.1** and npm. Backend development uses Python **3.12** and the packages in `backend/requirements.txt` and `backend/requirements-rebuild-storage.txt`.
+For development on Windows x64, use Node.js **24.14.1**, npm, and Python **3.12** for backend work. From the checked-out source root:
 
 ```powershell
-git clone https://github.com/desanv01/ai-video-editor-desktop-v2.git
-Set-Location ai-video-editor-desktop-v2
 npm ci --prefix desktop --install-links
 npm run build --prefix desktop
 npm run dev:electron --prefix desktop
 ```
 
-To make the assisted Windows installer:
+The Electron workspace needs the matching managed components. For browser-only development, `npm run dev --prefix desktop` starts Vite, normally on port 1420. Connect it to a separately configured development API.
 
-```powershell
-npm run package:win --prefix desktop
-```
-
-This builds the shell; it does not manufacture component archives or release acceptance. Use the managed pack tooling in `scripts/rebuild/` to prepare a matching handoff.
-
-For browser iteration, run `npm run dev --prefix desktop` and open the Vite URL, normally `http://localhost:1420`. Browser mode needs a separately configured API. It does not start the private Electron engine. Rust, WebView2, and the Tauri CLI are relevant only to the retained Tauri runtime.
-
-[Contribution checks](../CONTRIBUTING.md) · [Architecture](architecture.md)
+To package a Windows installer, stage the engine and Whisper archives listed in [the installer configuration](../desktop/electron-builder.yml) using the tools in [scripts/rebuild](../scripts/rebuild). Run `npm run package:win --prefix desktop`. Its prepackage check expects the archives to match the manifest. See [CONTRIBUTING.md](../CONTRIBUTING.md) for development checks.

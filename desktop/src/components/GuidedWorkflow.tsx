@@ -537,6 +537,8 @@ export function GuidedWorkflowPanel({
   const estimated = editingSummary?.estimated_output_duration_seconds ?? synchronizedEstimatedDurationSeconds ?? plan?.estimated_duration ?? 0;
   const saved = editingSummary?.total_removed_seconds ?? Math.max(0, original - estimated);
   const suggestions = plan?.cleaning_suggestions ?? [];
+  const pendingEdits = suggestions.filter(item => item.status === "suggested" && item.apply_kind !== "report_only");
+  const observations = suggestions.filter(item => item.apply_kind === "report_only");
   const segmentOverrides = segments.filter(s => s.is_teacher_modified);
   const automaticSegments = segmentOverrides.filter(s => suggestions.some(item =>
     item.status === "applied" && item.apply_kind === "segment_override" && item.segment_id === s.id &&
@@ -950,7 +952,7 @@ export function GuidedWorkflowPanel({
       setCleanMessage([
         `${summary.detected_total ?? summary.suggestions_total} detected`,
         summary.applicable_total != null && `${summary.applicable_total} can be applied`,
-        summary.report_only_total != null && `${summary.report_only_total} for review only`,
+        summary.report_only_total != null && `${summary.report_only_total} report-only observations`,
       ].filter(Boolean).join(" · "));
     } catch (error) {
       setCleanMessage(`Clean analysis failed: ${error}`);
@@ -990,7 +992,7 @@ export function GuidedWorkflowPanel({
           : "No new cuts or trims."}`
         : "No new cuts or trims. The edit is unchanged.";
       const reportOnly = result.summary.report_only_total;
-      const message = reportOnly ? `${outcome} ${reportOnly} suggestions are for review only.` : outcome;
+      const message = reportOnly ? `${outcome} Report-only observations (${reportOnly}) do not change the video.` : outcome;
       setCleanMessage(message);
       if (total > 0) {
         try {
@@ -1220,13 +1222,20 @@ export function GuidedWorkflowPanel({
                 <MiniMetric label="Silence trims" value={String(autoTrims)} />
                 <MiniMetric label="Transcript corrections" value={String(automaticCuts)} />
               </div>}
-              <p className="my-2 text-xs">{suggestions.filter(item => item.status === "suggested").length} saved suggestions awaiting review</p>
+              <p className="my-2 text-xs">Suggested edits awaiting review · {pendingEdits.length}</p>
               <details className="my-2 text-xs">
                 <summary className="cursor-pointer py-1">Review cleanup decisions</summary>
-                {suggestions.map((item,i) => <button type="button" className="block w-full border-t border-surface-border py-2 text-left" key={String(item.id ?? i)} onClick={() => onSeekToTime(Number(item.start_time))}>
+                {suggestions.filter(item => item.apply_kind !== "report_only").map((item,i) => <button type="button" className="block w-full border-t border-surface-border py-2 text-left" key={String(item.id ?? i)} onClick={() => onSeekToTime(Number(item.start_time))}>
                   {formatTime(Number(item.start_time))} / {String(item.status)} / {String(item.title || item.reason || item.type)}
                 </button>)}
               </details>
+              {observations.length > 0 && <details className="my-2 text-xs">
+                <summary className="cursor-pointer py-1">Report-only observations · {observations.length}</summary>
+                <p className="py-1 text-gray-300">These observations do not change the video. Select one to jump to that moment.</p>
+                {observations.map((item, i) => <button type="button" className="block w-full border-t border-surface-border py-2 text-left" key={String(item.id ?? i)} onClick={() => onSeekToTime(Number(item.start_time))}>
+                  {formatTime(Number(item.start_time))} / {String(item.title || item.reason || item.type)}
+                </button>)}
+              </details>}
               <button type="button" className="text-xs underline disabled:opacity-50" disabled={cleanBusy} onClick={undoAutomatic}>Undo automatic cleanup</button>
               {canRedoClean && <button type="button" className="ml-3 text-xs underline disabled:opacity-50" disabled={cleanBusy} onClick={() => void redoAutomatic()}>Redo automatic cleanup</button>}
             </WorkflowCard>

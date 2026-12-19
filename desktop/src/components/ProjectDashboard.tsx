@@ -25,7 +25,7 @@ import { DocumentActivity, ImportActivity, isUnfinished } from "./ImportActivity
 import * as api from "../lib/api";
 import type { Project, ProjectCreateRequest, ProjectSourceMode, ProjectStatus, ProductReadiness, Video } from "../types/api";
 import { filterAndSortProjects, type DashboardSort } from "../lib/dashboardModel";
-import { legacyToWorkflowState, workflowLabel, workflowNextAction, workflowProgress } from "../lib/workflow";
+import { legacyToWorkflowState, waitingForTranscription, workflowLabel, workflowNextAction, workflowProgress } from "../lib/workflow";
 
 type ContinueTarget = {
   project: Project;
@@ -81,7 +81,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
   const [statusFilter, setStatusFilter] = useState<"all" | ProjectStatus>("all");
   const [sort, setSort] = useState<DashboardSort>("updated");
   const [systemReadiness, setSystemReadiness] = useState<ProductReadiness | null>(null);
-  const [videoProgress, setVideoProgress] = useState<Record<string, number>>({});
+  const [videoProgress, setVideoProgress] = useState<Record<string, number | undefined>>({});
   const [newProject, setNewProject] = useState<ProjectCreateRequest>({
     title: "",
     description: "",
@@ -115,8 +115,8 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
             const cancelled = s.job?.state === "cancelled" || (render?.status === "cancelled" && s.status !== "processing" && s.status !== "transcribing");
             const label = exporting ? (render.status === "queued" ? "Queued for export" : render.status === "cancel_requested" ? "Cancelling export" : render.phase_label || "Rendering") : s.current_step_label;
             setJobLabels(old => ({ ...old, [id]: label }));
-            const percent = exporting ? render.progress_percent : s.progress_percent;
-            if (Number.isFinite(percent)) setVideoProgress(old => ({ ...old, [id]: percent }));
+            const percent = exporting ? render.progress_percent : waitingForTranscription(s) ? undefined : s.progress_percent;
+            setVideoProgress(old => ({ ...old, [id]: percent }));
             setVideos(old => old.map(v => v.id !== id ? v : {
               ...v, status: exporting ? "rendering" : s.status,
               workflow_state: cancelled ? "cancelled" : s.workflow_state,
@@ -174,7 +174,7 @@ export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDe
             if (status.job?.state === "cancelled") {
               setVideos(previous => previous.map(item => item.id === video.id ? { ...item, workflow_state: "cancelled" } : item));
             }
-            setVideoProgress(previous => ({ ...previous, [video.id]: status.progress_percent }));
+            setVideoProgress(previous => ({ ...previous, [video.id]: waitingForTranscription(status) ? undefined : status.progress_percent }));
           } catch {
             // The project remains usable if its background status cannot be refreshed.
           }
