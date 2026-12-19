@@ -25,17 +25,23 @@ Supports:
   - Consequence warnings ("cutting this removes the quicksort example")
 """
 
+import asyncio
 import uuid
 import json
 import logging
 from copy import deepcopy
+from types import SimpleNamespace
 from desktop_native.agent_transactions import commit_native, fresh_read, snapshot
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from db.models import Video, Segment, EditPlan, ProjectAsset, SegmentAction, SegmentType, VideoStatus
-from services.edit_plan_payload import build_edit_plan_payload
-from services.llm import llm_service
+from services.edit_plan_payload import build_edit_plan_payload, update_sections_payload
+from services.lecture_structure import build_structure_references_from_assets
+from services.topic_segmentation import analyze_topic_sections, saved_topic_sections
+from services.transcript_edit_decisions import build_synced_timeline_plan
+from services.llm import StructuredBatchAnalysis, is_unit_score, llm_service
+from services.progress import report_activity, warn_analysis
 from providers import ProviderKind
 from config import settings
 
@@ -210,17 +216,23 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
         logger.info(f"Agent 5: Planning edits for {len(segments)} segments, video {video_id}")
 
         # ── Step 2: Get LLM decisions (batched for long lectures) ──
-        all_decisions = []
-        all_warnings = []
+        analysis = StructuredBatchAnalysis("decisions")
+        provider = llm_service.provider_id_for_kind(ProviderKind.CHAT)
+        by_index = {seg.segment_index: seg for seg in segments}
+        positions = {seg.segment_index: pos for pos, seg in enumerate(segments)}
 
-        batch_size = 15  # ~15 segments per LLM call to stay within token limits
-        for batch_start in range(0, len(segments), batch_size):
-            batch = segments[batch_start:batch_start + batch_size]
-            batch_end = min(batch_start + batch_size, len(segments))
+        async def request(indices: list[int], retry: bool) -> dict:
+            start, end = positions[indices[0]], positions[indices[-1]]
+            verb = "Retrying edit planning" if retry else "Planning edits"
+            report_activity(
+                f"{verb} for sections {start + 1}–{end + 1} of {len(segments)}",
+                fraction=start / len(segments), provider=provider, model=settings.AGENT5_MODEL,
+            )
 
             # Build compact segment descriptions
             segment_data = []
-            for seg in batch:
+            for index in indices:
+                seg = by_index[index]
                 segment_data.append({
                     "index": seg.segment_index,
                     "slide_index": seg.slide_index,  # May be None if no PDF alignment done
@@ -230,8 +242,8 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
                     "summary": (seg.summary or "")[:120],
                     "type": seg.segment_type.value if seg.segment_type else "unknown",
                     "speaker": seg.speaker or "Instructor",
-                    "importance": round(seg.importance_score or 0.5, 2),
-                    "fluency": round(seg.fluency_score or 1.0, 2),
+                    "importance": round(seg.importance_score if seg.importance_score is not None else 0.5, 2),
+                    "fluency": round(seg.fluency_score if seg.fluency_score is not None else 1.0, 2),
                     "fillers": seg.filler_count or 0,
                     "pause_sec": round(seg.pause_duration_total or 0, 1),
                     "has_slide_change": seg.has_slide_change or False,
@@ -239,10 +251,9 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
                 })
 
             user_msg = (
-                f"Video duration: {video.duration_seconds:.1f}s\n"
-                f"Segments {batch_start} to {batch_end - 1} of {len(segments)} total:\n\n"
-                f"{json.dumps(segment_data, indent=1)}\n\n"
-                f"Decide action for each segment. Return JSON only."
+                f"Video duration: {video.duration_seconds or 0:.1f}s\n"
+                f"{json.dumps(segment_data, indent=1, ensure_ascii=False)}\n\n"
+                f"Return one complete JSON decision per listed segment. Match exactly these segment_index values: {indices}."
             )
 
             messages = [
@@ -250,25 +261,15 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
                 {"role": "user", "content": user_msg},
             ]
 
-            try:
-                response = await llm_service.chat_json(
-                    messages,
-                    model=settings.AGENT5_MODEL,
-                    temperature=0.1,
-                    max_tokens=4096,
-                )
-                batch_decisions = response.get("decisions", [])
-                batch_warnings = response.get("warnings", [])
-                all_decisions.extend(batch_decisions)
-                all_warnings.extend(batch_warnings)
-                logger.info(
-                    f"  Batch {batch_start//batch_size + 1}: "
-                    f"{len(batch_decisions)} decisions, {len(batch_warnings)} warnings"
-                )
-            except Exception as e:
-                logger.warning(f"  Batch {batch_start//batch_size + 1} LLM failed: {e}, using fallback rules")
-                fallback = _fallback_decisions(batch)
-                all_decisions.extend(fallback)
+            return await llm_service.chat_json(messages, model=settings.AGENT5_MODEL, temperature=0.1, max_tokens=4096)
+
+        indices = list(by_index)
+        batch_size = 15
+        for batch_start in range(0, len(indices), batch_size):
+            await analysis.collect(indices[batch_start:batch_start + batch_size], request, _valid_edit_decision)
+
+        all_warnings = list(dict.fromkeys(analysis.warnings))
+        decisions = {}
 
         # ── Step 3: Apply decisions to segments ──
         action_map = {
@@ -283,22 +284,11 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
         silence_removed = 0.0
 
         for seg in segments:
-            decision = next(
-                (d for d in all_decisions if d.get("segment_index") == seg.segment_index),
-                None,
-            )
-
-            if decision:
-                action_str = decision.get("action", "keep").lower().strip()
-                seg.action = action_map.get(action_str, SegmentAction.KEEP)
-                seg.action_confidence = min(1.0, max(0.0, float(decision.get("confidence", 0.5))))
-                seg.action_reason = decision.get("reason", "")
-            else:
-                # Segment missing from LLM response — use fallback
-                fb = _fallback_single(seg)
-                seg.action = action_map.get(fb["action"], SegmentAction.KEEP)
-                seg.action_confidence = fb["confidence"]
-                seg.action_reason = fb["reason"]
+            decision = analysis.results.get(seg.segment_index) or _fallback_single(seg)
+            decisions[seg.segment_index] = decision
+            seg.action = action_map[decision["action"]]
+            seg.action_confidence = float(decision["confidence"])
+            seg.action_reason = decision["reason"]
 
             counts[seg.action.value] += 1
 
@@ -309,24 +299,34 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
         # ── Step 4: Coherence post-check ──
         counts, total_fillers_removed, silence_removed = _ensure_actionable_plan(segments, counts)
 
+        local_decision_indices = {
+            seg.segment_index for seg in segments
+            if seg.segment_index not in analysis.results
+            or seg.action.value != decisions[seg.segment_index]["action"]
+        }
+        analysis_summary = analysis.summary(len(segments), len(local_decision_indices))
+        if local_decision_indices:
+            warning = "Some edits used local planning rules. Review the suggestions."
+            all_warnings.append(warning)
+            warn_analysis(warning)
+            logger.warning("Agent 5 used local planning rules for %d sections", len(local_decision_indices))
+
         coherence_warnings = _check_coherence(segments)
         all_warnings.extend(coherence_warnings)
 
         # ── Step 5: Compute stats ──
         original_duration = video.duration_seconds or 0
-        cut_duration = sum((seg.duration or 0) for seg in segments if seg.action == SegmentAction.CUT)
-        shorten_savings = sum(
-            (seg.pause_duration_total or 0) for seg in segments if seg.action == SegmentAction.SHORTEN
-        )
-        estimated_duration = max(0, original_duration - cut_duration - shorten_savings)
+        previous_payload = plan_input.plan_json if native and plan_input else {}
+        timeline_input = SimpleNamespace(plan_json=previous_payload, original_duration=original_duration)
+        timeline = await asyncio.to_thread(build_synced_timeline_plan, plan=timeline_input, segments=segments,
+                                           duration_seconds=original_duration or None)
+        estimated_duration = timeline["export_plan"]["estimated_output_duration_seconds"]
+        saved_seconds = max(0.0, original_duration - estimated_duration)
 
         # ── Step 6: Build rich plan_json for the desktop app ──
         plan_entries = []
         for seg in segments:
-            decision = next(
-                (d for d in all_decisions if d.get("segment_index") == seg.segment_index),
-                None,
-            )
+            index = seg.segment_index
             plan_entries.append({
                 "segment_id": str(seg.id),
                 "segment_index": seg.segment_index,
@@ -336,7 +336,8 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
                 "action": seg.action.value,
                 "confidence": seg.action_confidence,
                 "reason": seg.action_reason,
-                "layout_mode": decision.get("layout_mode", "pip_slide") if decision else "pip_slide",
+                "layout_mode": decisions[index].get("layout_mode") or "pip_slide",
+                "decision_source": "local_rules" if index in local_decision_indices else "llm",
                 # Rich data for desktop app display
                 "topic": seg.topic_label,
                 "summary": seg.summary,
@@ -357,10 +358,31 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
             source_assets=project_assets or None,
             layout_segments=segments,
         )
+        plan_payload["metadata"].update(analysis_summary)
+        chapter_analysis = None
+        if native:
+            previous_payload = previous_payload if isinstance(previous_payload, dict) else {}
+            # Persist reviewed settings through a replan. The visual stage applies
+            # fresh automatic blocks around any existing teacher intervals.
+            for key in ("edit_decisions", "clean_cuts", "cleaning_suggestions", "clean_summary",
+                        "automatic_clean_segment_overrides", "transcript_edit_summary", "polish_actions",
+                        "editorial_blocks", "visual_analysis"):
+                if key in previous_payload:
+                    plan_payload[key] = previous_payload[key]
+            previous_sections = saved_topic_sections(previous_payload)
+            if previous_sections and (previous_payload.get("section_summary") or {}).get("chapters_teacher_modified"):
+                chapter_analysis = previous_sections
+            else:
+                chapter_analysis = await asyncio.to_thread(lambda: analyze_topic_sections(
+                    segments=segments, duration_seconds=original_duration or None,
+                    structure_references=build_structure_references_from_assets(project_assets),
+                    existing_chapters=previous_sections["chapters"] if previous_sections else [],
+                ))
+            plan_payload = update_sections_payload(plan_payload, chapter_analysis)
 
         # ── Step 7: Create or update EditPlan ──
         if native:
-            chapters = _generate_chapters(segments)
+            chapters = chapter_analysis["chapters"]
             current = await fresh_read(db, select(Video).where(Video.id == video_id))
             current_video = current.scalar_one_or_none()
             current_segments = list((await db.execute(
@@ -426,7 +448,8 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
         if not native:
             chapters = _generate_chapters(segments)
 
-        video.status = VideoStatus.AWAITING_REVIEW
+        if not db.info.get("defer_review"):
+            video.status = VideoStatus.AWAITING_REVIEW
         await db.flush()
 
         plan_id = str(plan.id)
@@ -445,7 +468,7 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
             await commit_native(db)
             _store_native_plan_guard(db, video_id, committed_guard)
 
-        reduction_pct = round((cut_duration + shorten_savings) / max(original_duration, 1) * 100, 1)
+        reduction_pct = round(saved_seconds / max(original_duration, 1) * 100, 1)
 
         logger.info(
             f"Agent 5 complete: {counts} | "
@@ -463,13 +486,14 @@ async def run_edit_planner_agent(video_id: str, db: AsyncSession) -> dict:
             "segments_highlight": counts["highlight"],
             "original_duration": round(original_duration, 1),
             "estimated_duration": round(estimated_duration, 1),
-            "time_saved_seconds": round(cut_duration + shorten_savings, 1),
+            "time_saved_seconds": round(saved_seconds, 1),
             "reduction_percent": reduction_pct,
             "filler_words_removed": total_fillers_removed,
             "silence_removed_seconds": round(silence_removed, 2),
             "chapters": chapters,
             "warnings": all_warnings,
-            "chat_provider": llm_service.provider_id_for_kind(ProviderKind.CHAT),
+            **analysis_summary,
+            "chat_provider": provider,
             "model": settings.AGENT5_MODEL,
         }
     except BaseException:
@@ -668,9 +692,15 @@ def _check_consequences(segments: List[Segment]) -> List[dict]:
 #  FALLBACK RULES (if LLM fails)
 # ═══════════════════════════════════════════
 
-def _fallback_decisions(segments: List[Segment]) -> List[dict]:
-    """Batch rule-based fallback for when LLM call fails."""
-    return [_fallback_single(seg) for seg in segments]
+def _valid_edit_decision(entry: dict) -> bool:
+    action = entry.get("action")
+    layout = entry.get("layout_mode")
+    return (
+        action in ("keep", "cut", "shorten", "highlight")
+        and (layout in ("full_slide", "pip_slide", "half_half", "full_face") or (action == "cut" and layout is None))
+        and is_unit_score(entry.get("confidence"))
+        and isinstance(entry.get("reason"), str) and bool(entry["reason"].strip())
+    )
 
 
 def _fallback_single(seg: Segment) -> dict:
@@ -679,8 +709,8 @@ def _fallback_single(seg: Segment) -> dict:
 
     Uses a weighted scoring approach combining all signals.
     """
-    importance = seg.importance_score or 0.5
-    fluency = seg.fluency_score or 1.0
+    importance = seg.importance_score if seg.importance_score is not None else 0.5
+    fluency = seg.fluency_score if seg.fluency_score is not None else 1.0
     filler_count = seg.filler_count or 0
     pause_ratio = (seg.pause_duration_total or 0) / max(seg.duration or 1, 1)
     has_slide = seg.has_slide_change or False
@@ -803,7 +833,7 @@ def _ensure_actionable_plan(segments: List[Segment], counts: dict) -> tuple[dict
         if fallback_action not in ("cut", "shorten"):
             continue
 
-        importance = seg.importance_score or 0.5
+        importance = seg.importance_score if seg.importance_score is not None else 0.5
         if importance >= 0.75:
             continue
 
@@ -851,8 +881,9 @@ def _generate_chapters(segments: List[Segment]) -> List[dict]:
         if seg.action == SegmentAction.CUT:
             continue
 
-        topic = seg.topic_label or "Unknown"
-        if topic != current_topic and (seg.importance_score or 0) >= 0.3:
+        topic = (seg.topic_label or "").strip()
+        topic_key = " ".join(topic.casefold().split()).rstrip(".!?")
+        if topic_key and topic_key != current_topic and (seg.importance_score or 0) >= 0.3:
             minutes = int(seg.start_time // 60)
             seconds = int(seg.start_time % 60)
 
@@ -863,6 +894,6 @@ def _generate_chapters(segments: List[Segment]) -> List[dict]:
                 "segment_index": seg.segment_index,
                 "importance": seg.importance_score,
             })
-            current_topic = topic
+            current_topic = topic_key
 
     return chapters

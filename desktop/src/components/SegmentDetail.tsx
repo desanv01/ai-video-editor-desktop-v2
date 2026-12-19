@@ -3,7 +3,7 @@ import { Check, Scissors, Minimize2, Star, AlertTriangle } from "lucide-react";
 
 interface Props {
   segment: Segment;
-  onUpdateAction: (segId: string, action: SegmentAction, note?: string) => void;
+  onUpdateAction: (segId: string, action: SegmentAction | null, note?: string) => void;
 }
 
 const ACTIONS: { action: SegmentAction; label: string; icon: React.ReactNode; color: string }[] = [
@@ -43,7 +43,8 @@ export function SegmentDetail({ segment: seg, onUpdateAction }: Props) {
         {ACTIONS.map(({ action, label, icon, color }) => (
           <button
             key={action}
-            onClick={() => onUpdateAction(seg.id, action)}
+            aria-pressed={currentAction === action}
+            onClick={() => { if (currentAction !== action) onUpdateAction(seg.id, action); }}
             className={`flex flex-col items-center gap-1 py-2 rounded-lg text-white text-xs font-medium transition-all ${
               currentAction === action
                 ? `${color} ring-2 ring-white ring-offset-1 ring-offset-surface`
@@ -59,7 +60,8 @@ export function SegmentDetail({ segment: seg, onUpdateAction }: Props) {
       {/* ── Teacher modified indicator ── */}
       {seg.is_teacher_modified && (
         <div className="bg-accent/10 border border-accent/30 rounded-lg px-3 py-2 text-xs text-accent">
-          You changed this from <strong>{seg.action}</strong> to <strong>{seg.teacher_action}</strong>
+          {seg.teacher_action === seg.action ? "Saved decision matches AI" : <>AI suggested <strong>{seg.action}</strong>. Current choice <strong>{seg.teacher_action}</strong>.</>}
+          <button type="button" className="mt-2 block underline" onClick={() => onUpdateAction(seg.id, null)}>Restore AI decision</button>
         </div>
       )}
 

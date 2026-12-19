@@ -6,6 +6,7 @@ Updated for v2: speaker diarization, ASR provider tracking, domain terms.
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 from typing import Any, Dict, Literal, Optional, List
 from datetime import datetime
+from functools import cached_property
 from uuid import UUID
 from db.models import (
     ProjectAssetSyncRole,
@@ -81,10 +82,15 @@ class ProjectAssetSyncUpdateRequest(BaseModel):
 
 
 class ProjectAssetMetadataUpdateRequest(BaseModel):
+    slide_page_mode: Optional[Literal["auto", "entire", "range"]] = None
     slide_page_start: Optional[int] = Field(default=None, ge=1, le=10000)
     slide_page_end: Optional[int] = Field(default=None, ge=1, le=10000)
 
     def validated_page_scope(self) -> tuple[int, int] | None:
+        if self.slide_page_mode in ("entire", "auto"):
+            return None
+        if self.slide_page_mode == "range" and self.slide_page_start is None:
+            raise ValueError("Enter both the first and last page")
         if self.slide_page_start is None and self.slide_page_end is None:
             return None
         if self.slide_page_start is None or self.slide_page_end is None:
@@ -166,6 +172,7 @@ class NativeImportInitRequest(BaseModel):
     original_filename: str = Field(min_length=1, max_length=255)
     file_size_bytes: int = Field(gt=0, le=10 * 1024 * 1024 * 1024)
     mime_type: Optional[str] = Field(default=None, max_length=255)
+    content_fingerprint: Optional[str] = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
 
 
 class NativeImportInitResponse(BaseModel):
@@ -208,6 +215,7 @@ class PrimaryImportStatusResponse(BaseModel):
     error: Optional[Dict[str, Any]] = None
     events: List[Dict[str, Any]] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    content_fingerprint: Optional[str] = None
 
 
 class PrimaryImportChunkResponse(PrimaryImportStatusResponse):
@@ -346,6 +354,9 @@ class TranscriptTimelineResponse(BaseModel):
     asr_provider: Optional[str] = None
     duration_seconds: Optional[float] = None
     word_count: int = 0
+    asr_reported_word_count: Optional[int] = None
+    word_count_basis: Literal["editor_timeline"] = "editor_timeline"
+    estimated_word_count: int = 0
     words: List[TranscriptTimelineWord] = Field(default_factory=list)
     segments: List[TranscriptTimelineSegment] = Field(default_factory=list)
 
@@ -429,6 +440,7 @@ class EditDecisionExportPlanResponse(BaseModel):
     merged_cut_interval_count: int = 0
     transcript_cut_duration_seconds: float = 0.0
     playable_range_count: int = 0
+    editing_summary: Dict[str, Any] = Field(default_factory=dict)
 
 
 class EditDecisionSyncResponse(BaseModel):
@@ -469,6 +481,10 @@ class CleanSuggestionResponse(BaseModel):
 
 class CleanSummaryResponse(BaseModel):
     suggestions_total: int = 0
+    detected_total: int = 0
+    detected_filler_word_count: int = 0
+    applicable_total: int = 0
+    report_only_total: int = 0
     filler_word_count: int = 0
     dead_air_count: int = 0
     bad_take_count: int = 0
@@ -478,6 +494,8 @@ class CleanSummaryResponse(BaseModel):
     repeated_explanation_count: int = 0
     repetition_suggestion_count: int = 0
     estimated_time_saved_seconds: float = 0.0
+    applied_total: int = 0
+    applied_time_saved_seconds: float = 0.0
 
 
 class CleanAnalyzeResponse(BaseModel):
@@ -501,10 +519,26 @@ class CleanSegmentUpdateResponse(BaseModel):
     teacher_note: Optional[str] = None
 
 
+class CleanTimeCutResponse(BaseModel):
+    id: str
+    start_time: float
+    end_time: float
+    duration: float
+    status: Literal["active"]
+
+
+class CleanTimeCutUpdateRequest(BaseModel):
+    active: bool
+
+
 class CleanApplyResponse(BaseModel):
     schema_version: str
     profile: str
     summary: CleanSummaryResponse
+    applied_total: int = 0
+    applied_time_saved_seconds: float = 0.0
+    created_time_cut_count: int = 0
+    created_time_cuts: List[CleanTimeCutResponse] = Field(default_factory=list)
     created_transcript_cuts: List[TranscriptCutDecisionResponse] = Field(default_factory=list)
     updated_segments: List[CleanSegmentUpdateResponse] = Field(default_factory=list)
     suggestions: List[CleanSuggestionResponse] = Field(default_factory=list)
@@ -559,6 +593,18 @@ class ChapterResponse(BaseModel):
     keywords: List[str] = Field(default_factory=list)
     segment_count: Optional[int] = None
     structure_reference: Optional[Dict[str, Any]] = None
+    teacher_modified: bool = False
+    source: Optional[str] = None
+
+
+class ChapterUpdate(BaseModel):
+    timestamp: float = Field(ge=0, allow_inf_nan=False)
+    label: str = Field(min_length=1, max_length=255)
+    segment_index: int = Field(default=0, ge=0)
+
+
+class ChaptersUpdateRequest(BaseModel):
+    chapters: List[ChapterUpdate]
 
 
 class TopicSegmentationSummaryResponse(BaseModel):
@@ -696,6 +742,7 @@ class SegmentUpdateRequest(BaseModel):
 
 class BulkSegmentUpdateRequest(BaseModel):
     """Teacher bulk-updates multiple segments."""
+    complete_clean: bool = False
     updates: List[dict]  # [{"segment_id": "...", "teacher_action": "keep", "teacher_note": "..."}]
 
 
@@ -767,7 +814,15 @@ class EditPlanResponse(BaseModel):
     @computed_field
     @property
     def clean_summary(self) -> Dict[str, Any]:
-        return self._payload().get("clean_summary", {})
+        from services.clean_tools import saved_automatic_clean_summary
+
+        payload = self._payload()
+        summary = payload.get("clean_summary") or {}
+        saved = saved_automatic_clean_summary(payload)
+        if not summary and not saved["applied"] and not payload.get("automatic_clean_redo"):
+            return {}
+        return {**summary, **saved, "status": "applied" if saved["applied"] else "suggested",
+                "can_redo": bool(payload.get("automatic_clean_redo"))}
 
     @computed_field
     @property
@@ -819,7 +874,20 @@ class EditPlanResponse(BaseModel):
     def render_plan(self) -> Dict[str, Any]:
         return self._payload().get("render_plan", {})
 
+    @computed_field
+    @property
+    def visual_analysis(self) -> Dict[str, Any]:
+        visual = self._payload().get("visual_analysis") or {}
+        return {key: visual[key] for key in ("analysis_source", "vision_provider", "planning_status",
+                                             "planning_warnings", "visual_evidence", "document_compatibility",
+                                             "editorial_blocks")
+                if key in visual}
+
     def _payload(self) -> Dict[str, Any]:
+        return self._normalized_payload
+
+    @cached_property
+    def _normalized_payload(self) -> Dict[str, Any]:
         from services.edit_plan_payload import normalize_plan_payload
 
         return normalize_plan_payload(getattr(self, "plan_json", None))
@@ -833,8 +901,12 @@ class WorkflowProgressUpdateRequest(BaseModel):
 
 
 class EditPlanApproveRequest(BaseModel):
+    range_start_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    range_end_seconds: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     teacher_notes: Optional[str] = None
     export_preset_id: Optional[str] = Field(default=None, max_length=80)
+    acknowledged_layout_block_ids: Optional[List[str]] = None
+    acknowledged_layout_revision: Optional[int] = Field(default=None, ge=0)
 
 
 class ExportPresetResponse(BaseModel):
@@ -881,6 +953,8 @@ class CaptionStyleRequest(BaseModel):
     outline_color: Optional[str] = Field(default=None, max_length=7)
     outline_width: Optional[int] = Field(default=None, ge=0, le=8)
     background: Optional[str] = Field(default=None, max_length=30)
+    background_opacity: Optional[float] = Field(default=None, ge=0, le=1)
+    safe_margin_percent: Optional[float] = Field(default=None, ge=0, le=20)
     max_chars_per_line: Optional[int] = Field(default=None, ge=32, le=120)
     max_duration_per_cue: Optional[float] = Field(default=None, ge=1.5, le=10.0)
 
@@ -916,6 +990,12 @@ class SlideCuesUpdateRequest(BaseModel):
 class EditorialBlocksUpdateRequest(BaseModel):
     editorial_blocks: List[Dict[str, Any]] = Field(default_factory=list)
     source: Optional[str] = Field(default="teacher_editorial_override", max_length=80)
+    expected_layout_revision: Optional[int] = Field(default=None, ge=0)
+
+
+class EditorialBlockHistoryRequest(BaseModel):
+    action: Literal["undo", "redo"]
+    expected_layout_revision: Optional[int] = Field(default=None, ge=0)
 
 
 class LayoutCuesAutoGenerateRequest(BaseModel):
@@ -1068,6 +1148,7 @@ class ReadinessIssue(BaseModel):
 
 
 class ProjectReadinessResponse(BaseModel):
+    transcription: Dict[str, Any] = Field(default_factory=dict)
     schema_version: str
     checked_at: datetime
     project_id: UUID
@@ -1077,6 +1158,7 @@ class ProjectReadinessResponse(BaseModel):
     ready: bool
     source: Dict[str, Any] = Field(default_factory=dict)
     media: Dict[str, Any] = Field(default_factory=dict)
+    materials: List[Dict[str, Any]] = Field(default_factory=list)
     capabilities: Dict[str, Any] = Field(default_factory=dict)
     storage: Dict[str, Any] = Field(default_factory=dict)
     required_actions: List[str] = Field(default_factory=list)

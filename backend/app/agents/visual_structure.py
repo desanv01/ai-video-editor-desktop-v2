@@ -6,9 +6,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, List, Tuple
@@ -26,9 +28,11 @@ from db.models import (
     Video,
 )
 from desktop_native.agent_transactions import column_snapshot, commit_native, fresh_read, snapshot
+from providers.interfaces import StructuredChatError
 from services.ffmpeg import ffmpeg_service
 from services.decision_values import normalize_confidence, normalize_slide_relation
 from services.editorial_plan import editorial_blocks_from_slide_timeline
+from services.progress import report_activity
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +43,8 @@ LONG_FORM_PLANNING_SECONDS = 180.0
 PLANNING_WINDOW_SECONDS = 120.0
 PLANNING_WINDOW_OVERLAP_SECONDS = 25.0
 PLANNING_PAGE_CANDIDATES = 5
+PLANNING_ACTIVITY_SECONDS = 20
+MAX_UNAVAILABLE_PLANNING_WINDOWS = 3
 
 
 @dataclass(frozen=True)
@@ -74,13 +80,14 @@ class NativeVisualInputs:
     slide_asset_id: Any | None
 
 
-def _native_asset_page_scope(asset: Any) -> tuple[Any, Any]:
+def _native_asset_page_scope(asset: Any) -> tuple[Any, Any, Any]:
     """The same effective page bounds consumed by _page_scope_from_asset."""
     metadata = dict(asset.metadata_json or {})
     user_metadata = metadata.get("user_metadata")
     if isinstance(user_metadata, dict):
         metadata = {**metadata, **user_metadata}
     return (
+        metadata.get("slide_page_mode"),
         metadata.get("slide_page_start", metadata.get("page_start")),
         metadata.get("slide_page_end", metadata.get("page_end")),
     )
@@ -88,6 +95,7 @@ def _native_asset_page_scope(asset: Any) -> tuple[Any, Any]:
 
 async def run_visual_structure_agent(video_id: str, db: AsyncSession) -> dict:
     """Detect slide/scene changes without letting local CV stall processing."""
+    report_activity("Inspecting visual sources")
     if settings.is_native_desktop:
         try:
             return await _run_native_visual_structure_agent(video_id, db)
@@ -411,13 +419,12 @@ def _detect_camera_with_slides(context: VisualContext) -> bool:
 
 def _find_slide_deck_asset(context: VisualContext) -> Any | None:
     """Return the first ProjectAsset that can serve as a slide deck (PDF or PPTX)."""
-    for asset in context.assets:
-        if _asset_matches(asset, STRUCTURE_VALUES):
-            # Only consider assets that have a file_path and look like a PDF or PPTX
-            path = str(getattr(asset, "file_path", "") or "")
-            if path and (path.lower().endswith(".pdf") or path.lower().endswith(".pptx")):
-                return asset
-    return None
+    return next(iter(_slide_deck_assets(context)), None)
+
+
+def _slide_deck_assets(context: VisualContext) -> list[Any]:
+    return [asset for asset in context.assets if _asset_matches(asset, STRUCTURE_VALUES)
+            and str(getattr(asset, "file_path", "") or "").lower().endswith((".pdf", ".pptx"))]
 
 
 async def _run_slide_alignment(
@@ -441,39 +448,48 @@ async def _run_slide_alignment(
         logger.debug("Agent 4: No usable slide deck asset found for video %s", video_id)
         return None
 
-    file_path = str(getattr(slide_asset, "file_path", "") or "")
-    if not file_path or not os.path.isfile(file_path):
-        logger.warning("Agent 4: Slide deck file not found at %s", file_path)
-        return None
+    report_activity("Extracting lecture pages", fraction=.1)
+    pages = []
+    document_formats = set()
+    manual_scope = None
+    for deck in _slide_deck_assets(context):
+        file_path = str(deck.file_path)
+        if not os.path.isfile(file_path):
+            logger.warning("Agent 4: Slide deck file not found at %s", file_path)
+            continue
+        output_dir = os.path.join(settings.VIDEO_STORAGE_PATH, f"slides_{video.id}", str(deck.id))
+        os.makedirs(output_dir, exist_ok=True)
+        is_pptx = file_path.lower().endswith(".pptx")
+        try:
+            if is_pptx:
+                from services.pptx_slides import pptx_slide_service
 
-    is_pptx = file_path.lower().endswith(".pptx")
+                extracted = await pptx_slide_service.extract_pptx_pages(file_path, output_dir, dpi=300)
+            else:
+                from services.pdf_slides import pdf_slide_service
 
-    # 2. Extract pages (PDF or PPTX) ----------------------------------------
-    output_dir = os.path.join(settings.VIDEO_STORAGE_PATH, f"slides_{video.id}")
-    os.makedirs(output_dir, exist_ok=True)
-
-    try:
-        if is_pptx:
-            from services.pptx_slides import pptx_slide_service
-
-            pages = await pptx_slide_service.extract_pptx_pages(file_path, output_dir, dpi=300)
-        else:
-            from services.pdf_slides import pdf_slide_service
-
-            pages = await pdf_slide_service.extract_pdf_pages(file_path, output_dir, dpi=300)
-    except Exception as exc:
-        logger.error("Agent 4: Slide extraction failed for %s: %s", file_path, exc)
-        return None
+                extracted = await pdf_slide_service.extract_pdf_pages(file_path, output_dir, dpi=300)
+        except Exception as exc:
+            logger.warning("Agent 4: Slide extraction failed for %s: %s", file_path, exc)
+            continue
+        if not extracted:
+            continue
+        document_formats.add("pptx" if is_pptx else "pdf")
+        if deck is slide_asset:
+            manual_scope = _page_scope_from_asset(deck, len(extracted))
+        pages.extend({**page, "source_asset_id": str(deck.id), "source_reference_index": index}
+                     for index, page in enumerate(extracted, start=1))
 
     if not pages:
-        logger.info("Agent 4: No pages extracted from slide deck %s", file_path)
+        logger.info("Agent 4: No pages extracted from any slide deck for %s", video_id)
         return None
 
-    ext_label = "PPTX" if is_pptx else "PDF"
-    document_preflight = _document_preflight(pages, document_format=ext_label.lower())
+    document_format = next(iter(document_formats)) if len(document_formats) == 1 else "mixed"
+    report_activity(f"Matching {len(pages)} lecture pages to speech", fraction=.4)
+    document_preflight = _document_preflight(pages, document_format=document_format)
     if document_preflight["status"] != "ready":
-        logger.warning("Agent 4: %s preflight warning for %s: %s", ext_label, file_path, document_preflight)
-    logger.info("Agent 4: Extracted %d pages from %s slide deck for video %s", len(pages), ext_label, video_id)
+        logger.warning("Agent 4: document preflight warning for %s: %s", video_id, document_preflight)
+    logger.info("Agent 4: Extracted %d pages for video %s", len(pages), video_id)
 
     # 3. Load transcript segments and word timestamps ------------------------
     if snapshot_segments is None:
@@ -515,7 +531,6 @@ async def _run_slide_alignment(
 
     # ── LLM-based matching (attempted first) ────────────────────────────────
     try:
-        manual_scope = _page_scope_from_asset(slide_asset, len(pages))
         llm_result = await _llm_slide_matching(
             segments,
             pages,
@@ -525,6 +540,7 @@ async def _run_slide_alignment(
         )
         if llm_result and isinstance(llm_result.get("slide_timeline"), list) and len(llm_result["slide_timeline"]) > 0:
             resolved_scope = manual_scope or _scope_from_llm_result(llm_result, len(pages))
+            report_activity("Validating slide matches", fraction=.85)
             timeline = _normalize_llm_slide_timeline(
                 llm_result["slide_timeline"],
                 duration=max(float(segment.end_time or 0.0) for segment in segments),
@@ -532,6 +548,7 @@ async def _run_slide_alignment(
                 allowed_slide_indices=_scope_indices(resolved_scope),
             )
             chunks = _semantic_chunks(segments, timed_words=timed_words)
+            timeline = await asyncio.to_thread(_gate_document_timeline, timeline, chunks, pages)
             if resolved_scope is None:
                 resolved_scope = _infer_contiguous_scope(timeline, len(pages))
             editorial_blocks = editorial_blocks_from_slide_timeline(
@@ -563,10 +580,6 @@ async def _run_slide_alignment(
                         relevant,
                         key=lambda item: min(seg_end, item["end_time"]) - max(seg_start, item["start_time"]),
                     )["slide_index"]
-                elif timeline:
-                    # Segment has no direct timeline entries — use closest previous time point
-                    before = [item for item in timeline if item["start_time"] <= seg_start]
-                    primary_slide = before[-1]["slide_index"] if before else None
                 else:
                     primary_slide = None
 
@@ -595,32 +608,33 @@ async def _run_slide_alignment(
                 "status": "success",
                 "scenes_detected": 0,
                 "scene_timestamps": [],
-                "analysis_source": "llm_slide_timeline",
-                "planning_status": str(llm_result.get("planning_status") or "verified"),
+                "analysis_source": llm_result.get("analysis_source", "llm_slide_timeline"),
+                "planning_status": _document_planning_status(llm_result, editorial_blocks),
                 "planning_warnings": list(llm_result.get("planning_warnings") or []),
                 "degraded_reason": llm_result.get("degraded_reason"),
+                "batches_attempted": llm_result.get("batches_attempted", 0),
+                "batches_failed": llm_result.get("batches_failed", 0),
                 "slides_detected": len(pages),
                 "segments_matched": matched_count,
                 "slide_timeline": timeline,
                 "editorial_blocks": editorial_blocks,
                 "slide_scope": _scope_payload(resolved_scope, source="manual" if manual_scope else "automatic"),
                 "document_preflight": document_preflight,
+                "document_compatibility": _document_coverage(editorial_blocks, len(pages)),
                 "slide_assets": [
                     {"slide_index": index, "image_path": page.get("image_path"), "text": page.get("text", "")}
                     for index, page in enumerate(pages)
                 ],
                 "structure_reference_count": context.structure_reference_count,
                 "vision_provider": _vision_provider_id(),
+                "visual_evidence": "document_and_transcript",
             }
-    except Exception as exc:
-        logger.warning(
-            "Agent 4: LLM slide matching attempt failed, falling back to linear: %s", exc
-        )
+    except Exception:
+        logger.warning("Agent 4: Could not prepare the semantic slide plan; using local matches")
 
     # 4. Linear fallback — evenly distribute slides across segments
     #    Simple but guaranteed to cover all slides in order.
     #    Never regresses, never bounces, never skips pages entirely.
-    manual_scope = _page_scope_from_asset(slide_asset, len(pages))
     fallback_timeline = _token_slide_timeline(
         segments,
         pages,
@@ -632,6 +646,9 @@ async def _run_slide_alignment(
         fallback_timeline,
         chunks=_semantic_chunks(segments, timed_words=timed_words),
         allowed_slide_indices=_scope_indices(inferred_scope),
+    )
+    fallback_timeline = await asyncio.to_thread(
+        _gate_document_timeline, fallback_timeline, _semantic_chunks(segments, timed_words=timed_words), pages,
     )
     fallback_blocks = editorial_blocks_from_slide_timeline(
         fallback_timeline,
@@ -682,13 +699,70 @@ async def _run_slide_alignment(
         "editorial_blocks": fallback_blocks,
         "slide_scope": _scope_payload(inferred_scope, source="manual" if manual_scope else "automatic"),
         "document_preflight": document_preflight,
+        "document_compatibility": _document_coverage(fallback_blocks, len(pages)),
         "slide_assets": [
             {"slide_index": index, "image_path": page.get("image_path"), "text": page.get("text", "")}
             for index, page in enumerate(pages)
         ],
         "structure_reference_count": context.structure_reference_count,
         "vision_provider": _vision_provider_id(),
+        "visual_evidence": "document_and_transcript",
     }
+
+
+def _gate_document_timeline(timeline, chunks, pages):
+    """Keep speculative document selections visible to reviewers as candidates."""
+    page_terms = [_semantic_terms(page.get("text") or "") for page in pages]
+    repeated = Counter(term for terms in page_terms for term in terms)
+    if len(pages) >= 4:
+        page_terms = [{term for term in terms if repeated[term] / len(pages) < .65} for terms in page_terms]
+    revised = []
+    for cue in timeline:
+        start, end = cue["start_time"], cue["end_time"]
+        terms = _semantic_terms(" ".join(str(chunk.get("text") or "") for chunk in chunks
+                                         if chunk["start_time"] < end and chunk["end_time"] > start))
+        scores = [len(terms & page) for page in page_terms]
+        best_score = max(scores, default=0)
+        best = scores.index(best_score) if best_score >= 2 else None
+        chosen = cue.get("slide_index")
+        evidence = scores[chosen] if isinstance(chosen, int) and 0 <= chosen < len(scores) else 0
+        demonstrably_related = evidence >= 2 and evidence / max(8, min(len(terms), 32)) >= .10
+        if chosen is not None and not demonstrably_related:
+            cue = {**cue, "candidate_slide_index": chosen, "slide_index": None, "slide_relation": "uncertain",
+                   "slide_relevance": "none", "layout": "full_camera_source", "review_required": True,
+                   "planning_status": "needs_review", "reason": "The suggested page lacks supporting terms in this part of the lecture"}
+        elif chosen is None and (best is not None or (terms and cue.get("slide_relation") != "unrelated")):
+            cue = {**cue, "candidate_slide_index": cue.get("candidate_slide_index") if cue.get("candidate_slide_index") is not None else best,
+                   "review_required": True, "planning_status": "needs_review",
+                   "reason": "A document page is possible but the match needs review"}
+        active = cue.get("slide_index")
+        page = pages[active] if isinstance(active, int) and 0 <= active < len(pages) else {}
+        revised.append({**cue, "document_match_term_count": evidence,
+                        "source_asset_id": page.get("source_asset_id"),
+                        "source_reference_index": page.get("source_reference_index")})
+    return revised
+
+
+def _document_coverage(blocks, page_count):
+    related = [block for block in blocks if block.get("slide_index") is not None]
+    unmatched = [block for block in blocks if block.get("slide_index") is None and block.get("title") != "Lecturer context"]
+    use = Counter(block["slide_index"] for block in related)
+    total = sum(block["end_time"] - block["start_time"] for block in blocks)
+    matched = sum(block["end_time"] - block["start_time"] for block in related)
+    return {
+        "page_count": page_count, "matched_block_count": len(related), "unmatched_block_count": len(unmatched),
+        "matched_duration_fraction": round(matched / total, 3) if total else 0.0,
+        "matched_page_count": len(use), "repeated_page_indices": [index for index, count in use.items() if count >= 3],
+        "unmatched_blocks": [{"id": block["id"], "title": block["title"], "start_time": block["start_time"],
+                              "candidate_slide_index": block.get("candidate_slide_index"), "reason": block["reason"]}
+                             for block in unmatched],
+        "evidence_source": "document_and_transcript",
+    }
+
+
+def _document_planning_status(result, blocks):
+    status = result.get("planning_status") or "verified"
+    return "needs_review" if status == "verified" and any(block.get("review_required") for block in blocks) else status
 
 
 async def _llm_slide_matching(
@@ -705,23 +779,6 @@ async def _llm_slide_matching(
     if not segments or not pages:
         logger.warning("Agent 4: LLM matching aborted — empty segments or slides for video %s", video_id)
         return None
-
-    system_msg = (
-        "You are matching lecture slides to specific TIMESTAMPS in a recorded lecture video. "
-        "Your task: create a timeline of when each slide should appear.\n\n"
-        "The video has transcript SEGMENTS with start/end times and text content.\n"
-        "The lecture has SLIDES with text content.\n\n"
-        "Rules:\n"
-        "1. Every slide (0 through N-1) MUST appear at least once — do NOT skip any slide.\n"
-        "2. A slide CAN appear for multiple time ranges (lecturer refers back to it).\n"
-        "3. Slide transitions should happen at NATURAL topic boundaries in the lecture.\n"
-        "4. Time values must be in seconds, from 0.0 to the video total duration.\n"
-        "5. The first time point should be at 0.0 seconds.\n"
-        "6. Cover the ENTIRE lecture — slides should change as the lecturer moves through topics.\n"
-        "7. When a segment covers multiple topics, insert slide transitions mid-segment.\n\n"
-        "Output format (valid JSON only):\n"
-        '{"slide_timeline": [{"time_seconds": 0.0, "slide_index": 0, "reason": "brief reason"}, ...]}'
-    )
 
     scope_rule = (
         f"Only slides {manual_scope[0]} through {manual_scope[1]} are assigned to this video. "
@@ -748,6 +805,7 @@ async def _llm_slide_matching(
     video_duration = max(s.end_time for s in segments) if segments else 0
 
     chunks = _semantic_chunks(segments, timed_words=timed_words)
+    provider, model = llm_service.chat_route()
     if video_duration > LONG_FORM_PLANNING_SECONDS or len(chunks) > 12:
         return await _llm_slide_matching_rolling(
             llm_service,
@@ -756,6 +814,8 @@ async def _llm_slide_matching(
             video_id,
             duration=video_duration,
             manual_scope=manual_scope,
+            provider=provider,
+            model=model,
         )
     segment_lines = [
         f"  [{chunk['id']}] {chunk['start_time']:.1f}s-{chunk['end_time']:.1f}s\n"
@@ -790,10 +850,10 @@ async def _llm_slide_matching(
                     "role": "user",
                     "content": "Correct the previous plan. Problems: " + "; ".join(last_issues[:6]) + ". Return complete valid JSON only.",
                 })
-            result = await llm_service.chat_json(
-                messages=attempt_messages,
-                temperature=0.1,
-                max_tokens=8192,
+            action = "Retrying slide matching" if attempt else "Matching lecture pages to speech"
+            result = await _request_visual_plan(
+                llm_service, attempt_messages, model=model, max_tokens=8192,
+                activity=action, fraction=.4, provider=provider,
             )
             timeline = result.get("slide_timeline") if isinstance(result, dict) else None
             last_issues = _timeline_response_issues(
@@ -805,18 +865,45 @@ async def _llm_slide_matching(
             if isinstance(timeline, list) and timeline and not last_issues:
                 result["planning_status"] = "verified"
                 result["planning_warnings"] = []
+                result["batches_attempted"] = attempt + 1
+                result["batches_failed"] = attempt
                 logger.info("Agent 4: LLM returned verified slide timeline with %d entries for video %s", len(timeline), video_id)
                 return result
             logger.warning("Agent 4: LLM plan validation attempt %d failed for video %s: %s", attempt + 1, video_id, last_issues)
-        except Exception as exc:
-            last_issues = [str(exc)]
-            logger.warning("Agent 4: LLM slide matching attempt %d failed for video %s: %s", attempt + 1, video_id, exc)
+        except StructuredChatError as exc:
+            if exc.reason == "provider_error":
+                break
+            last_issues = ["Submit a compact slide_timeline covering the requested time span"]
+        except Exception:
+            logger.warning("Agent 4: slide provider could not complete its request")
+            break
     return None
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  Scenario B: Original PySceneDetect fallback (unchanged below)
+#  Rolling visual planning
 # ─────────────────────────────────────────────────────────────────────
+
+
+async def _request_visual_plan(
+    llm_service: Any, messages: list[dict], *, model: str | None, max_tokens: int,
+    activity: str, fraction: float, provider: str | None,
+) -> dict:
+    report_activity(activity, fraction=fraction, provider=provider, model=model)
+    model_arg = {"model": model} if model is not None else {}
+    task = asyncio.create_task(llm_service.chat_json(
+        messages=messages, temperature=0.1, max_tokens=max_tokens, **model_arg,
+    ))
+    try:
+        while True:
+            done, _ = await asyncio.wait((task,), timeout=PLANNING_ACTIVITY_SECONDS)
+            if done:
+                return task.result()
+            report_activity(f"{activity}. Waiting for the provider", fraction=fraction, provider=provider, model=model)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def _llm_slide_matching_rolling(
@@ -827,18 +914,23 @@ async def _llm_slide_matching_rolling(
     *,
     duration: float,
     manual_scope: tuple[int, int] | None,
+    provider: str | None = None,
+    model: str | None = None,
 ) -> dict | None:
     """Plan long lectures in resumable windows instead of one oversized request."""
     windows = _planning_windows(chunks)
     if not windows:
         return None
 
-    signature = _planning_signature(chunks, pages, manual_scope)
-    checkpoint = _load_planning_checkpoint(video_id, signature)
-    merged = list(checkpoint.get("slide_timeline") or []) if checkpoint else []
-    completed_window = int(checkpoint.get("completed_window", -1)) if checkpoint else -1
-    anchor = checkpoint.get("anchor_slide_index") if checkpoint else None
-    degraded_windows: list[int] = []
+    signature = _planning_signature(chunks, pages, manual_scope, provider=provider, model=model)
+    checkpoint = _load_planning_checkpoint(video_id, signature) or {}
+    merged = list(checkpoint.get("slide_timeline") or [])
+    completed_window = int(checkpoint.get("completed_window", -1))
+    anchor = checkpoint.get("anchor_slide_index")
+    degraded_windows = list(checkpoint.get("degraded_windows") or [])
+    unavailable_windows = int(checkpoint.get("unavailable_windows", 0))
+    batches_attempted = int(checkpoint.get("batches_attempted", 0))
+    batches_failed = int(checkpoint.get("batches_failed", 0))
     allowed = _scope_indices(manual_scope) or set(range(len(pages)))
     system_msg = _rolling_planner_system_message(manual_scope)
 
@@ -846,16 +938,26 @@ async def _llm_slide_matching_rolling(
         if window_index <= completed_window:
             continue
         candidates = _shortlist_pages_for_window(window["chunks"], pages, allowed, anchor)
-        result: dict[str, Any] | None = None
-        for attempt in range(2):
+        raw_window = []
+        issues: list[str] = []
+        unavailable_attempts = []
+        window_number = window_index + 1
+        fraction = .4 + .42 * window_index / len(windows)
+        if unavailable_windows >= MAX_UNAVAILABLE_PLANNING_WINDOWS:
+            issues = ["Provider unavailable after repeated unsuccessful windows"]
+        for attempt in (() if issues else range(2)):
+            action = "Retrying visual planning" if attempt else "Matching lecture pages to speech"
+            batches_attempted += 1
             try:
-                candidate_result = await llm_service.chat_json(
-                    messages=[
+                candidate_result = await _request_visual_plan(
+                    llm_service, [
                         {"role": "system", "content": system_msg},
-                        {"role": "user", "content": _window_user_message(window, pages, candidates, anchor, duration)},
+                        {"role": "user", "content": _window_user_message(
+                            window, pages, candidates, anchor, duration, compact=bool(attempt), issues=issues,
+                        )},
                     ],
-                    temperature=0.1,
-                    max_tokens=4096,
+                    model=model, max_tokens=4096, provider=provider, fraction=fraction,
+                    activity=f"{action}, window {window_number} of {len(windows)}",
                 )
                 timeline = candidate_result.get("slide_timeline") if isinstance(candidate_result, dict) else None
                 issues = _timeline_response_issues(
@@ -863,35 +965,51 @@ async def _llm_slide_matching_rolling(
                     duration=float(window["end_time"]),
                     slide_count=len(pages),
                     allowed_slide_indices=set(candidates),
+                    window_start=float(window["start_time"]),
                 )
-                if isinstance(timeline, list) and timeline and not issues:
-                    result = candidate_result
+                if not issues:
+                    raw_window = timeline
                     break
+                batches_failed += 1
+                unavailable_attempts.append(False)
                 logger.warning(
                     "Agent 4: rolling window %d validation attempt %d failed: %s",
                     window_index + 1,
                     attempt + 1,
                     issues,
                 )
-            except Exception as exc:
-                logger.warning(
-                    "Agent 4: rolling window %d attempt %d failed for video %s: %s",
-                    window_index + 1,
-                    attempt + 1,
-                    video_id,
-                    exc,
-                )
+            except StructuredChatError as exc:
+                batches_failed += 1
+                unavailable_attempts.append(exc.reason in ("blank", "provider_error"))
+                issues = [{
+                    "blank": "Provider returned an empty response",
+                    "length": "Provider truncated the JSON timeline",
+                    "invalid_json": "Provider returned invalid JSON",
+                }.get(exc.reason, "Provider returned an invalid completion")]
+                if exc.reason == "provider_error":
+                    issues = ["Provider could not complete the window"]
+                    break
+            except Exception:
+                batches_failed += 1
+                unavailable_attempts.append(True)
+                issues = ["Provider could not complete the window"]
+                break
 
-        raw_window = list(result.get("slide_timeline") or []) if result else []
-        if not raw_window:
-            degraded_windows.append(window_index + 1)
+        matched_by_provider = bool(raw_window)
+        if not matched_by_provider:
+            degraded_windows.append({"window": window_number, "reason": issues[0]})
+            report_activity(f"Using local slide matching for window {window_number} of {len(windows)}", fraction=fraction)
             raw_window = _token_match_window_timeline(window["chunks"], pages, candidates)
+        elif unavailable_windows < MAX_UNAVAILABLE_PLANNING_WINDOWS:
+            unavailable_windows = 0
+        if not matched_by_provider and unavailable_windows < MAX_UNAVAILABLE_PLANNING_WINDOWS:
+            unavailable_windows = unavailable_windows + 1 if unavailable_attempts and all(unavailable_attempts) else 0
         cutover = (
             float(window["start_time"])
             if window_index == 0
             else float(window["start_time"]) + (PLANNING_WINDOW_OVERLAP_SECONDS / 2)
         )
-        merged = _merge_window_timelines(merged, raw_window, cutover=cutover)
+        merged = _merge_window_timelines(merged, raw_window, cutover=cutover, window_end=float(window["end_time"]))
         anchor = _last_slide_index(merged, anchor)
         _save_planning_checkpoint(
             video_id,
@@ -900,7 +1018,15 @@ async def _llm_slide_matching_rolling(
                 "completed_window": window_index,
                 "anchor_slide_index": anchor,
                 "slide_timeline": merged,
+                "degraded_windows": degraded_windows,
+                "unavailable_windows": unavailable_windows,
+                "batches_attempted": batches_attempted,
+                "batches_failed": batches_failed,
             },
+        )
+        report_activity(
+            f"Matched visual window {window_number} of {len(windows)}",
+            fraction=.4 + .42 * window_number / len(windows),
         )
 
     if not merged:
@@ -916,8 +1042,15 @@ async def _llm_slide_matching_rolling(
         "page_scope": _scope_payload(scope, source="manual" if manual_scope else "automatic"),
         "slide_timeline": merged,
         "planning_status": "degraded" if degraded_windows else "verified",
-        "planning_warnings": [f"Local semantic fallback used for planning window {index}." for index in degraded_windows],
+        "planning_warnings": [f"Local slide matching used for window {item['window']}. {item['reason']}." for item in degraded_windows],
         "degraded_reason": "deepseek_window_fallback" if degraded_windows else None,
+        "analysis_source": (
+            "agent4_semantic_fallback" if len(degraded_windows) == len(windows)
+            else "llm_slide_timeline_with_local_fallback" if degraded_windows
+            else "llm_slide_timeline"
+        ),
+        "batches_attempted": batches_attempted,
+        "batches_failed": batches_failed,
     }
 
 
@@ -999,22 +1132,42 @@ def _window_user_message(
     candidates: list[int],
     anchor: int | None,
     duration: float,
+    *,
+    compact: bool = False,
+    issues: list[str] | None = None,
 ) -> str:
-    chunk_lines = [
-        f"[{chunk['id']}] {chunk['start_time']:.1f}-{chunk['end_time']:.1f}s CURRENT: {chunk['text']} "
-        f"BEFORE: {chunk.get('context_before') or '(none)'} LOOKAHEAD: {chunk.get('context_after') or '(none)'} "
-        f"SIGNALS: {', '.join(chunk.get('signals') or []) or 'none'}"
-        for chunk in window["chunks"]
-    ]
-    page_lines = [f"Slide [{index}]: {(pages[index].get('text') or '')[:2400]}" for index in candidates]
+    start, end = window["start_time"], window["end_time"]
+    chunk_lines = []
+    for chunk in window["chunks"]:
+        times = f"{max(start, chunk['start_time']):.3f}-{min(end, chunk['end_time']):.3f}s"
+        text = str(chunk["text"])
+        if compact:
+            chunk_lines.append(f"[{chunk['id']}] {times} {text[:420]}")
+        else:
+            chunk_lines.append(
+                f"[{chunk['id']}] {times} CURRENT: {text} "
+                f"BEFORE: {chunk.get('context_before') or '(none)'} LOOKAHEAD: {chunk.get('context_after') or '(none)'} "
+                f"SIGNALS: {', '.join(chunk.get('signals') or []) or 'none'}"
+            )
+    page_chars = 900 if compact else 2400
+    page_lines = [f"Slide [{index}]: {(pages[index].get('text') or '')[:page_chars]}" for index in candidates]
+    correction = "\nCorrect these problems: " + "; ".join(issues[:4]) + "." if issues else ""
+    example = json.dumps({"slide_timeline": [{
+        "start_time": round(start, 3), "end_time": round(end, 3), "block_title": "Brief topic",
+        "summary": "Short summary", "transcript_excerpt": "Relevant quote", "slide_index": None,
+        "slide_relevance": "none", "slide_relation": "unrelated", "layout": "full_camera_source",
+        "confidence": 0.9, "cue_type": "lecturer_only", "reason": "Brief explanation",
+    }]})
     return (
-        f"LECTURE DURATION: 0-{duration:.1f}s\nWINDOW: {window['start_time']:.1f}-{window['end_time']:.1f}s\n"
+        f"LECTURE DURATION: 0-{duration:.3f}s\nWINDOW: {start:.3f}-{end:.3f}s\n"
         f"CURRENT ANCHOR: {anchor if anchor is not None else 'none'}\n\nSPEECH CHUNKS:\n"
         + "\n".join(chunk_lines)
         + "\n\nCANDIDATE SLIDES:\n"
         + "\n".join(page_lines)
-        + "\n\nReturn coherent editorial blocks only for this window. Candidate indexes are absolute deck indexes. "
-        "Use null plus full_camera_source for unrelated speech."
+        + f"\n\nUse absolute lecture seconds. Every block must start at or after {start:.3f}s and end after its start and at or before {end:.3f}s. "
+        "Candidate indexes are absolute deck indexes. Use null plus full_camera_source for unrelated speech. "
+        f"Use the smallest number of coherent blocks that cover this window's speech. Return JSON using this shape: {example}"
+        + correction
     )
 
 
@@ -1060,6 +1213,7 @@ def _merge_window_timelines(
     incoming: list[dict[str, Any]],
     *,
     cutover: float,
+    window_end: float = math.inf,
 ) -> list[dict[str, Any]]:
     merged: list[dict[str, Any]] = []
     for item in existing:
@@ -1072,10 +1226,11 @@ def _merge_window_timelines(
                 merged.append(copied)
     for item in incoming:
         start = float(item.get("start_time", item.get("time_seconds", 0.0)) or 0.0)
-        end = float(item.get("end_time", start) or start)
+        end = min(window_end, float(item.get("end_time", start) or start))
         if end > cutover:
             copied = dict(item)
             copied["start_time"] = max(start, cutover)
+            copied["end_time"] = end
             if end - copied["start_time"] >= 0.05:
                 merged.append(copied)
     return sorted(merged, key=lambda item: float(item.get("start_time", 0.0) or 0.0))
@@ -1095,12 +1250,17 @@ def _planning_signature(
     chunks: list[dict[str, Any]],
     pages: list[dict[str, Any]],
     manual_scope: tuple[int, int] | None,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
 ) -> str:
     payload = {
         "chunks": [(chunk.get("start_time"), chunk.get("end_time"), chunk.get("text")) for chunk in chunks],
         "pages": [page.get("text") or "" for page in pages],
         "scope": manual_scope,
-        "version": 3,
+        "provider": provider,
+        "model": model,
+        "version": 4,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
@@ -1115,7 +1275,7 @@ def _load_planning_checkpoint(video_id: str, signature: str) -> dict[str, Any] |
     try:
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
-        return payload if payload.get("signature") == signature else None
+        return payload if isinstance(payload, dict) and payload.get("signature") == signature else None
     except (OSError, ValueError, TypeError):
         return None
 
@@ -1139,11 +1299,12 @@ def _semantic_chunks(
 ) -> list[dict[str, Any]]:
     """Build sentence-aware speech chunks and attach neighboring context.
 
-    Word timestamps are authoritative when available. The segment-based path is
-    retained for providers that only return coarse transcript timestamps.
+    Word timestamps guide sentence boundaries when they cover the transcript.
+    Segment text covers providers with absent or partial word timing.
     """
     words = _normalized_timed_words(timed_words or [])
-    if words:
+    segment_word_count = sum(len(str(getattr(segment, "text", "") or "").split()) for segment in segments)
+    if words and len(words) >= .5 * segment_word_count:
         chunks = _chunks_from_timed_words(
             words,
             target_seconds=target_seconds,
@@ -1298,18 +1459,20 @@ def _normalize_llm_slide_timeline(
         relevance = str(item.get("slide_relevance") or ("direct" if slide_index is not None else "none")).lower()
         relation = normalize_slide_relation(item.get("slide_relation"), slide_index=slide_index, relevance=relevance)
         candidate_slide_index = slide_index
-        review_required = relation == "uncertain"
+        cue_id = str(item.get("id") or f"agent4-slide-cue-{index + 1:04d}")
+        local_fallback = cue_id.startswith("rolling-fallback-") or item.get("strategy") == "rolling_token_fallback"
+        review_required = local_fallback or item.get("review_required") is True or relation == "uncertain"
         if relation != "related":
             slide_index = None
         if end - start >= 0.05:
             normalized.append({
-                "id": str(item.get("id") or f"agent4-slide-cue-{index + 1:04d}"),
+                "id": cue_id,
                 "start_time": round(start, 3),
                 "end_time": round(end, 3),
                 "slide_index": slide_index,
                 "candidate_slide_index": candidate_slide_index if review_required else None,
                 "confidence": round(confidence, 3),
-                "strategy": "deepseek_semantic_rerank",
+                "strategy": "rolling_token_fallback" if local_fallback else "deepseek_semantic_rerank",
                 "reason": str(item.get("reason") or "Semantic page match"),
                 "cue_type": "lecturer_only" if slide_index is None else "semantic_block",
                 "block_title": str(item.get("block_title") or item.get("title") or "Lecture content")[:160],
@@ -1318,7 +1481,7 @@ def _normalize_llm_slide_timeline(
                 "slide_relevance": relevance if slide_index is not None else "none",
                 "slide_relation": relation,
                 "review_required": review_required,
-                "planning_status": "needs_review" if review_required else "verified",
+                "planning_status": "degraded" if local_fallback else "needs_review" if review_required else "verified",
                 "layout": str(item.get("layout") or ("picture_in_picture" if slide_index is not None else "full_camera_source")).lower(),
             })
     return normalized
@@ -1330,41 +1493,43 @@ def _timeline_response_issues(
     duration: float,
     slide_count: int,
     allowed_slide_indices: set[int] | None = None,
+    window_start: float | None = None,
 ) -> list[str]:
     if not isinstance(raw, list) or not raw:
         return ["slide_timeline must be a non-empty array"]
     issues: list[str] = []
-    valid_ranges = 0
+    earliest = 0.0 if window_start is None else max(0.0, window_start - 0.05)
+    latest = duration + (0.05 if window_start is not None else 5.0)
     for index, item in enumerate(raw):
         if not isinstance(item, dict):
             issues.append(f"entry {index} is not an object")
             continue
         start = _safe_float(item.get("start_time", item.get("time_seconds")), -1.0)
         end = _safe_float(item.get("end_time"), -1.0)
-        if start < 0 or end <= start or start > duration + 1 or end > duration + 5:
-            issues.append(f"entry {index} has invalid timing")
+        if start < earliest or end - start < 0.05 or start > duration or end > latest:
+            issues.append(f"entry {index} has invalid timing; use absolute seconds from {max(earliest, window_start or 0.0):.3f} to {duration:.3f}")
             continue
-        valid_ranges += 1
         raw_slide = item.get("slide_index")
         if raw_slide is not None:
             try:
                 slide_index = int(raw_slide)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 issues.append(f"entry {index} has invalid slide_index")
                 continue
             if not 0 <= slide_index < slide_count or (
                 allowed_slide_indices is not None and slide_index not in allowed_slide_indices
             ):
                 issues.append(f"entry {index} selects a slide outside the allowed scope")
-    if valid_ranges < max(1, len(raw) // 2):
-        issues.append("too few valid timed entries")
     return issues[:8]
 
 
 def _safe_float(value: Any, default: float) -> float:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        if isinstance(value, bool):
+            return default
+        number = float(value)
+        return number if math.isfinite(number) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -1376,7 +1541,7 @@ def _slide_timeline_from_editorial_blocks(blocks: list[dict[str, Any]]) -> list[
             "end_time": block["end_time"],
             "slide_index": block.get("slide_index"),
             "confidence": block.get("confidence", 1.0),
-            "strategy": "editorial_block_projection",
+            "strategy": block.get("strategy") if block.get("source") in ("rolling_token_fallback", "token_overlap_fallback") else "editorial_block_projection",
             "reason": block.get("reason", "Semantic editorial block"),
             "cue_type": "lecturer_only" if block.get("slide_index") is None else "semantic_block",
             "source": block.get("source", "agent4_editorial_plan"),
@@ -1432,6 +1597,10 @@ def _page_scope_from_asset(asset: Any, slide_count: int) -> tuple[int, int] | No
     user_metadata = metadata.get("user_metadata")
     if isinstance(user_metadata, dict):
         metadata = {**metadata, **user_metadata}
+    if metadata.get("slide_page_mode") == "entire" and slide_count > 0:
+        return 0, slide_count - 1
+    if metadata.get("slide_page_mode") == "auto":
+        return None
     raw_start = metadata.get("slide_page_start", metadata.get("page_start"))
     raw_end = metadata.get("slide_page_end", metadata.get("page_end"))
     if raw_start in (None, "") or raw_end in (None, ""):
@@ -1653,14 +1822,32 @@ def _semantic_terms(value: Any) -> set[str]:
 
 
 async def _detect_scenes_with_timeout(video_path: str) -> tuple[List[Tuple], bool]:
+    from threading import Event
+
     timeout_seconds = max(1.0, float(getattr(settings, "AGENT4_SCENE_DETECTION_TIMEOUT_SECONDS", 90.0) or 90.0))
+    if not getattr(settings, "is_native_desktop", False):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_detect_scenes, video_path), timeout_seconds), False
+        except asyncio.TimeoutError:
+            logger.warning("Agent 4: Scene detection timed out after %.1fs for %s", timeout_seconds, video_path)
+            return [], True
+
+    stop = Event()
+    owner = asyncio.create_task(asyncio.to_thread(_detect_scenes, video_path, stop))
     try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(_detect_scenes, video_path),
-            timeout=timeout_seconds,
-        ), False
-    except asyncio.TimeoutError:
-        logger.warning("Agent 4: Scene detection timed out after %.1fs for %s", timeout_seconds, video_path)
+        return await asyncio.wait_for(asyncio.shield(owner), timeout_seconds), False
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        stop.set()
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        while not owner.done():
+            try:
+                await asyncio.shield(owner)
+            except asyncio.CancelledError:
+                cancelled = True
+        owner.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        logger.warning("Agent 4: Scene detection reached its time limit of %.1fs", timeout_seconds)
         return [], True
 
 
@@ -1799,40 +1986,41 @@ async def _mark_segments_for_scenes(
     return segments_with_changes
 
 
-def _detect_scenes(video_path: str) -> List[Tuple]:
+def _detect_scenes(video_path: str, stop=None) -> List[Tuple]:
     """Run PySceneDetect locally and return scene boundaries."""
-    from scenedetect import AdaptiveDetector, ContentDetector, detect
+    from scenedetect import AdaptiveDetector, ContentDetector, SceneManager, detect, open_video
+
+    def detect_pass(detector, **options):
+        if stop is None:
+            return detect(video_path, detector(**options))
+        if stop.is_set():
+            return []
+
+        manager = SceneManager()
+
+        class CancellableDetector(detector):
+            def process_frame(self, *args, **kwargs):
+                if stop.is_set():
+                    manager.stop()
+                    return []
+                return super().process_frame(*args, **kwargs)
+
+        manager.add_detector(CancellableDetector(**options))
+        manager.detect_scenes(video=open_video(video_path))
+        return [] if stop.is_set() else manager.get_scene_list()
 
     try:
-        scene_list = detect(
-            video_path,
-            AdaptiveDetector(
-                adaptive_threshold=3.0,
-                min_scene_len=30,
-            ),
-        )
+        scene_list = detect_pass(AdaptiveDetector, adaptive_threshold=3.0, min_scene_len=30)
         logger.info("Agent 4: AdaptiveDetector found %s scenes", len(scene_list))
-        if len(scene_list) >= 2:
+        if len(scene_list) >= 2 or (stop is not None and stop.is_set()):
             return scene_list
 
-        scene_list = detect(
-            video_path,
-            ContentDetector(
-                threshold=25.0,
-                min_scene_len=30,
-            ),
-        )
+        scene_list = detect_pass(ContentDetector, threshold=25.0, min_scene_len=30)
         logger.info("Agent 4: ContentDetector threshold 25 found %s scenes", len(scene_list))
-        if len(scene_list) >= 2:
+        if len(scene_list) >= 2 or (stop is not None and stop.is_set()):
             return scene_list
 
-        scene_list = detect(
-            video_path,
-            ContentDetector(
-                threshold=15.0,
-                min_scene_len=15,
-            ),
-        )
+        scene_list = detect_pass(ContentDetector, threshold=15.0, min_scene_len=15)
         logger.info("Agent 4: ContentDetector threshold 15 found %s scenes", len(scene_list))
         return scene_list
     except Exception as exc:

@@ -268,7 +268,15 @@ def validate_vendor_binding(component: dict) -> None:
     require(parsed.scheme == "https" and bool(parsed.hostname) and not parsed.username
         and not parsed.password and not parsed.fragment and not parsed.query,
         "Pinned vendor HTTPS URL required")
-    require(f"/{component['version']}/" in parsed.path and "/latest/" not in parsed.path,
+    version = component["version"]
+    versioned = f"/{version}/" in parsed.path
+    if not versioned and component["id"] == "documents" and parsed.netloc == "downloadarchive.documentfoundation.org":
+        # LibreOffice's archive adds the build number to both the directory and the filename.
+        versioned = re.fullmatch(
+            rf"/libreoffice/old/(?P<build>{re.escape(version)}\.[0-9]+)/win/x86_64/LibreOffice_(?P=build)_Win_x86-64\.msi",
+            parsed.path,
+        ) is not None
+    require(versioned and "/latest/" not in parsed.path,
         "Versioned vendor URL required")
     origins = component.get("downloadOrigins")
     require(isinstance(origins, list) and 0 < len(origins) <= 8, "Explicit vendor download origins required")

@@ -52,6 +52,8 @@ jobs:
         run: node node_modules/electron/install.js
       - name: Verify failed-render project recovery and stale navigation boundaries
         run: node ../scripts/rebuild/test_dashboard_reopen.cjs .. ../.test-output/dashboard-reopen
+      - name: Verify processing progress, recovery controls and editor handoff
+        run: node ../scripts/rebuild/test_processing_ui.cjs .. ../.test-output/processing-ui
       - name: Verify material indexing feedback and stale response boundaries
         run: node ../scripts/rebuild/test_material_feedback.cjs .. ../.test-output/material-feedback
       - name: Verify native model settings interaction and cancellation boundaries
@@ -176,6 +178,8 @@ jobs:
 
       - name: Verify actual native video status polling and export job compatibility
         run: python scripts/rebuild/test_video_status_api.py
+      - name: Verify processing recovery, cancellation and review handoff
+        run: python scripts/rebuild/test_group2b.py
       - name: Run native original transcript API acceptance checks
         run: python scripts/rebuild/test_transcript_api.py
 

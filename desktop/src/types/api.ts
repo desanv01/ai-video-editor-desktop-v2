@@ -162,6 +162,7 @@ export interface ProjectAssetSyncUpdateRequest {
 }
 
 export interface ProjectAssetMetadataUpdateRequest {
+  slide_page_mode?: "entire" | "auto" | "range";
   slide_page_start: number | null;
   slide_page_end: number | null;
 }
@@ -339,7 +340,21 @@ export interface EditDecisionSegmentOverlay {
   covered_duration: number;
 }
 
+export interface EditingSummary {
+  transcript_cut_count: number;
+  transcript_removed_seconds: number;
+  silence_cut_count: number;
+  silence_removed_seconds: number;
+  whole_segment_cut_count: number;
+  whole_segment_removed_seconds: number;
+  total_edit_count: number;
+  merged_cut_interval_count: number;
+  total_removed_seconds: number;
+  estimated_output_duration_seconds: number;
+}
+
 export interface EditDecisionExportPlan {
+  editing_summary?: EditingSummary;
   source_duration_seconds: number | null;
   estimated_output_duration_seconds: number;
   transcript_cut_count: number;
@@ -368,6 +383,9 @@ export interface CleanProfile {
 }
 
 export interface CleanSummary {
+  detected_total?: number;
+  applicable_total?: number;
+  report_only_total?: number;
   suggestions_total: number;
   filler_word_count: number;
   dead_air_count: number;
@@ -411,6 +429,16 @@ export interface CleanAnalyzeResult {
 }
 
 export interface CleanApplyResult {
+  created_time_cut_count?: number;
+  created_time_cuts?: {
+    id: string;
+    start_time: number;
+    end_time: number;
+    duration: number;
+    status: "active";
+  }[];
+  applied_total?: number;
+  applied_time_saved_seconds?: number;
   schema_version: string;
   profile: CleanProfileId | string;
   summary: CleanSummary;
@@ -472,6 +500,7 @@ export interface LayoutCueCamera {
   shape: CameraShape;
   corner: CameraCorner;
   size: string;
+  placement?: "auto" | "manual";
   margin_percent: number;
   [key: string]: unknown;
 }
@@ -501,6 +530,8 @@ export type CaptionPlacement =
 export type CaptionExportBehavior = "sidecar" | "burn_in" | "sidecar_and_burn_in" | "none";
 
 export interface CaptionStyle {
+  background_opacity?: number;
+  safe_margin_percent?: number;
   font_size: number;
   font_family: string;
   primary_color: string;
@@ -766,6 +797,10 @@ export interface SemanticRenderScene {
     shape: CameraShape | string;
     corner: CameraCorner | string;
     size: string;
+    margin_percent?: number;
+    placement?: "auto" | "manual";
+    collision_warning?: boolean;
+    safe_area_strategy?: string;
   };
   semantic_match: {
     score: number;
@@ -917,6 +952,7 @@ export interface ExportPresetCatalog {
 export type RenderJobStatus = "queued" | "running" | "cancel_requested" | "completed" | "failed" | "cancelled" | string;
 
 export interface RenderJob {
+  eta_seconds?: number | null;
   job_id: string;
   video_id: string;
   preset_id: string | null;
@@ -960,6 +996,20 @@ export interface ProcessingStatus {
   current_step: string;
   current_step_label: string;
   progress_percent: number;
+  active_steps?: string[];
+  updated_at?: string | null;
+  eta_seconds?: number | null;
+  warnings?: string[];
+  step_progress?: Record<string, {
+    fraction?: number | null;
+    message?: string;
+    updated_at?: string;
+    provider?: string;
+    model?: string;
+    processed_seconds?: number;
+    total_seconds?: number;
+    elapsed_seconds?: number;
+  }>;
   steps_completed: string[];
   steps_failed: Record<string, { error: string; elapsed_seconds: number; failed_at?: string }>;
   steps_timing: Record<string, { elapsed_seconds: number; summary?: Record<string, unknown>; error?: string }>;
@@ -1001,6 +1051,7 @@ export interface ReadinessIssue {
 }
 
 export interface ReadinessCapability {
+  provider?: string | null;
   id: string;
   label: string;
   configured: boolean;
@@ -1016,6 +1067,7 @@ export interface ReadinessStorage {
   writable: boolean;
   free_bytes: number;
   total_bytes: number;
+  estimated_work_bytes?: number;
   required_free_bytes: number;
   enough_free_space: boolean;
 }
@@ -1033,11 +1085,20 @@ export interface ProductReadiness {
 }
 
 export interface ProjectReadiness extends ProductReadiness {
+  transcription?: {
+    mode: string;
+    order: string[];
+    local_model: string;
+    api_provider: string;
+    fallback_enabled: boolean;
+  };
   project_id: string;
   video_id: string | null;
   workflow_state: WorkflowState;
   workflow_label: string;
+  materials?: Array<{asset_id:string;filename:string;text_extraction_status:string}>;
   source: {
+    validation_state?: "importing"|"waiting_for_source"|"revalidation_required"|"blocked"|"advisory"|"verified";
     required: boolean;
     valid: boolean;
     filename: string | null;
@@ -1495,11 +1556,15 @@ export interface PrimaryImportStatus {
   project_id: string;
   filename: string;
   status: string;
+  phase: string;
   bytes_received: number;
   total_bytes: number;
   percent: number;
   complete: boolean;
   updated_at: string | null;
+  content_fingerprint?: string | null;
+  restartable: boolean;
+  error: { code?: string; message?: string; remediation?: string } | null;
   warnings: string[];
 }
 

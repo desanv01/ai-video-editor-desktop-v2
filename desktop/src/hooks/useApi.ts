@@ -18,6 +18,7 @@ export function useProcessingStatus(videoId: string | null, intervalMs = 2500, p
     if (!videoId) return;
 
     let active = true;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
 
     const poll = async () => {
       try {
@@ -33,15 +34,15 @@ export function useProcessingStatus(videoId: string | null, intervalMs = 2500, p
         if (terminal.includes(s.status) && !renderJobActive) return;
 
         // Continue polling
-        if (active) setTimeout(poll, intervalMs);
+        if (active) timeout = setTimeout(poll, intervalMs);
       } catch (e) {
         if (active) setError(api.friendlyErrorMessage(e));
-        if (active) setTimeout(poll, intervalMs * 2); // slower retry on error
+        if (active) timeout = setTimeout(poll, intervalMs * 2); // slower retry on error
       }
     };
 
     poll();
-    return () => { active = false; };
+    return () => { active = false; clearTimeout(timeout); };
   }, [videoId, intervalMs, pollKey]);
 
   return { status, error };
@@ -53,19 +54,28 @@ export function useProcessingStatus(videoId: string | null, intervalMs = 2500, p
 export function useSegments(videoId: string | null) {
   const [segments, setSegments] = useState<Segment[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const request = useRef(0);
 
   const load = useCallback(async () => {
     if (!videoId) return;
+    const id = ++request.current;
     setLoading(true);
     try {
       const segs = await api.getSegments(videoId);
-      setSegments(segs);
+      if (request.current === id) { setSegments(segs); setLoadError(""); }
+    } catch (error) {
+      if (request.current === id) setLoadError(api.friendlyErrorMessage(error));
+      throw error;
     } finally {
-      setLoading(false);
+      if (request.current === id) setLoading(false);
     }
   }, [videoId]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    void load().catch(() => {});
+    return () => { ++request.current; };
+  }, [load]);
 
   const updateAction = useCallback(async (
     segmentId: string,
@@ -131,9 +141,14 @@ export function useSegments(videoId: string | null) {
         )
       );
     } catch (err) {
-      console.error("applySegmentOverride: API call failed", err);
-      alert(`Failed to save segment override: ${err}`);
-      throw err;
+      // A timed-out PUT may have committed. Only accept a matching read-back.
+      const persisted = await api.getSegments(videoId).catch(() => null);
+      const saved = persisted?.find(segment => segment.id === segmentId);
+      if (!saved || saved.teacher_action !== teacherAction ||
+          (saved.teacher_note || null) !== teacherNote || saved.is_teacher_modified !== isTeacherModified) {
+        throw err;
+      }
+      setSegments(previous => previous.map(segment => segment.id === segmentId ? saved : segment));
     }
   }, [videoId]);
 
@@ -165,7 +180,7 @@ export function useSegments(videoId: string | null) {
     return updates.length;
   }, [videoId, segments, load]);
 
-  return { segments, loading, reload: load, updateAction, applySegmentOverride, acceptAllHighConfidence };
+  return { segments, loading, loadError, reload: load, updateAction, applySegmentOverride, acceptAllHighConfidence };
 }
 
 /**
@@ -177,10 +192,11 @@ export function usePlaybackSync() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const seekTo = useCallback((time: number) => {
-    if (videoRef.current) {
-      videoRef.current.currentTime = time;
-      setCurrentTime(time);
-    }
+    if (!Number.isFinite(time)) return;
+    const video = videoRef.current;
+    const target = Math.max(0, Math.min(time, video && Number.isFinite(video.duration) ? video.duration : Infinity));
+    if (video && video.readyState >= 1) video.currentTime = target;
+    setCurrentTime(target);
   }, []);
 
   const togglePlay = useCallback(async () => {

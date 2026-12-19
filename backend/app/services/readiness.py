@@ -60,7 +60,7 @@ def _api_capability(provider_id: str, label: str, key: object, model: object) ->
     }
 
 
-def build_system_readiness(settings: Any) -> dict[str, Any]:
+def build_system_readiness(settings: Any, *, native_runtime: Any = None) -> dict[str, Any]:
     storage_root = Path(str(getattr(settings, "APP_STORAGE_ROOT", "") or getattr(settings, "UPLOAD_PATH", ".")))
     storage_root.mkdir(parents=True, exist_ok=True)
     usage = shutil.disk_usage(storage_root)
@@ -114,6 +114,25 @@ def build_system_readiness(settings: Any) -> dict[str, Any]:
             label="Local model runtime",
         ),
     }
+    if native_runtime is not None:
+        ffmpeg_ready = bool(getattr(getattr(native_runtime, "ffmpeg_probe", None), "ready", False))
+        whisper_ready = bool(getattr(native_runtime, "model_state", {}).get("ready"))
+        capabilities["ffmpeg"].update(
+            usable=ffmpeg_ready,
+            status="usable" if ffmpeg_ready else "unavailable",
+            detail="FFmpeg passed the native media probe." if ffmpeg_ready else "FFmpeg media probe has not passed.",
+        )
+        for key in ("local_transcription", "local_runtime"):
+            capability = capabilities[key]
+            capability.update(
+                usable=whisper_ready,
+                status="usable" if whisper_ready else "configured" if capability["configured"] else "unavailable",
+                detail="Whisper and its model passed a joint startup probe."
+                if whisper_ready else "Verify the managed Whisper component in Local Models.",
+            )
+        for key in ("transcription_api", "chat_api", "embedding_api"):
+            capability = capabilities[key]
+            capability.update(usable=False, status="configured" if capability["configured"] else "unavailable")
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     if not storage["writable"]:
@@ -143,6 +162,7 @@ def build_project_readiness(
     video: Any | None,
     assets: list[Any] | None,
     settings: Any,
+    native_runtime: Any = None,
 ) -> dict[str, Any]:
     assets = list(assets or [])
     primary_asset = next((asset for asset in assets if getattr(asset, "is_primary", False)), None)
@@ -155,20 +175,79 @@ def build_project_readiness(
     metadata = dict(getattr(primary_asset, "metadata_json", None) or {})
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    try:
+        source_bytes = Path(str(source_path)).stat().st_size if source_path and Path(str(source_path)).is_file() else None
+    except OSError:
+        source_bytes = None
     if not source_path:
         blockers.append(_issue("SOURCE_REQUIRED", "Add a primary video source before analysis.", "Import a video or create a native import session."))
-    elif not Path(str(source_path)).is_file():
+    elif source_bytes is None:
         blockers.append(_issue("SOURCE_MISSING", "The primary source file is not available at its stored path.", "Repair the source or import it again."))
+    elif source_bytes == 0 or (file_size and int(file_size) != source_bytes):
+        blockers.append(_issue("SOURCE_CHANGED", "The source file differs from the imported copy.",
+                               "Import the source again to verify the current file."))
     if extension and extension not in SUPPORTED_VIDEO_EXTENSIONS:
         blockers.append(_issue("SOURCE_FORMAT_UNSUPPORTED", f"{extension} is not a supported video format.", f"Use one of: {', '.join(sorted(SUPPORTED_VIDEO_EXTENSIONS))}."))
     if file_size is not None and int(file_size) > max_upload_size_bytes(settings):
         blockers.append(_issue("SOURCE_TOO_LARGE", f"The source exceeds the {upload_limit_label(settings)} upload limit.", "Choose a smaller source or adjust the configured upload limit."))
-    if duration is not None and float(duration) <= 0:
+    if source_bytes and (duration is None or float(duration) <= 0):
         warnings.append(_issue("MEDIA_DURATION_UNKNOWN", "The source duration has not been detected yet.", "Run media validation before analysis.", severity="warning"))
     if duration is not None and float(duration) > 24 * 60 * 60:
         warnings.append(_issue("MEDIA_LONG_SOURCE", "This source is longer than 24 hours.", "Consider splitting it into smaller project sources.", severity="warning"))
 
-    system = build_system_readiness(settings)
+    native = bool(getattr(settings, "is_native_desktop", False))
+    system = build_system_readiness(settings, native_runtime=native_runtime)
+    mode = getattr(settings, "AI_TRANSCRIPTION_MODE", "api")
+    order = [v.strip() for v in getattr(settings, "AI_TRANSCRIPTION_HYBRID_FALLBACK_ORDER", "local,api").split(",")]
+    order = [v for v in dict.fromkeys(order) if v in ("api", "local")] or ["local", "api"]
+    fallback = getattr(settings, "AI_TRANSCRIPTION_FALLBACK_ENABLED", None)
+    if fallback is None:
+        fallback = getattr(settings, "AI_PROVIDER_FALLBACK_ENABLED", True)
+    if mode != "hybrid":
+        order = [mode]
+    elif not fallback:
+        order = order[:1]
+    provider = getattr(settings, "AI_TRANSCRIPTION_API_PROVIDER_ID", "") or getattr(settings, "ASR_PROVIDER", "voxtral")
+    route = {
+        "mode": mode, "order": order, "api_provider": provider,
+        "local_model": getattr(settings, "LOCAL_TRANSCRIPTION_MODEL_ID", "small"),
+        "fallback_enabled": len(order) > 1,
+    }
+    if native:
+        # A credential for a different API cannot qualify the selected route.
+        caps = system["capabilities"]
+        caps["chat_api"]["provider"] = getattr(settings, "AI_CHAT_API_PROVIDER_ID", "") or "deepseek-chat"
+        caps["embedding_api"]["provider"] = "openai-embeddings"
+        caps["transcription_api"].update(provider=provider, model=(
+            getattr(settings, "WHISPER_MODEL", "whisper-1") if provider == "whisper"
+            else getattr(settings, "VOXTRAL_MODEL", "voxtral-mini-latest")))
+        if "deepseek" in str(caps["chat_api"]["provider"]):
+            caps["chat_api"]["model"] = " / ".join(dict.fromkeys([
+                getattr(settings, "AGENT2_MODEL", "deepseek-flash"),
+                getattr(settings, "AGENT5_MODEL", "deepseek-v4-pro")]))
+        for key, secret in (
+            ("transcription_api", "MISTRAL_API_KEY" if provider == "voxtral" else "OPENAI_API_KEY"),
+            ("chat_api", "OPENAI_API_KEY" if "openai" in str(getattr(settings, "AI_CHAT_API_PROVIDER_ID", "")) else "DEEPSEEK_API_KEY"),
+            ("embedding_api", "OPENAI_API_KEY"),
+        ):
+            configured = bool(str(getattr(settings, secret, "") or "").strip())
+            caps[key].update(configured=configured, usable=False,
+                             status="configured" if configured else "unavailable",
+                             detail="Configured. Test the connection in Settings." if configured else "No key configured.")
+        storage = system["storage"]
+        # 16 kHz mono PCM plus headroom for analysis metadata. Export is separate.
+        storage["estimated_work_bytes"] = int(max(0., float(duration or 0)) * 32000) + 128 * 1024**2
+        storage["required_free_bytes"] = max(storage["required_free_bytes"], storage["estimated_work_bytes"])
+        storage["enough_free_space"] = storage["free_bytes"] >= storage["required_free_bytes"]
+        blockers.extend(system["blockers"])
+        if not storage["enough_free_space"]:
+            blockers.append(_issue("WORK_SPACE_LOW", "Insufficient room for analysis.", "Free disk space before processing."))
+        if not caps["ffmpeg"]["usable"]:
+            blockers.append(_issue("MEDIA_TOOLS_REQUIRED", "Media tools are unavailable.", "Repair FFmpeg in Workspace setup."))
+        local_ready = caps["local_transcription"]["usable"] and caps["local_runtime"]["usable"]
+        if not (("local" in order and local_ready) or ("api" in order and caps["transcription_api"]["configured"])):
+            blockers.append(_issue("TRANSCRIPTION_REQUIRED", "No configured speech route is available.",
+                                   "Check the selected transcription mode and model in Settings."))
     warnings.extend(system["warnings"])
     workflow_state = map_legacy_status(
         video_status=getattr(video, "status", None),
@@ -177,7 +256,7 @@ def build_project_readiness(
         has_edit_plan=bool(getattr(video, "edit_plan", None)),
         has_render_output=bool(getattr(video, "processed_video_path", None)),
     )
-    if blockers and workflow_state not in {WorkflowState.FAILED, WorkflowState.CANCELLED}:
+    if blockers and workflow_state in {WorkflowState.SOURCE_REQUIRED, WorkflowState.VALIDATING, WorkflowState.READY_FOR_ANALYSIS}:
         workflow_state = WorkflowState.SOURCE_REQUIRED if not source_path else WorkflowState.VALIDATING
     if not blockers and source_path and workflow_state == WorkflowState.SOURCE_REQUIRED:
         workflow_state = WorkflowState.READY_FOR_ANALYSIS
@@ -198,8 +277,39 @@ def build_project_readiness(
     if len(duplicate_names) > 1:
         warnings.append(_issue("DUPLICATE_SOURCE", "A source with the same name and size is already in this project.", "Keep one copy or deliberately replace the primary source.", severity="warning"))
 
+    materials = []
+    for asset in assets:
+        details = dict(getattr(asset, "metadata_json", None) or {})
+        if not details.get("structure_inference_ready"):
+            continue
+        status = details.get("text_extraction_status") or "pending"
+        materials.append({"asset_id": str(getattr(asset, "id", "")),
+                          "filename": getattr(asset, "original_filename", None), "text_extraction_status": status})
+    if any(item["text_extraction_status"] == "failed" for item in materials):
+        warnings.append(_issue("MATERIAL_TEXT_UNAVAILABLE", "Text extraction failed for one or more materials.",
+                               "Replace those files to improve automatic section planning.", severity="warning"))
+
+    source_codes = {issue["code"] for issue in blockers if issue["code"].startswith("SOURCE_")}
+    source_advisories = {issue["code"] for issue in warnings if issue["code"] in {
+        "MEDIA_DURATION_UNKNOWN", "MEDIA_LONG_SOURCE", "DUPLICATE_SOURCE",
+    }}
+    project_status = getattr(project, "status", None)
+    if str(getattr(project_status, "value", project_status)) == "importing" and not source_bytes:
+        validation = "importing"
+    elif not source_path:
+        validation = "waiting_for_source"
+    elif source_codes & {"SOURCE_CHANGED", "SOURCE_MISSING"}:
+        validation = "revalidation_required"
+    elif source_codes:
+        validation = "blocked"
+    elif source_advisories:
+        validation = "advisory"
+    else:
+        validation = "verified"
+
     return {
         "schema_version": "phase8.project-readiness.v1",
+        "transcription": route,
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "project_id": str(getattr(project, "id", "")),
         "video_id": str(getattr(video, "id", "")) if video else None,
@@ -208,9 +318,10 @@ def build_project_readiness(
         "ready": not blockers,
         "source": {
             "required": True,
-            "valid": bool(source_path) and not any(item["code"].startswith("SOURCE_") for item in blockers),
+            "valid": bool(source_path) and not source_codes,
+            "validation_state": validation,
             "filename": filename,
-            "path_available": bool(source_path and Path(str(source_path)).is_file()),
+            "path_available": source_bytes is not None,
             "extension": extension or None,
             "file_size_bytes": file_size,
             "supported_extensions": sorted(SUPPORTED_VIDEO_EXTENSIONS),
@@ -221,6 +332,7 @@ def build_project_readiness(
             "fps": getattr(video, "fps", None) or metadata.get("fps"),
             "metadata": metadata,
         },
+        "materials": materials,
         "capabilities": system["capabilities"],
         "storage": system["storage"],
         "required_actions": required_actions,

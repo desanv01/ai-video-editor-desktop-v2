@@ -57,6 +57,11 @@ import type {
   SupervisorStatus,
 } from "../desktopV2";
 
+import { readWorkspacePreferences } from "../workspacePreferences";
+import type {
+  ExportSaveProgress, RenderedExportInfo, SaveExportsResult,
+} from "../../../contracts/rebuild/desktop";
+
 const ELECTRON_RUNTIME = typeof window !== "undefined" && Boolean(window.aiveDesktop);
 let BASE_URL = ELECTRON_RUNTIME ? "aive://app/api/v1" : "http://localhost:8000/api/v1";
 let NATIVE_BRIDGE_ENABLED = false;
@@ -123,7 +128,7 @@ function resourceUrl(path: string): string {
   return NATIVE_BRIDGE_ENABLED ? `bridge://engine-resource${path}` : `${BASE_URL}${path}`;
 }
 
-async function request<T>(path: string, options?: RequestInit, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+export async function request<T>(path: string, options?: RequestInit, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
   const url = `${BASE_URL}${path}`;
   const headers = new Headers(options?.headers);
   if (options?.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
@@ -271,81 +276,10 @@ async function errorFromResponse(prefix: string, res: Response): Promise<Error> 
   });
 }
 
-type BrowserPrimaryUploadCallbacks = {
-  onProgress?: (payload: NativeImportProgress) => void;
-  onSession?: (token: string) => void;
-  signal?: AbortSignal;
-};
-
-type StoredBrowserUploadSession = {
-  token: string;
-  projectId: string;
-  filename: string;
-  fileSize: number;
-  fileLastModified: number;
-};
-
-function browserUploadStorageKey(projectId: string, file: File): string {
-  return `aive:browser-primary-upload:${projectId}:${file.name}:${file.size}:${file.lastModified}`;
-}
-
-function loadBrowserUploadSession(projectId: string, file: File): StoredBrowserUploadSession | null {
-  try {
-    const raw = window.localStorage.getItem(browserUploadStorageKey(projectId, file));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as StoredBrowserUploadSession;
-    if (parsed.projectId !== projectId || parsed.filename !== file.name || parsed.fileSize !== file.size) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function saveBrowserUploadSession(projectId: string, file: File, token: string): void {
-  const payload: StoredBrowserUploadSession = {
-    token,
-    projectId,
-    filename: file.name,
-    fileSize: file.size,
-    fileLastModified: file.lastModified,
-  };
-  window.localStorage.setItem(browserUploadStorageKey(projectId, file), JSON.stringify(payload));
-}
-
-function clearBrowserUploadSession(projectId: string, file: File): void {
-  window.localStorage.removeItem(browserUploadStorageKey(projectId, file));
-}
-
-function toImportProgress(
-  projectId: string,
-  filename: string,
-  status: string,
-  bytesCopied: number,
-  totalBytes: number,
-  bytesPerSecond: number,
-  etaSeconds: number | null,
-  message: string,
-  token: string,
-): NativeImportProgress {
-  return {
-    token,
-    projectId,
-    filename,
-    status,
-    bytesCopied,
-    totalBytes,
-    percent: totalBytes > 0 ? (bytesCopied / totalBytes) * 100 : 0,
-    bytesPerSecond,
-    etaSeconds,
-    message,
-  };
-}
-
-async function initBrowserPrimaryImport(
+export async function initBrowserPrimaryImport(
   projectId: string,
   file: File,
+  fingerprint: string,
 ): Promise<PrimaryImportInitSession> {
   return request(`/projects/${projectId}/imports/browser/primary/init`, {
     method: "POST",
@@ -353,12 +287,17 @@ async function initBrowserPrimaryImport(
       original_filename: file.name,
       file_size_bytes: file.size,
       mime_type: file.type || null,
+      content_fingerprint: fingerprint,
     }),
   });
 }
 
-async function getBrowserPrimaryImportStatus(projectId: string, token: string): Promise<PrimaryImportStatus> {
-  return request(`/projects/${projectId}/imports/browser/primary/${token}`);
+export async function getActiveBrowserPrimaryImport(projectId: string): Promise<PrimaryImportStatus | null> {
+  return request(`/projects/${projectId}/imports/browser/primary/active`, { cache: "no-store" });
+}
+
+export async function getBrowserPrimaryImportStatus(projectId: string, token: string): Promise<PrimaryImportStatus> {
+  return request(`/projects/${projectId}/imports/browser/primary/${token}`, { cache: "no-store" });
 }
 
 async function appendBrowserPrimaryImportChunk(
@@ -384,7 +323,7 @@ async function appendBrowserPrimaryImportChunk(
   return res.json();
 }
 
-async function finalizeBrowserPrimaryImport(
+export async function finalizeBrowserPrimaryImport(
   projectId: string,
   token: string,
   copiedFileSizeBytes: number,
@@ -392,13 +331,14 @@ async function finalizeBrowserPrimaryImport(
   return request(`/projects/${projectId}/imports/browser/primary/${token}/finalize`, {
     method: "POST",
     body: JSON.stringify({ copied_file_size_bytes: copiedFileSizeBytes }),
-  });
+  }, VIDEO_UPLOAD_TIMEOUT_MS);
 }
 
-async function cancelBrowserPrimaryImport(projectId: string, token: string): Promise<void> {
-  await request(`/projects/${projectId}/imports/browser/primary/${token}/cancel`, {
+export async function cancelBrowserPrimaryImport(projectId: string, token: string): Promise<boolean> {
+  const result = await request<{ cancelled: boolean }>(`/projects/${projectId}/imports/browser/primary/${token}/cancel`, {
     method: "POST",
   });
+  return result.cancelled;
 }
 
 export async function isNativeDesktop(): Promise<boolean> {
@@ -446,19 +386,165 @@ function nativeDownloadPath(resource: string): string {
   return parsed.pathname + parsed.search;
 }
 
-export async function downloadEngineResource(resource: string, filename: string): Promise<boolean> {
-  const suggestedName = safeDownloadFilename(filename);
-  if (window.aiveDesktop) {
-    const path = nativeDownloadPath(resource);
-    try {
-      const saved = await window.aiveDesktop.saveResource(path, suggestedName);
-      if (saved === true || saved === false) return saved;
-      throw new Error("Unexpected save result");
-    } catch {
-      throw new ApiClientError("The file could not be saved. Check that the engine is ready and choose a writable folder, then try again.", { code: "DOWNLOAD_SAVE_FAILED" });
-    }
-  }
+const exportErrors: Record<string, string> = {
+  EXPORT_SAVE_BUSY: "Another export save is in progress. Finish or cancel that save first.",
+  EXPORT_URL_REJECTED: "This address is not a supported export.",
+  EXPORT_RESOURCE_UNAVAILABLE: "The local engine could not provide this file. Check that the export is ready and try again.",
+  EXPORT_FORMAT_REJECTED: "The engine returned an unexpected file format. Try generating the export again.",
+  EXPORT_FILENAME_INVALID: "Choose a filename without reserved names or invalid characters.",
+  EXPORT_EXTENSION_CONFLICT: "Use the file extension shown in the save dialog.",
+  EXPORT_INTEGRITY_FAILED: "The transfer did not pass verification. Try saving the file again.",
+  EXPORT_DESTINATION_CHANGED: "The file or destination changed during the operation. Try saving again.",
+  EXPORT_DESTINATION_UNSAFE: "Choose a writable folder outside Aivora’s private data folder.",
+  EXPORT_REPLACEMENT_DECLINED: "The existing file was kept.",
+  EXPORT_OPEN_FAILED: "Windows could not open the file. Use Show in Folder to locate it.",
+  EXPORT_ACTION_REJECTED: "This saved file is no longer available through Aivora.",
+  EXPORT_SAVE_FAILED: "The file could not be saved. Check the destination and available space, then try again.",
+};
 
+export function exportErrorMessage(code: string): string {
+  return exportErrors[code] ?? exportErrors.EXPORT_SAVE_FAILED;
+}
+
+function nativeExportError(error: unknown): ApiClientError {
+  const text = error instanceof Error ? error.message : "";
+  const code = text.includes("ENGINE_NOT_READY") ? "EXPORT_RESOURCE_UNAVAILABLE"
+    : Object.keys(exportErrors).find(key => text.includes(key)) ?? "EXPORT_SAVE_FAILED";
+  return new ApiClientError(exportErrorMessage(code), { code });
+}
+
+interface ExportSaveOptions {
+  projectName?: string;
+  multiple?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (progress: ExportSaveProgress) => void;
+}
+
+async function exportProjectName(path: string, signal?: AbortSignal): Promise<string | undefined> {
+  try {
+    const projectId = /^\/api\/v1\/projects\/([^/]+)/.exec(path)?.[1];
+    if (projectId) return (await request<ProjectDetail>(`/projects/${projectId}`, { signal }, 5000)).title;
+    const videoId = /^\/api\/v1\/(?:videos|storage\/range)\/([^/?]+)/.exec(path)?.[1];
+    if (!videoId) return undefined;
+    const video = await request<Video>(`/videos/${videoId}`, { signal }, 5000);
+    if (video.project_id) {
+      try {
+        return (await request<ProjectDetail>(`/projects/${video.project_id}`, { signal }, 5000)).title;
+      } catch { /* The source name can still identify the recording. */ }
+    }
+    return video.original_filename.replace(/\.[^.]+$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+export async function saveNativeExports(resources: string[], options: ExportSaveOptions = {}): Promise<SaveExportsResult> {
+  const desktop = window.aiveDesktop;
+  if (!desktop) throw new ApiClientError("Native saving requires Aivora Desktop.");
+  const paths = resources.map(nativeDownloadPath);
+  const operationId = crypto.randomUUID();
+  const { signal } = options;
+  const projectName = options.projectName?.trim() || (paths[0] && await exportProjectName(paths[0], signal));
+  if (signal?.aborted) return { cancelled: true, files: [], failures: [] };
+  const stopListening = options.onProgress && desktop.onExportSaveProgress(progress => {
+    if (progress.operationId === operationId) options.onProgress?.(progress);
+  });
+  const cancel = () => { void desktop.cancelExportSave(operationId).catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    const result = await desktop.saveExports({
+      operationId,
+      resources: paths,
+      projectName: projectName?.slice(0, 512),
+      multiple: options.multiple ?? false,
+      defaultFolder: readWorkspacePreferences().export_folder ?? null,
+    });
+    if (!result || typeof result.cancelled !== "boolean" || !Array.isArray(result.files) || !Array.isArray(result.failures) ||
+        (!result.cancelled && result.files.length === 0 && result.failures.length === 0) ||
+        result.files.length + result.failures.length > paths.length ||
+        result.files.some(file => !file || typeof file.id !== "string" || typeof file.path !== "string" ||
+          typeof file.canOpen !== "boolean" || !Number.isSafeInteger(file.bytes) || file.bytes < 0) ||
+        result.failures.some(failure => !failure || !Number.isSafeInteger(failure.index) ||
+          failure.index < 0 || failure.index >= paths.length || typeof failure.code !== "string")) {
+      throw new Error("EXPORT_SAVE_FAILED");
+    }
+    return result;
+  } catch (error) {
+    throw nativeExportError(error);
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    stopListening?.();
+  }
+}
+
+export async function showSavedExport(id: string, action: "open" | "reveal"): Promise<void> {
+  try {
+    await window.aiveDesktop?.showSavedExport(id, action);
+  } catch (error) { throw nativeExportError(error); }
+}
+
+export async function inspectRenderedExport(videoId: string): Promise<RenderedExportInfo> {
+  try {
+    if (window.aiveDesktop) return await window.aiveDesktop.inspectRenderedExport(videoId);
+    const response = await fetchWithTimeout(`${BASE_URL}/videos/${videoId}/download`, { method: "HEAD" }, 15_000);
+    if (!response.ok) throw new Error("EXPORT_RESOURCE_UNAVAILABLE");
+    const mime = response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase();
+    const format = mime === "video/mp4" ? "mp4" : mime === "audio/mp4" ? "m4a"
+      : mime === "audio/mpeg" ? "mp3" : mime === "audio/wav" ? "wav" : null;
+    if (!format) throw new Error("EXPORT_FORMAT_REJECTED");
+    const length = response.headers.get("Content-Length");
+    const bytes = length === null ? null : Number(length);
+    return { format, bytes: Number.isSafeInteger(bytes) ? bytes : null };
+  } catch (error) { throw nativeExportError(error); }
+}
+
+export async function revealRenderedExport(videoId: string): Promise<void> {
+  try {
+    await window.aiveDesktop?.revealRenderedExport(videoId);
+  } catch (error) { throw nativeExportError(error); }
+}
+
+export interface EvidenceBundleStatus {
+  status: "idle" | "preparing" | "adding" | "verifying" | "completed" | "cancelled" | "failed";
+  progress_percent: number | null;
+  processed_bytes: number;
+  total_bytes: number | null;
+  message: string;
+}
+
+export function getEvidenceBundleStatus(resource: string, signal?: AbortSignal): Promise<EvidenceBundleStatus> {
+  const path = nativeDownloadPath(resource);
+  if (!/^\/api\/v1\/videos\/[0-9a-f-]+\/evidence\/bundle$/i.test(path)) {
+    return Promise.reject(new ApiClientError(exportErrorMessage("EXPORT_URL_REJECTED")));
+  }
+  return request<EvidenceBundleStatus>(path.slice("/api/v1".length) + "/status", { signal }, 5000);
+}
+
+const originalTranscriptFilenames: Record<TranscriptExportFormat, string> = {
+  txt: "original_transcript.txt",
+  timestamped_txt: "original_transcript_timestamped.txt",
+  json: "original_transcript.json",
+  csv: "original_transcript_segments.csv",
+};
+
+function browserDownloadName(url: URL, fallback: string): string {
+  if (url.pathname.endsWith("/transcript/export")) {
+    const format = url.searchParams.get("format");
+    if (format === "txt" || format === "timestamped_txt" || format === "json" || format === "csv") return originalTranscriptFilenames[format];
+  }
+  if (/^(?:\/api\/v1)?\/storage\/range\//.test(url.pathname)) return "Aivora test range.mp4";
+  return safeDownloadFilename(fallback);
+}
+
+export async function downloadEngineResource(resource: string, filename: string, options: ExportSaveOptions = {}): Promise<boolean> {
+  if (window.aiveDesktop) {
+    const result = await saveNativeExports([resource], options);
+    if (result.failures[0]) {
+      const { code } = result.failures[0];
+      throw new ApiClientError(exportErrorMessage(code), { code });
+    }
+    return result.files.length > 0;
+  }
   const parsed = new URL(resource, `${BASE_URL}/`);
   let url: string;
   if (parsed.protocol === "bridge:") {
@@ -469,12 +555,12 @@ export async function downloadEngineResource(resource: string, filename: string)
   } else {
     url = parsed.href;
   }
-  const response = await fetchWithTimeout(url, {}, VIDEO_UPLOAD_TIMEOUT_MS);
+  const response = await fetchWithTimeout(url, { signal: options.signal }, VIDEO_UPLOAD_TIMEOUT_MS);
   if (!response.ok) throw await errorFromResponse("Download could not start", response);
   const disposition = response.headers.get("Content-Disposition") ?? "";
   const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
   const plainName = disposition.match(/filename="([^"]+)"/i)?.[1];
-  let downloadName = suggestedName;
+  let downloadName = browserDownloadName(parsed, filename);
   try {
     if (encodedName) downloadName = safeDownloadFilename(decodeURIComponent(encodedName));
     else if (plainName) downloadName = safeDownloadFilename(plainName);
@@ -680,6 +766,7 @@ export async function uploadProjectAsset(
   file: File,
   isPrimary = false,
   metadata?: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<ProjectAssetUploadResponse> {
   const form = new FormData();
   form.append("asset_type", assetType);
@@ -691,156 +778,62 @@ export async function uploadProjectAsset(
 
   const res = await fetchWithTimeout(
     `${BASE_URL}/projects/${projectId}/assets/upload`,
-    { method: "POST", body: form },
+    { method: "POST", body: form, signal },
     VIDEO_UPLOAD_TIMEOUT_MS,
   );
   if (!res.ok) throw await errorFromResponse("Project asset upload failed", res);
   return res.json();
 }
 
-export async function uploadProjectPrimaryVideo(
+export async function fingerprintBrowserPrimaryFile(file: File, signal: AbortSignal): Promise<string> {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error("This browser cannot verify the video file. Open the app in a secure browser context and try again.");
+  }
+  // Hash every byte at a bounded memory cost. The fixed chunk size and domain
+  // define this fingerprint format, independent of client timestamps and names.
+  const domain = new TextEncoder().encode("aivora/browser-primary/v1\n");
+  const hashes = new Uint8Array(domain.length + Math.ceil(file.size / PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES) * 32);
+  hashes.set(domain);
+  for (let offset = 0, digestOffset = domain.length; offset < file.size;
+    offset += PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES, digestOffset += 32) {
+    signal.throwIfAborted();
+    const chunk = await file.slice(offset, offset + PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES).arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", chunk);
+    hashes.set(new Uint8Array(digest), digestOffset);
+  }
+  signal.throwIfAborted();
+  const fingerprint = new Uint8Array(await crypto.subtle.digest("SHA-256", hashes));
+  return Array.from(fingerprint, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function uploadBrowserPrimaryImportChunks(
   projectId: string,
   file: File,
-  callbacks?: BrowserPrimaryUploadCallbacks,
-): Promise<VideoUploadResponse> {
-  const callbacksSafe = callbacks ?? {};
-  let token = loadBrowserUploadSession(projectId, file)?.token ?? null;
-  let status: PrimaryImportStatus | null = null;
-
-  if (token) {
-    try {
-      status = await getBrowserPrimaryImportStatus(projectId, token);
-      if (
-        status.total_bytes !== file.size ||
-        status.filename !== file.name ||
-        ["cancelled", "finalized"].includes(status.status)
-      ) {
-        clearBrowserUploadSession(projectId, file);
-        token = null;
-        status = null;
-      }
-    } catch {
-      clearBrowserUploadSession(projectId, file);
-      token = null;
-      status = null;
-    }
+  session: PrimaryImportStatus,
+  signal: AbortSignal,
+  onProgress: (status: PrimaryImportStatus, bytesPerSecond: number) => void,
+): Promise<PrimaryImportStatus> {
+  const startingOffset = session.bytes_received;
+  if (!Number.isSafeInteger(startingOffset) || startingOffset < 0 || startingOffset > file.size) {
+    throw new Error("The backend reported an invalid upload offset.");
   }
-
-  if (!token) {
-    const session = await initBrowserPrimaryImport(projectId, file);
-    token = session.token;
-    saveBrowserUploadSession(projectId, file, token);
-    callbacksSafe.onSession?.(token);
-    status = {
-      token,
-      project_id: session.project_id,
-      filename: file.name,
-      status: "initialized",
-      bytes_received: 0,
-      total_bytes: file.size,
-      percent: 0,
-      complete: false,
-      updated_at: null,
-      warnings: session.warnings,
-    };
-  } else {
-    callbacksSafe.onSession?.(token);
-  }
-
-  let bytesUploaded = status?.bytes_received ?? 0;
-  let lastTick = performance.now();
-  let lastBytes = bytesUploaded;
-  callbacksSafe.onProgress?.(
-    toImportProgress(
-      projectId,
-      file.name,
-      bytesUploaded >= file.size ? "finalizing" : "copying",
-      bytesUploaded,
-      file.size,
-      0,
-      null,
-      bytesUploaded > 0 ? "Resuming browser upload" : "Uploading video in resumable chunks",
-      token,
-    ),
-  );
-
-  try {
-    while (bytesUploaded < file.size) {
-      const nextChunk = file.slice(bytesUploaded, bytesUploaded + PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES);
-      const chunkResult = await appendBrowserPrimaryImportChunk(
-        projectId,
-        token,
-        bytesUploaded,
-        nextChunk,
-        callbacksSafe.signal,
-      );
-
-      const now = performance.now();
-      const deltaBytes = chunkResult.bytes_received - lastBytes;
-      const elapsedSeconds = Math.max((now - lastTick) / 1000, 0.001);
-      const bytesPerSecond = deltaBytes > 0 ? deltaBytes / elapsedSeconds : 0;
-      const remainingBytes = Math.max(file.size - chunkResult.bytes_received, 0);
-      const etaSeconds = bytesPerSecond > 0 ? remainingBytes / bytesPerSecond : null;
-
-      bytesUploaded = chunkResult.bytes_received;
-      lastTick = now;
-      lastBytes = bytesUploaded;
-
-      callbacksSafe.onProgress?.(
-        toImportProgress(
-          projectId,
-          file.name,
-          chunkResult.complete ? "finalizing" : "copying",
-          bytesUploaded,
-          file.size,
-          bytesPerSecond,
-          etaSeconds,
-          chunkResult.complete ? "Finalizing uploaded video" : "Uploading video in resumable chunks",
-          token,
-        ),
-      );
+  let current = session;
+  const startedAt = performance.now();
+  onProgress(current, 0);
+  while (current.bytes_received < file.size) {
+    signal.throwIfAborted();
+    const offset = current.bytes_received;
+    const chunk = file.slice(offset, offset + PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES);
+    const next = await appendBrowserPrimaryImportChunk(projectId, session.token, offset, chunk, signal);
+    if (next.token !== session.token || next.bytes_received !== offset + chunk.size || next.next_offset !== next.bytes_received) {
+      throw new Error("The backend reported an unexpected upload offset. Reopen the import to check its saved progress.");
     }
-
-    const result = await finalizeBrowserPrimaryImport(projectId, token, file.size);
-    clearBrowserUploadSession(projectId, file);
-    callbacksSafe.onProgress?.(
-      toImportProgress(
-        projectId,
-        file.name,
-        "completed",
-        file.size,
-        file.size,
-        0,
-        0,
-        "Browser upload completed",
-        token,
-      ),
-    );
-    return result;
-  } catch (error) {
-    if (callbacksSafe.signal?.aborted) {
-      clearBrowserUploadSession(projectId, file);
-      try {
-        await cancelBrowserPrimaryImport(projectId, token);
-      } catch {
-        // Ignore cleanup failures after an explicit cancel.
-      }
-      callbacksSafe.onProgress?.(
-        toImportProgress(
-          projectId,
-          file.name,
-          "cancelled",
-          bytesUploaded,
-          file.size,
-          0,
-          null,
-          "Browser upload cancelled",
-          token,
-        ),
-      );
-    }
-    throw error;
+    const elapsed = Math.max((performance.now() - startedAt) / 1000, 0.001);
+    current = next;
+    onProgress(current, (current.bytes_received - startingOffset) / elapsed);
   }
+  signal.throwIfAborted();
+  return current;
 }
 
 export async function deleteProjectAsset(projectId: string, assetId: string): Promise<void> {
@@ -872,8 +865,12 @@ export async function startVideoProcessing(id: string): Promise<{ status: string
   return request(`/videos/${id}/process`, { method: "POST" });
 }
 
-export async function retryVideoProcessing(id: string): Promise<{ status: string; message: string; job?: UnifiedJob | null }> {
-  return request(`/videos/${id}/process/retry`, { method: "POST" });
+export async function cancelVideoProcessing(id: string): Promise<unknown> {
+  return request(`/videos/${id}/process/cancel`, { method: "POST" });
+}
+
+export async function retryVideoProcessing(id: string, restart = false): Promise<{ status: string; message: string; job?: UnifiedJob | null }> {
+  return request(`/videos/${id}/process/retry${restart ? "?mode=restart" : ""}`, { method: "POST" });
 }
 
 export async function listVideos(): Promise<Video[]> {
@@ -949,6 +946,16 @@ export async function analyzeCleanSuggestions(
   return request(`/videos/${videoId}/clean/analyze?profile=${encodeURIComponent(profile)}`);
 }
 
+export async function setCleanTimeCutActive(videoId: string, decisionId: string, active: boolean): Promise<void> {
+  const result = await request<{ status: "active" | "removed"; decision_id: string }>(
+    `/videos/${videoId}/clean/time-cuts/${encodeURIComponent(decisionId)}`,
+    { method: "PUT", body: JSON.stringify({ active }) },
+  );
+  if (result.decision_id !== decisionId || result.status !== (active ? "active" : "removed")) {
+    throw new Error("The silence trim update was not confirmed. Try again.");
+  }
+}
+
 export async function applyCleanSuggestions(
   videoId: string,
   profile: CleanProfileId | string = "moderate",
@@ -992,7 +999,7 @@ export async function bulkUpdateSegments(
 ): Promise<void> {
   await request(`/videos/${videoId}/segments/bulk`, {
     method: "PUT",
-    body: JSON.stringify({ updates }),
+    body: JSON.stringify({ updates, complete_clean: true }),
   });
 }
 
@@ -1043,10 +1050,17 @@ export async function updateSlideCues(videoId: string, slideCues: SlideCue[]): P
   });
 }
 
-export async function updateEditorialBlocks(videoId: string, editorialBlocks: EditorialBlock[]): Promise<EditPlan> {
+export async function updateEditorialBlocks(videoId: string, editorialBlocks: EditorialBlock[], expectedRevision?: number): Promise<EditPlan> {
   return request(`/videos/${videoId}/plan/editorial-blocks`, {
     method: "PUT",
-    body: JSON.stringify({ editorial_blocks: editorialBlocks, source: "teacher_editorial_override" }),
+    body: JSON.stringify({ editorial_blocks: editorialBlocks, expected_layout_revision: expectedRevision, source: "teacher_editorial_override" }),
+  });
+}
+
+export async function layoutReviewHistory(videoId: string, action: "undo" | "redo", expectedRevision?: number): Promise<EditPlan> {
+  return request(`/videos/${videoId}/plan/editorial-blocks/history`, {
+    method: "POST",
+    body: JSON.stringify({action, expected_layout_revision: expectedRevision}),
   });
 }
 
@@ -1054,7 +1068,7 @@ export async function autoGenerateLayoutCues(videoId: string, profile = "balance
   return request(`/videos/${videoId}/plan/layout-cues/auto`, {
     method: "POST",
     body: JSON.stringify({ profile }),
-  });
+  }, 15 * 60_000);
 }
 
 export async function updateAnnotations(videoId: string, annotations: AnnotationActionUpdate[]): Promise<EditPlan> {
@@ -1084,16 +1098,33 @@ export async function updateEndCards(
   });
 }
 
-export async function getExportPresets(): Promise<ExportPresetCatalog> {
-  return request("/export/presets");
+let presetCatalog: Promise<ExportPresetCatalog> | null = null;
+export function getExportPresets(): Promise<ExportPresetCatalog> {
+  return presetCatalog ??= request<ExportPresetCatalog>("/export/presets", {}, 20000).catch(error => {
+    presetCatalog = null;
+    throw error;
+  });
 }
 
-export async function approvePlan(videoId: string, notes?: string, exportPresetId?: string): Promise<ApprovePlanResponse> {
+export type ExportRange = { range_start_seconds: number; range_end_seconds: number };
+export type ExportSpace = { free_bytes: number; temporary_bytes: number; output_bytes: number; reserve_bytes: number; ready: boolean };
+
+export function exportSpace(videoId: string, preset: string, duration?: number) {
+  const query = new URLSearchParams({preset_id: preset});
+  if (duration != null) query.set("duration_seconds", String(duration));
+  return request<ExportSpace>(`/storage/export/${videoId}?${query}`);
+}
+
+export function rangeDownloadUrl(videoId: string) {
+  return resourceUrl(`/storage/range/${videoId}`);
+}
+
+export async function approvePlan(videoId: string, notes?: string, exportPresetId?: string, range?: ExportRange, acknowledgedLayoutBlockIds?: string[], acknowledgedLayoutRevision?: number): Promise<ApprovePlanResponse> {
   const url = `${BASE_URL}/videos/${videoId}/plan/approve`;
   const res = await fetchWithTimeout(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ teacher_notes: notes || null, export_preset_id: exportPresetId || null }),
+    body: JSON.stringify({ teacher_notes: notes || null, acknowledged_layout_block_ids: acknowledgedLayoutBlockIds, acknowledged_layout_revision: acknowledgedLayoutRevision, export_preset_id: exportPresetId || null, ...range }),
   }, APPROVAL_TIMEOUT_MS);
   if (!res.ok) {
     throw await errorFromResponse("Export could not start", res);
@@ -1129,13 +1160,13 @@ export async function getModeComparisonReport(videoId: string): Promise<ModeComp
 //  COURSE MATERIALS
 // ═══════════════════════════════════════════
 
-export async function uploadMaterial(file: File): Promise<{ id: string; chunk_count: number; message: string }> {
+export async function uploadMaterial(file: File, signal?: AbortSignal): Promise<{ id: string; chunk_count: number; message: string }> {
   const form = new FormData();
   form.append("file", file);
 
   const res = await fetchWithTimeout(
     `${BASE_URL}/materials/upload`,
-    { method: "POST", body: form },
+    { method: "POST", body: form, signal },
     MATERIAL_UPLOAD_TIMEOUT_MS,
   );
   if (!res.ok) throw await errorFromResponse("Material upload failed", res);
@@ -1255,22 +1286,16 @@ export async function removeLocalTranscriptionModel(
 //  DOWNLOADS
 // ═══════════════════════════════════════════
 
-export async function getVideoExports(videoId: string): Promise<VideoExports> {
-  return request(`/videos/${videoId}/exports`);
+export async function getVideoExports(videoId: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<VideoExports> {
+  return request(`/videos/${videoId}/exports`, undefined, timeoutMs);
 }
 
 export function getTranscriptExportUrl(videoId: string, format: TranscriptExportFormat = "txt"): string {
   return resourceUrl(`/videos/${videoId}/transcript/export?format=${format}`);
 }
 
-export async function downloadOriginalTranscript(videoId: string, format: TranscriptExportFormat): Promise<boolean> {
-  const suffixes: Record<TranscriptExportFormat, string> = {
-    txt: "original_transcript.txt",
-    timestamped_txt: "original_transcript_timestamped.txt",
-    json: "original_transcript.json",
-    csv: "original_transcript_segments.csv",
-  };
-  return downloadEngineResource(getTranscriptExportUrl(videoId, format), suffixes[format]);
+export async function downloadOriginalTranscript(videoId: string, format: TranscriptExportFormat, projectName?: string): Promise<boolean> {
+  return downloadEngineResource(getTranscriptExportUrl(videoId, format), originalTranscriptFilenames[format], { projectName });
 }
 
 export function getVideoDownloadUrl(videoId: string): string {

@@ -8,6 +8,8 @@ segment-level review model.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from math import isfinite
 import re
 from typing import Any, Iterable, Optional
 
@@ -42,6 +44,9 @@ def build_transcript_timeline(
         "asr_provider": transcript.asr_provider,
         "duration_seconds": duration_seconds,
         "word_count": len(words),
+        "word_count_basis": "editor_timeline",
+        "asr_reported_word_count": getattr(transcript, "word_count", None),
+        "estimated_word_count": sum(bool(word.get("is_estimated")) for word in words),
         "words": words,
         "segments": timeline_segments,
     }
@@ -57,7 +62,7 @@ def normalize_transcript_words(
     words = [
         normalized
         for index, raw_word in enumerate(raw_words or [])
-        if (normalized := _normalize_word(raw_word, index)) is not None
+        if isinstance(raw_word, dict) and (normalized := _normalize_word(raw_word, index)) is not None
     ]
 
     if not words:
@@ -141,15 +146,18 @@ def _attach_review_segment_refs(words: list[dict[str, Any]], segments: list[Any]
     if not words or not segments:
         return
 
-    cursor = 0
+    starts, ends = _interval_index([(segment.start_time, segment.end_time) for segment in segments])
     for word in words:
         midpoint = (word["start_time"] + word["end_time"]) / 2
-        while cursor < len(segments) - 1 and midpoint > segments[cursor].end_time:
-            cursor += 1
-
-        matched = _segment_if_contains(segments[cursor], midpoint)
+        first = bisect_left(ends, midpoint)
+        matched = next((
+            segments[index] for index in range(first, bisect_right(starts, midpoint))
+            if segments[index].end_time >= midpoint
+        ), None)
         if matched is None:
-            matched = _best_overlap_segment(word, segments)
+            first = bisect_right(ends, word["start_time"])
+            last = bisect_left(starts, word["end_time"])
+            matched = _best_overlap_segment(word, segments[first:last])
 
         if matched is not None:
             word["segment_id"] = str(matched.id)
@@ -163,16 +171,31 @@ def _attach_transcript_segment_refs(
     if not words or not transcript_segments:
         return
 
+    intervals = sorted(
+        (start, end, index)
+        for index, segment in enumerate(transcript_segments)
+        if (end := _float_or_none(segment.get("end"))) is not None
+        and (start := _float_or_none(segment.get("start")) or 0.0) <= end
+    )
+    starts, ends = _interval_index([(start, end) for start, end, _ in intervals])
     for word in words:
         if word.get("transcript_segment_index") is not None:
             continue
         midpoint = (word["start_time"] + word["end_time"]) / 2
-        for index, segment in enumerate(transcript_segments):
-            start = _float_or_none(segment.get("start")) or 0.0
-            end = _float_or_none(segment.get("end"))
-            if end is not None and start <= midpoint <= end:
-                word["transcript_segment_index"] = index
-                break
+        first = bisect_left(ends, midpoint)
+        word["transcript_segment_index"] = min((
+            intervals[index][2] for index in range(first, bisect_right(starts, midpoint))
+            if intervals[index][1] >= midpoint
+        ), default=None)
+
+
+def _interval_index(intervals: list[tuple[float, float]]) -> tuple[list[float], list[float]]:
+    starts = []
+    end_prefix_max = []
+    for start, end in intervals:
+        starts.append(start)
+        end_prefix_max.append(max(end, end_prefix_max[-1]) if end_prefix_max else end)
+    return starts, end_prefix_max
 
 
 def _build_review_segment_ranges(
@@ -204,12 +227,6 @@ def _build_review_segment_ranges(
     return timeline_segments
 
 
-def _segment_if_contains(segment: Any, timestamp: float) -> Optional[Any]:
-    if segment.start_time <= timestamp <= segment.end_time:
-        return segment
-    return None
-
-
 def _best_overlap_segment(word: dict[str, Any], segments: list[Any]) -> Optional[Any]:
     best_segment = None
     best_overlap = 0.0
@@ -235,7 +252,8 @@ def _float_or_none(value: Any) -> Optional[float]:
     try:
         if value is None or value == "":
             return None
-        return float(value)
+        number = float(value)
+        return number if isfinite(number) else None
     except (TypeError, ValueError):
         return None
 

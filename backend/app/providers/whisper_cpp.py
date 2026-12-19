@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import threading
 import signal
+import time
 from pathlib import Path
 import uuid
 from dataclasses import dataclass
@@ -31,6 +33,7 @@ from providers.interfaces import (
     TranscriptionRequest,
     TranscriptionResponse,
 )
+from services.progress import report_activity
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,52 @@ class WhisperCppRunResult:
 WhisperCppRunner = Callable[[list[str], str], Awaitable[WhisperCppRunResult]]
 
 WHISPER_CPP_PROVIDER_ID = "whisper-cpp"
+NATIVE_STARTUP_TIMEOUT = 10 * 60
+NATIVE_IDLE_TIMEOUT = 10 * 60
+NATIVE_OVERALL_MIN_TIMEOUT = 60 * 60
+NATIVE_MAX_SECONDS_PER_AUDIO_SECOND = 60
+
+_PROGRESS_LINE = re.compile(rb"^whisper_print_progress_callback:\s*progress\s*=\s*(\d{1,3})\s*%")
+_TRANSCRIPT_CLOCK = re.compile(
+    rb"^\s*\[\d+:\d{2}:\d{2}\.\d{3}\s*-->\s*(\d+):(\d{2}):(\d{2})\.(\d{3})\]"
+)
+
+
+class WhisperCppFailure(RuntimeError):
+    """Contains only app-authored messages safe to show to the user."""
+
+
+class _WhisperProgress:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._processing = False
+        self._percent = 0
+        self._seconds = 0.0
+
+    def drain(self, pipe, *, diagnostic: bool) -> None:
+        # whisper-cli prints progress to stderr and timestamped segments to
+        # stdout. Discard both streams after extracting numeric telemetry.
+        try:
+            for line in iter(lambda: pipe.readline(8192), b""):
+                progress = _PROGRESS_LINE.match(line.strip()) if diagnostic else None
+                clock = _TRANSCRIPT_CLOCK.match(line) if not diagnostic else None
+                with self._lock:
+                    if progress:
+                        self._processing = True
+                        self._percent = max(self._percent, min(100, int(progress[1])))
+                    elif clock:
+                        hours, minutes, seconds, millis = map(int, clock.groups())
+                        self._processing = True
+                        self._seconds = max(self._seconds, hours * 3600 + minutes * 60 + seconds + millis / 1000)
+                    elif diagnostic and line.startswith(b"main: processing "):
+                        self._processing = True
+        except OSError:
+            # Process exit/pipe teardown can interrupt a blocking reader.
+            pass
+
+    def read(self) -> tuple[bool, int, float]:
+        with self._lock:
+            return self._processing, self._percent, self._seconds
 WHISPER_CPP_MODEL_REPO_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
 
 WHISPER_CPP_MODEL_OPTIONS: tuple[WhisperCppModelOption, ...] = (
@@ -424,7 +473,7 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
                 raise RuntimeError("Explicit native model ID must match the current verified store selection")
             validate_captured_binding(self._native_store, self._model_id, self._model_path, self._binary_path)
         self._work_dir = work_dir
-        self._runner = runner or (self._run_native_command if self._native_desktop else self._run_command)
+        self._runner = runner
         self._validate_runtime = validate_runtime
         self._metadata = ProviderMetadata(
             provider_id=WHISPER_CPP_PROVIDER_ID,
@@ -473,21 +522,16 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
             return await self._transcribe_legacy(request)
         issues = self._runtime_issues()
         if issues:
-            raise RuntimeError("whisper.cpp local transcription is not configured: " + "; ".join(issues))
+            raise WhisperCppFailure("Prepare or repair the selected local Whisper model before processing.")
         from desktop_native.model_manager import native_model_lease
         with native_model_lease(self._native_store, self._model_id, self._model_path, self._binary_path):
             owner = asyncio.create_task(self._transcribe_native(request))
-            cancelled = False
-            while True:
+            try:
+                return await asyncio.shield(owner)
+            except asyncio.CancelledError:
+                owner.cancel()
+                # Keep the lease until the runner's owned cleanup finishes.
                 try:
-                    result = await asyncio.shield(owner)
-                    break
-                except asyncio.CancelledError:
-                    cancelled = True
-                    if owner.done():
-                        raise
-                    owner.cancel()
-                    # Keep the lease until the runner's owned cleanup finishes.
                     while not owner.done():
                         try:
                             await asyncio.shield(owner)
@@ -495,10 +539,9 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
                             continue
                     if not owner.cancelled():
                         owner.result()
-                    raise
-            if cancelled:
-                raise asyncio.CancelledError()
-            return result
+                except Exception:
+                    pass
+                raise
 
     async def _transcribe_native(self, request):
         work_dir = self._work_dir or os.path.dirname(request.audio_path) or os.getcwd()
@@ -506,16 +549,23 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
         output_base = os.path.join(work_dir, f"whisper_cpp_{uuid.uuid4().hex}")
         output_json_path = f"{output_base}.json"
         command = [self._resolved_binary_path(), "-m", self._model_path, "-f", request.audio_path,
-                   "-oj", "-of", output_base]
+                   "-pp", "-oj", "-of", output_base]
         if request.language:
             command.extend(["-l", request.language])
         threads = request.metadata.get("threads")
         if isinstance(threads, int) and threads > 0:
             command.extend(["-t", str(threads)])
         try:
-            result = await self._runner(command, output_json_path)
-            raw_payload = self._load_json_payload(output_json_path, result.stdout)
-            transcript = self._parse_payload(raw_payload, request.metadata.get("duration"))
+            duration = request.metadata.get("duration")
+            if self._runner is None:
+                result = await self._run_native_command(command, output_json_path, duration)
+            else:
+                result = await self._runner(command, output_json_path)
+            try:
+                raw_payload = self._load_json_payload(output_json_path, result.stdout)
+                transcript = self._parse_payload(raw_payload, duration)
+            except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
+                raise WhisperCppFailure("Local Whisper returned an unreadable transcript.") from None
             transcript["provider"] = self.metadata.provider_id
             return TranscriptionResponse(transcript=transcript, provider_id=self.metadata.provider_id,
                                          model=self._model_id, raw=raw_payload)
@@ -525,63 +575,110 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
             except OSError:
                 pass
 
-    async def _run_native_command(self, command, output_json_path):
+    async def _run_native_command(self, command, output_json_path, duration=None):
         cancel = threading.Event()
-        owner = asyncio.create_task(asyncio.to_thread(self._run_native_sync, command, output_json_path, cancel))
+        owner = asyncio.create_task(
+            asyncio.to_thread(self._run_native_sync, command, output_json_path, cancel, duration)
+        )
         try:
             return await asyncio.shield(owner)
         except asyncio.CancelledError:
             cancel.set()
-            while not owner.done():
-                try:
-                    await asyncio.shield(owner)
-                except asyncio.CancelledError:
-                    continue
-            if not owner.cancelled():
-                owner.result()
+            try:
+                while not owner.done():
+                    try:
+                        await asyncio.shield(owner)
+                    except asyncio.CancelledError:
+                        continue
+                if not owner.cancelled():
+                    owner.result()
+            except Exception:
+                pass
             raise
 
-    def _run_native_sync(self, command, output_json_path, cancel):
+    def _run_native_sync(self, command, output_json_path, cancel, duration=None):
         from desktop_native.model_store import _WindowsProcessJob
-        options = {"creationflags": subprocess.CREATE_NO_WINDOW | 0x4} if os.name == "nt" else {"start_new_session": True}
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, shell=False, **options)
+        windows = os.name == "nt"
+        options = {"creationflags": subprocess.CREATE_NO_WINDOW | 0x4} if windows else {"start_new_session": True}
+        if cancel.is_set():
+            return WhisperCppRunResult(stdout="", stderr="")
+        try:
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, shell=False, **options)
+        except OSError:
+            raise WhisperCppFailure("Could not start local Whisper. Repair the installed runtime and try again.") from None
+
+        duration = duration if duration and math.isfinite(duration) and duration > 0 else None
+        started = time.monotonic()
+        overall_limit = max(NATIVE_OVERALL_MIN_TIMEOUT, (duration or 0) * NATIVE_MAX_SECONDS_PER_AUDIO_SECOND)
+        last_movement = last_report = started
+        previous = (False, 0, 0.0)
+        telemetry = _WhisperProgress()
+        readers = []
         job = None
         try:
-            if os.name == "nt":
-                job = _WindowsProcessJob(proc)
-                job.resume(proc)
-            while True:
-                if cancel.is_set():
-                    if job is not None:
-                        job.close()
-                    self._native_store._kill(proc)
+            if windows:
                 try:
-                    stdout, stderr = proc.communicate(timeout=.25)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+                    job = _WindowsProcessJob(proc)
+                    job.resume(proc)
+                except RuntimeError:
+                    raise WhisperCppFailure("Could not start a managed local Whisper process.") from None
+            for pipe, diagnostic in ((proc.stdout, False), (proc.stderr, True)):
+                reader = threading.Thread(target=telemetry.drain, args=(pipe,), kwargs={"diagnostic": diagnostic})
+                reader.start()
+                readers.append(reader)
+            report_activity("Loading the local Whisper model", fraction=.1,
+                            provider=self._metadata.provider_id, model=self._model_id,
+                            processed_seconds=0, total_seconds=duration, step="transcribing")
+            while proc.poll() is None and not cancel.wait(.25):
+                now = time.monotonic()
+                observed = telemetry.read()
+                processing, percent, seconds = observed
+                if observed != previous:
+                    previous = observed
+                    last_movement = last_report = now
+                    ratio = min(.999, max(percent / 100, seconds / duration if duration else 0))
+                    report_activity(
+                        "Transcribing audio with local Whisper", fraction=.1 + .87 * ratio,
+                        provider=self._metadata.provider_id, model=self._model_id,
+                        processed_seconds=duration * ratio if duration else seconds or None,
+                        total_seconds=duration, step="transcribing",
+                    )
+                elif now - last_report >= 30:
+                    last_report = now
+                    report_activity(
+                        "Waiting for local Whisper progress" if processing else "Loading the local Whisper model",
+                        provider=self._metadata.provider_id, model=self._model_id,
+                        total_seconds=duration, step="transcribing",
+                    )
+                if not processing and now - started >= NATIVE_STARTUP_TIMEOUT:
+                    raise WhisperCppFailure("Local Whisper did not finish loading the model in time.")
+                if processing and now - last_movement >= NATIVE_IDLE_TIMEOUT:
+                    raise WhisperCppFailure("Local Whisper stopped reporting transcription progress.")
+                if now - started >= overall_limit:
+                    raise WhisperCppFailure("Local Whisper reached the processing time limit for this recording.")
             if cancel.is_set():
-                return WhisperCppRunResult(stdout="", stderr="Cancelled")
-            stdout_text = stdout.decode("utf-8", errors="replace")
-            stderr_text = stderr.decode("utf-8", errors="replace")
+                return WhisperCppRunResult(stdout="", stderr="")
             if proc.returncode != 0:
-                raise RuntimeError(f"whisper.cpp failed with exit code {proc.returncode}: {stderr_text[:500]}")
-            if not os.path.exists(output_json_path) and not stdout_text.strip():
-                raise RuntimeError("whisper.cpp completed but did not produce JSON output")
-            return WhisperCppRunResult(stdout=stdout_text, stderr=stderr_text)
+                raise WhisperCppFailure(f"Local Whisper exited with code {proc.returncode}. Try again or repair the local model.")
+            if not os.path.isfile(output_json_path):
+                raise WhisperCppFailure("Local Whisper finished without creating a transcript.")
+            return WhisperCppRunResult(stdout="", stderr="")
         finally:
             try:
                 if job is not None:
                     job.close()
-                if proc.poll() is None:
-                    self._native_store._kill(proc)
-                elif os.name != "nt":
+                if not windows:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                elif proc.poll() is None and job is None:
+                    proc.kill()
+                proc.wait()
             finally:
+                for reader in readers:
+                    reader.join()
                 proc.stdout.close()
                 proc.stderr.close()
 
@@ -615,15 +712,17 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
         if isinstance(threads, int) and threads > 0:
             command.extend(["-t", str(threads)])
 
-        result = await self._runner(command, output_json_path)
-        raw_payload = self._load_json_payload(output_json_path, result.stdout)
-        transcript = self._parse_payload(raw_payload, request.metadata.get("duration"))
-        transcript["provider"] = self.metadata.provider_id
-
+        runner = self._runner or self._run_command
         try:
-            os.remove(output_json_path)
-        except OSError:
-            pass
+            result = await runner(command, output_json_path)
+            raw_payload = self._load_json_payload(output_json_path, result.stdout)
+            transcript = self._parse_payload(raw_payload, request.metadata.get("duration"))
+            transcript["provider"] = self.metadata.provider_id
+        finally:
+            try:
+                os.remove(output_json_path)
+            except OSError:
+                pass
 
         return TranscriptionResponse(
             transcript=transcript,
@@ -668,16 +767,15 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await proc.communicate()
+        stdout, _ = await proc.communicate()
         stdout_text = stdout.decode("utf-8", errors="replace")
-        stderr_text = stderr.decode("utf-8", errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(
-                f"whisper.cpp failed with exit code {proc.returncode}: {stderr_text[:500]}"
+                f"whisper.cpp failed with exit code {proc.returncode}"
             )
         if not os.path.exists(output_json_path) and not stdout_text.strip():
             raise RuntimeError("whisper.cpp completed but did not produce JSON output")
-        return WhisperCppRunResult(stdout=stdout_text, stderr=stderr_text)
+        return WhisperCppRunResult(stdout=stdout_text, stderr="")
 
     @staticmethod
     def _load_json_payload(output_json_path: str, stdout: str) -> dict[str, Any]:
@@ -696,7 +794,7 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
 
     def _parse_payload(self, payload: dict[str, Any], fallback_duration: Optional[float]) -> dict[str, Any]:
         raw_segments = payload.get("transcription") or payload.get("segments") or []
-        segments = [self._parse_segment(segment) for segment in raw_segments]
+        segments = [self._parse_segment(segment, native=self._native_desktop) for segment in raw_segments]
         segments = [segment for segment in segments if segment["text"]]
 
         if not segments and payload.get("text"):
@@ -714,7 +812,7 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
             or payload.get("language")
             or "unknown"
         )
-        duration = max((segment["end"] for segment in segments), default=float(fallback_duration or 0.0))
+        duration = float(fallback_duration or 0) or max((segment["end"] for segment in segments), default=0)
 
         return {
             "text": text,
@@ -726,12 +824,12 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
         }
 
     @staticmethod
-    def _parse_segment(segment: dict[str, Any]) -> dict[str, Any]:
+    def _parse_segment(segment: dict[str, Any], *, native: bool = False) -> dict[str, Any]:
         text = str(segment.get("text") or "").strip()
         offsets = segment.get("offsets") or {}
         timestamps = segment.get("timestamps") or {}
-        start = _offset_to_seconds(offsets.get("from"))
-        end = _offset_to_seconds(offsets.get("to"))
+        start = _offset_to_seconds(offsets.get("from"), milliseconds=native)
+        end = _offset_to_seconds(offsets.get("to"), milliseconds=native)
 
         if start is None:
             start = _timestamp_to_seconds(timestamps.get("from"))
@@ -742,7 +840,7 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
             "text": text,
             "start": float(start or 0.0),
             "end": float(end if end is not None else start or 0.0),
-            "speaker": None,
+            "speaker": segment.get("speaker"),
         }
 
     @staticmethod
@@ -762,19 +860,19 @@ class WhisperCppTranscriptionProvider(TranscriptionProvider):
                     "word": token,
                     "start": token_start,
                     "end": token_start + step,
-                    "speaker": None,
+                    "speaker": segment.get("speaker"),
                 })
         return words
 
 
-def _offset_to_seconds(value: Any) -> Optional[float]:
+def _offset_to_seconds(value: Any, *, milliseconds: bool = False) -> Optional[float]:
     if value is None:
         return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return number / 1000.0 if number > 100 else number
+    return number / 1000.0 if milliseconds or number > 100 else number
 
 
 def _timestamp_to_seconds(value: Any) -> Optional[float]:

@@ -9,6 +9,9 @@ repo=Path(args.repo).resolve();out=Path(args.output).resolve();out.mkdir(parents
 sys.path.insert(0,str(repo/'backend/app'))
 from desktop_native import model_store as module
 from desktop_native import model_catalog as catalog
+manifest=json.loads((repo/'contracts/rebuild/components.json').read_text(encoding='utf-8'))
+release_pack=next(row for row in manifest['components'] if row['id']=='whisper-small')
+assert (module.PACK_VERSION,module.PACK_SHA256)==(release_pack['version'],release_pack['sha256']), 'Native model store must accept the exact packaged Whisper small component'
 records=[];payload=b'0123456789abcdefghijklmn'
 class Response:
  def __init__(self,data=payload,status=200,offset=0,headers=None,url='https://fixture.example/model',gate=None):

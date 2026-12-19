@@ -2,6 +2,9 @@
 Project-first API routes for source assets and teaching materials.
 """
 
+import asyncio
+from dataclasses import replace
+from functools import wraps
 import logging
 import json
 import os
@@ -10,13 +13,14 @@ import shutil
 import uuid
 from typing import Any, Literal
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from api.file_response import DisconnectAwareFileResponse
 from config import settings
 from db.database import get_db
 from db.models import (
@@ -58,16 +62,21 @@ from models.schemas import (
 from services.native_semantic_compositor import prewarm_render_proxy
 from services.native_imports import (
     NativeImportError,
+    NativeImportSession,
     append_native_import_chunk,
     cancel_native_import_session,
     create_native_import_session,
     get_native_import_received_bytes,
+    list_active_native_import_sessions,
     list_native_import_orphans,
     load_native_import_session,
     mark_native_import_status,
-    quarantine_native_import,
+    native_import_disk_space,
+    prepare_native_import_destination,
+    promote_native_import_file,
     record_native_import_progress,
     restart_native_import_session,
+    resolve_import_destination,
     resolve_staged_path,
 )
 from services.ffmpeg import ffmpeg_service
@@ -87,6 +96,19 @@ from services.render_jobs import get_active_render_job
 router = APIRouter(prefix="/projects")
 logger = logging.getLogger(__name__)
 UPLOAD_COPY_BUFFER_BYTES = 8 * 1024 * 1024
+_primary_import_locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
+
+
+def _serialize_project_imports(handler):
+    """Serialize the single desktop engine's writes and deletes per project."""
+
+    @wraps(handler)
+    async def locked(project_id: UUID, *args, **kwargs):
+        lock = _primary_import_locks.setdefault(project_id, asyncio.Lock())
+        async with lock:
+            return await handler(project_id, *args, **kwargs)
+
+    return locked
 
 AssetUploadType = Literal[
     "video",
@@ -334,7 +356,7 @@ def _import_session_warnings(session) -> list[str]:
 
 def _import_session_status_response(session, *, project_id: UUID) -> PrimaryImportStatusResponse:
     bytes_received = get_native_import_received_bytes(settings, session)
-    if bytes_received == 0 and session.status in {"finalizing", "finalized"}:
+    if session.phase == "completed":
         bytes_received = session.file_size_bytes
     total_bytes = session.file_size_bytes
     percent = round((bytes_received / total_bytes) * 100, 3) if total_bytes else 0.0
@@ -353,6 +375,7 @@ def _import_session_status_response(session, *, project_id: UUID) -> PrimaryImpo
         error=session.error,
         events=session.events,
         warnings=_import_session_warnings(session),
+        content_fingerprint=session.content_fingerprint,
     )
 
 
@@ -360,36 +383,149 @@ def _native_import_http_error(error: NativeImportError) -> HTTPException:
     return HTTPException(status_code=error.status_code, detail=error.as_dict())
 
 
+def _load_project_import(project_id: UUID, token: str, transport: str) -> NativeImportSession:
+    try:
+        session = load_native_import_session(settings, token)
+    except NativeImportError as exc:
+        raise _native_import_http_error(exc) from exc
+    if session.project_id != str(project_id):
+        raise HTTPException(409, "Import session does not belong to this project")
+    # Older manifests predate the transport field and remain addressable by token.
+    if session.transport not in {None, transport}:
+        raise HTTPException(404, "Import session does not belong to this upload endpoint")
+    return session
+
+
+async def _committed_import_video(db: AsyncSession, session: NativeImportSession) -> Video | None:
+    if session.destination_video_id:
+        video = await db.get(Video, UUID(session.destination_video_id))
+        if video and str(video.project_id) == session.project_id:
+            return video
+    elif session.phase in {"completed", "interrupted", "finalizing", "staged"}:
+        # Older manifests used random row IDs and recorded their token on the asset.
+        return await db.scalar(
+            select(Video)
+            .join(ProjectAsset, ProjectAsset.id == Video.project_asset_id)
+            .where(
+                Video.project_id == UUID(session.project_id),
+                ProjectAsset.metadata_json["native_import_token"].as_string() == session.token,
+            )
+        )
+    return None
+
+
+def _mark_committed_import(session: NativeImportSession) -> NativeImportSession:
+    if session.phase == "completed":
+        return session
+    try:
+        return mark_native_import_status(settings, session, "finalized")
+    except OSError:
+        # The committed row is authoritative. A later request can repair the manifest.
+        logger.exception("Could not update the completed import manifest for %s", session.token)
+        return replace(session, phase="completed", status="finalized", restartable=False, error=None, last_error=None)
+
+
+async def _active_project_import(project_id: UUID, db: AsyncSession) -> NativeImportSession | None:
+    for session in list_active_native_import_sessions(settings, str(project_id)):
+        if await _committed_import_video(db, session):
+            _mark_committed_import(session)
+            continue
+        return session
+    return None
+
+
+async def _require_no_active_project_import(project_id: UUID, db: AsyncSession) -> None:
+    if await _active_project_import(project_id, db):
+        raise _native_import_http_error(NativeImportError(
+            "PRIMARY_IMPORT_ACTIVE",
+            "A primary video upload is active. Finish or discard it first.",
+        ))
+
+
+async def _require_active_project_import(
+    session: NativeImportSession, db: AsyncSession, *, allow_quarantined_restart: bool = False,
+) -> None:
+    active = await _active_project_import(UUID(session.project_id), db)
+    if active and session.token != active.token:
+        raise _native_import_http_error(NativeImportError(
+            "PRIMARY_IMPORT_ACTIVE",
+            "Another primary video upload is active. Finish or discard it first.",
+        ))
+    if not active and not (allow_quarantined_restart and session.phase == "quarantined"):
+        raise _native_import_http_error(NativeImportError(
+            "NATIVE_IMPORT_NOT_WRITABLE",
+            "This primary video upload is no longer active.",
+        ))
+
+
+def _primary_import_result(session: NativeImportSession, video: Video, message: str) -> VideoUploadResponse:
+    return VideoUploadResponse(
+        id=video.id,
+        project_id=video.project_id,
+        project_asset_id=video.project_asset_id,
+        filename=session.original_filename,
+        status=VideoStatus.UPLOADED,
+        duration_seconds=video.duration_seconds,
+        resolution=video.resolution,
+        file_size_mb=round(session.file_size_bytes / 1024 / 1024, 1),
+        message=message,
+    )
+
+
 async def _finalize_project_primary_import_session(
     *,
     project: Project,
-    session,
+    session: NativeImportSession,
     request: NativeImportFinalizeRequest,
     upload_type: str,
     success_message: str,
     background_tasks: BackgroundTasks,
     db: AsyncSession,
 ) -> VideoUploadResponse:
+    if session.file_size_bytes != request.copied_file_size_bytes:
+        raise HTTPException(409, "Finalize request size does not match the declared import size.")
+    committed_video = await _committed_import_video(db, session)
+    if committed_video:
+        _mark_committed_import(session)
+        return _primary_import_result(session, committed_video, success_message)
+    if session.phase in {"completed", "cancelled", "cancelling", "quarantined"}:
+        raise HTTPException(409, f"This import is already {session.phase}.")
+    await _require_active_project_import(session, db)
+
     part_path = resolve_staged_path(settings, session, part=True)
     staged_path = resolve_staged_path(settings, session, part=False)
-    if part_path.exists():
-        raise HTTPException(409, "Import copy is still in progress because the partial file remains present")
-    if not staged_path.exists():
-        raise HTTPException(409, "Staged import file is missing. Retry the import.")
-
-    actual_size = os.path.getsize(staged_path)
-    if actual_size != session.file_size_bytes or actual_size != request.copied_file_size_bytes:
+    destination = resolve_import_destination(settings, session)
+    if destination and destination.exists():
+        source = destination
+    elif staged_path.exists():
+        source = staged_path
+    elif part_path.exists() and upload_type == "browser_chunked_primary_import":
+        # The last chunk may have reached disk before the staged rename or journal update.
+        source = part_path
+    else:
+        raise HTTPException(409, "The staged file is missing or its copy is incomplete.")
+    actual_size = source.stat().st_size
+    if actual_size != session.file_size_bytes:
         raise HTTPException(
             409,
             f"Staged file size mismatch. Expected {session.file_size_bytes} bytes but found {actual_size} bytes.",
         )
 
-    session = mark_native_import_status(settings, session, "finalizing")
-
+    ext = _extension(session.original_filename)
+    asset_id = UUID(session.destination_asset_id) if session.destination_asset_id else uuid.uuid4()
+    video_id = UUID(session.destination_video_id) if session.destination_video_id else uuid.uuid4()
+    filename, file_path = _asset_storage_path(project.id, asset_id, ext)
+    destination = Path(file_path).resolve()
     try:
-        media_metadata = await _media_metadata(str(staged_path), "video")
-    except Exception:
-        media_metadata = {}
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        session = prepare_native_import_destination(
+            settings, session, asset_id=str(asset_id), video_id=str(video_id), file_path=destination,
+        )
+        if source != destination:
+            promote_native_import_file(source, destination)
+    except OSError as exc:
+        raise HTTPException(500, "Could not promote the staged upload. Retry finalization.") from exc
+    media_metadata = await _media_metadata(file_path, "video")
 
     existing_primary_result = await db.execute(
         select(ProjectAsset).where(
@@ -399,18 +535,6 @@ async def _finalize_project_primary_import_session(
     )
     for existing_asset in existing_primary_result.scalars():
         existing_asset.is_primary = False
-
-    asset_id = uuid.uuid4()
-    video_id = uuid.uuid4()
-    ext = _extension(session.original_filename)
-    filename, file_path = _asset_storage_path(project.id, asset_id, ext)
-    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-
-    try:
-        os.replace(staged_path, file_path)
-    except OSError as exc:
-        mark_native_import_status(settings, session, "copy_failed")
-        raise HTTPException(500, f"Could not move the staged import into project storage: {exc}") from exc
 
     asset = ProjectAsset(
         id=asset_id,
@@ -473,29 +597,17 @@ async def _finalize_project_primary_import_session(
         await db.commit()
     except Exception as exc:
         await db.rollback()
-        quarantined_path = quarantine_native_import(settings, session, Path(file_path), "database_finalize_failure")
-        raise HTTPException(
-            500,
-            "Import finalization failed after file staging. "
-            f"The staged copy was quarantined at {quarantined_path.name}. Error: {exc}",
-        ) from exc
+        logger.exception("Database commit failed for primary import %s", session.token)
+        raise HTTPException(500, "Could not commit the staged upload. Retry finalization.") from exc
 
-    mark_native_import_status(settings, session, "finalized")
-    background_tasks.add_task(_prewarm_primary_video_proxy, file_path)
+    _mark_committed_import(session)
+    if not settings.is_native_desktop:
+        background_tasks.add_task(_prewarm_primary_video_proxy, file_path)
 
-    return VideoUploadResponse(
-        id=video_id,
-        project_id=project.id,
-        project_asset_id=asset.id,
-        filename=session.original_filename,
-        status=VideoStatus.UPLOADED,
-        duration_seconds=media_metadata.get("duration"),
-        resolution=video.resolution,
-        file_size_mb=round(actual_size / 1024 / 1024, 1),
-        message=success_message,
-    )
+    return _primary_import_result(session, video, success_message)
 
 
+@_serialize_project_imports
 async def _upload_project_asset(
     project_id: UUID,
     asset_type: AssetUploadType,
@@ -508,6 +620,8 @@ async def _upload_project_asset(
     if not project:
         raise HTTPException(404, "Project not found")
 
+    if is_primary:
+        await _require_no_active_project_import(project_id, db)
     ext = _validate_asset_upload(file, asset_type)
     asset_id = uuid.uuid4()
     filename, file_path = _asset_storage_path(project_id, asset_id, ext)
@@ -619,7 +733,7 @@ async def _upload_project_asset(
 
     if project.status == ProjectStatus.DRAFT:
         project.status = ProjectStatus.READY
-    if asset_type != "video" or not is_primary:
+    if sync_role != ProjectAssetSyncRole.STRUCTURE_REFERENCE and (asset_type != "video" or not is_primary):
         project.source_mode = ProjectSourceMode.MULTI_SOURCE
 
     await db.commit()
@@ -692,7 +806,7 @@ async def list_projects(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/{project_id}/readiness", response_model=ProjectReadinessResponse, tags=["Workflow"])
-async def get_project_readiness(project_id: UUID, db: AsyncSession = Depends(get_db)):
+async def get_project_readiness(project_id: UUID, request: Request, db: AsyncSession = Depends(get_db)):
     """Run a non-destructive preflight for a project in either runtime mode."""
     result = await db.execute(
         select(Project)
@@ -711,6 +825,7 @@ async def get_project_readiness(project_id: UUID, db: AsyncSession = Depends(get
         project,
         video=video,
         assets=list(project.assets or []),
+        native_runtime=getattr(request.app.state, "native_runtime", None),
         settings=settings,
     )
 
@@ -759,6 +874,7 @@ async def update_project(
 
 
 @router.delete("/{project_id}", tags=["Projects"])
+@_serialize_project_imports
 async def delete_project(project_id: UUID, db: AsyncSession = Depends(get_db)):
     """Delete a project and its project-owned assets, videos, and generated artifacts."""
     result = await db.execute(
@@ -769,6 +885,7 @@ async def delete_project(project_id: UUID, db: AsyncSession = Depends(get_db)):
     project = result.scalar_one_or_none()
     if not project:
         raise HTTPException(404, "Project not found")
+    await _require_no_active_project_import(project_id, db)
 
     removed_files: set[str] = set()
     videos = list(project.videos or [])
@@ -793,17 +910,19 @@ async def delete_project(project_id: UUID, db: AsyncSession = Depends(get_db)):
         )
 
     for video in videos:
+        await db.delete(video)
+    await db.delete(project)
+    await db.commit()
+
+    for video in videos:
         _remove_file_if_present(video.file_path, removed_files)
         _remove_file_if_present(video.audio_path, removed_files)
         _remove_file_if_present(video.processed_video_path, removed_files)
         _remove_video_artifacts(video.id, removed_files)
-        await db.delete(video)
 
     for asset in assets:
         _remove_file_if_present(asset.file_path, removed_files)
 
-    await db.delete(project)
-    await db.commit()
     return {
         "status": "deleted",
         "project_id": str(project_id),
@@ -948,6 +1067,7 @@ async def upload_project_asset(
 
 
 @router.post("/{project_id}/videos/upload", response_model=VideoUploadResponse, tags=["Project Videos"])
+@_serialize_project_imports
 async def upload_project_primary_video(
     project_id: UUID,
     background_tasks: BackgroundTasks,
@@ -958,6 +1078,7 @@ async def upload_project_primary_video(
     project = await db.get(Project, project_id)
     if not project:
         raise HTTPException(404, "Project not found")
+    await _require_no_active_project_import(project_id, db)
 
     ext = _validate_asset_upload(file, "video")
     asset_id = uuid.uuid4()
@@ -1045,7 +1166,8 @@ async def upload_project_primary_video(
     # Normalize large 4K/MOV sources while the user adds notes and reviews the
     # project. Export then reuses this proxy instead of paying for a second
     # full-length transcode at render time.
-    background_tasks.add_task(_prewarm_primary_video_proxy, file_path)
+    if not settings.is_native_desktop:
+        background_tasks.add_task(_prewarm_primary_video_proxy, file_path)
 
     return VideoUploadResponse(
         id=video_id,
@@ -1066,6 +1188,7 @@ async def upload_project_primary_video(
     status_code=202,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def init_native_project_primary_import(
     project_id: UUID,
     request: NativeImportInitRequest,
@@ -1075,6 +1198,7 @@ async def init_native_project_primary_import(
     project = await db.get(Project, project_id)
     if not project:
         raise HTTPException(404, "Project not found")
+    await _require_no_active_project_import(project_id, db)
 
     ext = _extension(request.original_filename)
     if ext not in VIDEO_EXTENSIONS:
@@ -1091,6 +1215,7 @@ async def init_native_project_primary_import(
             original_filename=request.original_filename,
             file_size_bytes=request.file_size_bytes,
             mime_type=request.mime_type,
+            transport="native",
         )
     except NativeImportError as exc:
         raise _native_import_http_error(exc) from exc
@@ -1130,6 +1255,7 @@ async def init_native_project_primary_import(
     response_model=NativeImportInitResponse,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def init_browser_project_primary_import(
     project_id: UUID,
     request: NativeImportInitRequest,
@@ -1148,14 +1274,33 @@ async def init_browser_project_primary_import(
             f"Unsupported primary video type: {ext or 'missing extension'}. Allowed: {allowed}",
         )
 
+    fingerprint = request.content_fingerprint.lower() if request.content_fingerprint else None
     try:
-        session, free_bytes, required_bytes = create_native_import_session(
-            settings=settings,
-            project_id=str(project_id),
-            original_filename=request.original_filename,
-            file_size_bytes=request.file_size_bytes,
-            mime_type=request.mime_type,
-        )
+        session = await _active_project_import(project_id, db)
+        if session is None:
+            session, free_bytes, required_bytes = create_native_import_session(
+                settings=settings,
+                project_id=str(project_id),
+                original_filename=request.original_filename,
+                file_size_bytes=request.file_size_bytes,
+                mime_type=request.mime_type,
+                transport="browser",
+                content_fingerprint=fingerprint,
+            )
+        elif (
+            session.transport in {None, "browser"}
+            and session.phase != "cancelling"
+            and fingerprint is not None
+            and session.content_fingerprint == fingerprint
+            and session.original_filename == request.original_filename
+            and session.file_size_bytes == request.file_size_bytes
+        ):
+            free_bytes, required_bytes = native_import_disk_space(settings, session.file_size_bytes)
+        else:
+            raise NativeImportError(
+                "PRIMARY_IMPORT_ACTIVE",
+                "A primary video upload is active. Finish or discard it first.",
+            )
     except NativeImportError as exc:
         raise _native_import_http_error(exc) from exc
     except ValueError as exc:
@@ -1194,6 +1339,7 @@ async def init_browser_project_primary_import(
     response_model=VideoUploadResponse,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def finalize_native_project_primary_import(
     project_id: UUID,
     token: str,
@@ -1206,13 +1352,7 @@ async def finalize_native_project_primary_import(
     if not project:
         raise HTTPException(404, "Project not found")
 
-    try:
-        session = load_native_import_session(settings, token)
-    except NativeImportError as exc:
-        raise _native_import_http_error(exc) from exc
-
-    if session.project_id != str(project_id):
-        raise HTTPException(409, "Import session does not belong to this project")
+    session = _load_project_import(project_id, token, "native")
 
     return await _finalize_project_primary_import_session(
         project=project,
@@ -1230,6 +1370,7 @@ async def finalize_native_project_primary_import(
     response_model=PrimaryImportStatusResponse,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def get_native_project_primary_import_status(
     project_id: UUID,
     token: str,
@@ -1238,12 +1379,9 @@ async def get_native_project_primary_import_status(
     """Poll persisted native import phase, byte progress, events and typed failure."""
     if not await db.get(Project, project_id):
         raise HTTPException(404, "Project not found")
-    try:
-        session = load_native_import_session(settings, token)
-    except NativeImportError as exc:
-        raise _native_import_http_error(exc) from exc
-    if session.project_id != str(project_id):
-        raise HTTPException(409, "Import session does not belong to this project")
+    session = _load_project_import(project_id, token, "native")
+    if await _committed_import_video(db, session):
+        session = _mark_committed_import(session)
     return _import_session_status_response(session, project_id=project_id)
 
 
@@ -1252,6 +1390,7 @@ async def get_native_project_primary_import_status(
     response_model=PrimaryImportStatusResponse,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def record_native_project_primary_import_progress(
     project_id: UUID,
     token: str,
@@ -1261,10 +1400,9 @@ async def record_native_project_primary_import_progress(
     """Record shell-owned copy boundaries; received bytes are read from storage."""
     if not await db.get(Project, project_id):
         raise HTTPException(404, "Project not found")
+    session = _load_project_import(project_id, token, "native")
+    await _require_active_project_import(session, db)
     try:
-        session = load_native_import_session(settings, token)
-        if session.project_id != str(project_id):
-            raise HTTPException(409, "Import session does not belong to this project")
         session = record_native_import_progress(settings, session, phase=request.phase)
     except NativeImportError as exc:
         raise _native_import_http_error(exc) from exc
@@ -1277,6 +1415,7 @@ async def record_native_project_primary_import_progress(
     status_code=202,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def restart_native_project_primary_import(
     project_id: UUID,
     token: str,
@@ -1285,10 +1424,9 @@ async def restart_native_project_primary_import(
     """Accept restart of an interrupted/failed operation against durable staging."""
     if not await db.get(Project, project_id):
         raise HTTPException(404, "Project not found")
+    session = _load_project_import(project_id, token, "native")
+    await _require_active_project_import(session, db, allow_quarantined_restart=True)
     try:
-        session = load_native_import_session(settings, token)
-        if session.project_id != str(project_id):
-            raise HTTPException(409, "Import session does not belong to this project")
         session = restart_native_import_session(settings, token)
     except NativeImportError as exc:
         raise _native_import_http_error(exc) from exc
@@ -1300,6 +1438,7 @@ async def restart_native_project_primary_import(
     response_model=NativeImportCancelResponse,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def cancel_native_project_primary_import(
     project_id: UUID,
     token: str,
@@ -1309,24 +1448,27 @@ async def cancel_native_project_primary_import(
     if not await db.get(Project, project_id):
         raise HTTPException(404, "Project not found")
 
-    try:
-        session = load_native_import_session(settings, token)
-    except NativeImportError as exc:
-        raise _native_import_http_error(exc) from exc
+    session = _load_project_import(project_id, token, "native")
+    return await _discard_primary_import(project_id, session, db)
 
-    if session.project_id != str(project_id):
-        raise HTTPException(409, "Import session does not belong to this project")
-    try:
-        session, removed_files = cancel_native_import_session(settings, token)
-    except NativeImportError as exc:
-        raise _native_import_http_error(exc) from exc
 
-    return NativeImportCancelResponse(
-        token=token,
-        project_id=project_id,
-        cancelled=True,
-        removed_files=removed_files,
-    )
+@router.get(
+    "/{project_id}/imports/browser/primary/active",
+    response_model=PrimaryImportStatusResponse | None,
+    tags=["Project Videos"],
+)
+@_serialize_project_imports
+async def get_active_browser_project_primary_import(
+    project_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """Find the active browser upload after a renderer or engine restart."""
+    if not await db.get(Project, project_id):
+        raise HTTPException(404, "Project not found")
+    session = await _active_project_import(project_id, db)
+    if session and session.transport in {None, "browser"}:
+        return _import_session_status_response(session, project_id=project_id)
+    return None
 
 
 @router.get(
@@ -1334,6 +1476,7 @@ async def cancel_native_project_primary_import(
     response_model=PrimaryImportStatusResponse,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def get_browser_project_primary_import_status(
     project_id: UUID,
     token: str,
@@ -1343,14 +1486,9 @@ async def get_browser_project_primary_import_status(
     if not await db.get(Project, project_id):
         raise HTTPException(404, "Project not found")
 
-    try:
-        session = load_native_import_session(settings, token)
-    except NativeImportError as exc:
-        raise _native_import_http_error(exc) from exc
-
-    if session.project_id != str(project_id):
-        raise HTTPException(409, "Import session does not belong to this project")
-
+    session = _load_project_import(project_id, token, "browser")
+    if await _committed_import_video(db, session):
+        session = _mark_committed_import(session)
     return _import_session_status_response(session, project_id=project_id)
 
 
@@ -1359,6 +1497,7 @@ async def get_browser_project_primary_import_status(
     response_model=PrimaryImportChunkResponse,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def append_browser_project_primary_import_chunk(
     project_id: UUID,
     token: str,
@@ -1370,24 +1509,18 @@ async def append_browser_project_primary_import_chunk(
     if not await db.get(Project, project_id):
         raise HTTPException(404, "Project not found")
 
-    try:
-        session = load_native_import_session(settings, token)
-    except NativeImportError as exc:
-        raise _native_import_http_error(exc) from exc
-
-    if session.project_id != str(project_id):
-        raise HTTPException(409, "Import session does not belong to this project")
-
+    session = _load_project_import(project_id, token, "browser")
+    await _require_active_project_import(session, db)
     chunk = await request.body()
     try:
-        session, bytes_received, complete = append_native_import_chunk(
+        session, bytes_received, _ = append_native_import_chunk(
             settings,
             session,
             offset=offset,
             chunk=chunk,
         )
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    except NativeImportError as exc:
+        raise _native_import_http_error(exc) from exc
     except OSError as exc:
         raise HTTPException(500, f"Could not persist upload chunk: {exc}") from exc
 
@@ -1402,6 +1535,7 @@ async def append_browser_project_primary_import_chunk(
     response_model=VideoUploadResponse,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def finalize_browser_project_primary_import(
     project_id: UUID,
     token: str,
@@ -1414,13 +1548,7 @@ async def finalize_browser_project_primary_import(
     if not project:
         raise HTTPException(404, "Project not found")
 
-    try:
-        session = load_native_import_session(settings, token)
-    except NativeImportError as exc:
-        raise _native_import_http_error(exc) from exc
-
-    if session.project_id != str(project_id):
-        raise HTTPException(409, "Import session does not belong to this project")
+    session = _load_project_import(project_id, token, "browser")
 
     return await _finalize_project_primary_import_session(
         project=project,
@@ -1438,6 +1566,7 @@ async def finalize_browser_project_primary_import(
     response_model=NativeImportCancelResponse,
     tags=["Project Videos"],
 )
+@_serialize_project_imports
 async def cancel_browser_project_primary_import(
     project_id: UUID,
     token: str,
@@ -1447,20 +1576,26 @@ async def cancel_browser_project_primary_import(
     if not await db.get(Project, project_id):
         raise HTTPException(404, "Project not found")
 
-    try:
-        session = load_native_import_session(settings, token)
-    except NativeImportError as exc:
-        raise _native_import_http_error(exc) from exc
+    session = _load_project_import(project_id, token, "browser")
+    return await _discard_primary_import(project_id, session, db)
 
-    if session.project_id != str(project_id):
-        raise HTTPException(409, "Import session does not belong to this project")
+
+async def _discard_primary_import(
+    project_id: UUID, session: NativeImportSession, db: AsyncSession,
+) -> NativeImportCancelResponse:
+    if await _committed_import_video(db, session):
+        _mark_committed_import(session)
+        raise _native_import_http_error(NativeImportError(
+            "NATIVE_IMPORT_ALREADY_COMPLETE",
+            "A completed import cannot be cancelled.",
+        ))
     try:
-        session, removed_files = cancel_native_import_session(settings, token)
+        _, removed_files = cancel_native_import_session(settings, session.token)
     except NativeImportError as exc:
         raise _native_import_http_error(exc) from exc
 
     return NativeImportCancelResponse(
-        token=token,
+        token=session.token,
         project_id=project_id,
         cancelled=True,
         removed_files=removed_files,
@@ -1489,6 +1624,10 @@ async def list_native_project_import_orphans(
 
 
 async def _prewarm_primary_video_proxy(file_path: str) -> None:
+    # Native export creates or reuses its own proxy on demand. Eager conversion
+    # competes with the selected CPU model and can exceed the input file size.
+    if settings.is_native_desktop:
+        return
     try:
         await prewarm_render_proxy(file_path)
         logger.info("Editing proxy ready for %s", file_path)
@@ -1681,6 +1820,7 @@ async def update_project_asset_metadata(
 
     metadata_json = dict(asset.metadata_json or {})
     user_metadata = dict(metadata_json.get("user_metadata") or {})
+    user_metadata["slide_page_mode"] = request.slide_page_mode or ("range" if scope else "auto")
     if scope is None:
         user_metadata.pop("slide_page_start", None)
         user_metadata.pop("slide_page_end", None)
@@ -1694,19 +1834,25 @@ async def update_project_asset_metadata(
 
 
 @router.get("/{project_id}/assets/{asset_id}/download", tags=["Project Assets"])
+@router.head("/{project_id}/assets/{asset_id}/download", include_in_schema=False)
 async def download_project_asset(
     project_id: UUID,
     asset_id: UUID,
     db: AsyncSession = Depends(get_db),
 ):
     """Download or preview an uploaded project asset."""
-    asset = await db.get(ProjectAsset, asset_id)
-    if not asset or asset.project_id != project_id:
+    result = await db.execute(
+        select(ProjectAsset.file_path, ProjectAsset.mime_type, ProjectAsset.original_filename)
+        .where(ProjectAsset.id == asset_id, ProjectAsset.project_id == project_id)
+    )
+    asset = result.one_or_none()
+    await db.rollback()
+    if asset is None:
         raise HTTPException(404, "Project asset not found")
     if not asset.file_path or not os.path.exists(asset.file_path):
         raise HTTPException(404, "Project asset file not found")
 
-    return FileResponse(
+    return DisconnectAwareFileResponse(
         path=asset.file_path,
         media_type=asset.mime_type or "application/octet-stream",
         filename=asset.original_filename,
@@ -1714,6 +1860,7 @@ async def download_project_asset(
 
 
 @router.delete("/{project_id}/assets/{asset_id}", tags=["Project Assets"])
+@_serialize_project_imports
 async def delete_project_asset(
     project_id: UUID,
     asset_id: UUID,
@@ -1724,9 +1871,9 @@ async def delete_project_asset(
     if not asset or asset.project_id != project_id:
         raise HTTPException(404, "Project asset not found")
 
-    if asset.file_path and os.path.exists(asset.file_path):
-        os.remove(asset.file_path)
-
+    await _require_no_active_project_import(project_id, db)
+    file_path = asset.file_path
     await db.delete(asset)
     await db.commit()
+    _remove_file_if_present(file_path, set())
     return {"status": "deleted", "project_id": str(project_id), "asset_id": str(asset_id)}

@@ -13,6 +13,7 @@ from typing import Any
 
 from config import settings
 from db.database import dispose_db, init_db
+from services.analysis_jobs import NativeAnalysisJobs
 
 from .health import ENGINE_ID, ENGINE_VERSION, build_capabilities_payload, build_health_payload
 from .jobs import DurableJobStore
@@ -45,6 +46,7 @@ class NativeDesktopRuntime:
     ffmpeg_probe: FFmpegProbeResult | None = None
     startup_error: str | None = None
     jobs: DurableJobStore | None = None
+    analysis_jobs: NativeAnalysisJobs | None = field(default=None, init=False, repr=False)
     started_at: str | None = None
     shutting_down: bool = False
     _rag_service: Any = field(default=None, init=False, repr=False)
@@ -80,6 +82,7 @@ class NativeDesktopRuntime:
     async def startup(self) -> None:
         logger.info("native engine startup preflight begins")
         self.jobs = None
+        self.analysis_jobs = None
         self.database_ready = False
         self.api_ready = False
         self.startup_error = None
@@ -152,6 +155,7 @@ class NativeDesktopRuntime:
             except (RuntimeError, OSError, ValueError) as exc:
                 self.model_state = {"ready": False, "optional_state": "missing", "error": str(exc)}
                 logger.warning("native Whisper component requires repair: %s", exc)
+            self.analysis_jobs = NativeAnalysisJobs(self.jobs, self.session_id)
             self.api_ready = True
             self.started_at = _now()
             logger.info(
@@ -214,15 +218,20 @@ class NativeDesktopRuntime:
             async def cleanup_owner():
                 from .model_manager import shutdown_native_model_store
                 try:
-                    # Model workers must stop before engine resources are disposed.
-                    await asyncio.to_thread(shutdown_native_model_store)
+                    if self.analysis_jobs is not None:
+                        await self.analysis_jobs.shutdown()
+                        self.analysis_jobs = None
                 finally:
                     try:
-                        # Do not create RAG merely to close an unstarted runtime.
-                        if self._rag_service is not None:
-                            await self._rag_service.close()
+                        # Model workers must stop before engine resources are disposed.
+                        await asyncio.to_thread(shutdown_native_model_store)
                     finally:
-                        await dispose_db()
+                        try:
+                            # Do not create RAG merely to close an unstarted runtime.
+                            if self._rag_service is not None:
+                                await self._rag_service.close()
+                        finally:
+                            await dispose_db()
                 # A failed close remains retryable; only full success is idempotent.
                 self._shutdown_complete = True
                 logger.info("native engine graceful shutdown complete")

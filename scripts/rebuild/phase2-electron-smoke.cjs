@@ -30,9 +30,11 @@ const {_electron}=require(process.env.AIVE_TEST_PLAYWRIGHT_MODULE || require.res
   const boundary=await page.evaluate(()=>({require:typeof require,process:typeof process,bridge:Object.keys(window.aiveDesktop),url:location.href}));
   assert.equal(boundary.require,'undefined');assert.equal(boundary.process,'undefined');assert.equal(boundary.bridge.includes('getCredential'),false);assert.equal(boundary.url,'aive://app/');
   const rejected=await page.evaluate(async()=>{try{await window.aiveDesktop.setCredential('unknown-provider','test');return false;}catch{return true;}});assert.equal(rejected,true);
-  await page.getByRole('button',{name:'Retry preparation'}).click();
+  const initialAction=configured?'Prepare automatically':'Retry preparation';
+  await page.getByRole('button',{name:initialAction,exact:true}).click();
   const expectedError=configured?'COMPONENT_SOURCE_UNAVAILABLE':'PACKS_UNCONFIGURED';
   await page.getByRole('alert').filter({hasText:expectedError}).waitFor({timeout:20000});
+  await page.getByRole('button',{name:'Retry preparation',exact:true}).waitFor();
   const afterPreparation=await page.evaluate(()=>window.aiveDesktop.getState());
   assert.equal(afterPreparation.error.code,expectedError);assert.equal(afterPreparation.setupComplete,false);assert.equal(afterPreparation.engineState,'stopped');assert.equal(afterPreparation.components.some(c=>c.installed),false);
   if(configured){assert.equal(afterPreparation.progress.acquiredBytes,0,'Missing bundled consumers must fail before any supplier acquisition');assert.ok(afterPreparation.components.every(c=>c.bytes===0));}

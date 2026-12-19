@@ -20,6 +20,8 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { getProjectImport, reconcilePrimaryImport, useActivityRevision, useImportRevision, useProjectImport, useSharedLibraryImport } from "../lib/importManager";
+import { DocumentActivity, ImportActivity, isUnfinished } from "./ImportActivity";
 import * as api from "../lib/api";
 import type { Project, ProjectCreateRequest, ProjectSourceMode, ProjectStatus, ProductReadiness, Video } from "../types/api";
 import { filterAndSortProjects, type DashboardSort } from "../lib/dashboardModel";
@@ -33,6 +35,7 @@ type ContinueTarget = {
 
 interface Props {
   onContinue: (target: ContinueTarget) => void;
+  showContextHints?: boolean;
 }
 
 type ProjectTypeOption = {
@@ -53,15 +56,18 @@ const STATUS_META: Record<ProjectStatus, { label: string; className: string; ico
   importing: { label: "Importing", className: "border-sky-400/40 bg-sky-500/10 text-sky-200", icon: Loader2 },
   ready: { label: "Ready", className: "border-emerald-400/40 bg-emerald-500/10 text-emerald-200", icon: CheckCircle2 },
   processing: { label: "Processing", className: "border-sky-400/40 bg-sky-500/10 text-sky-200", icon: Loader2 },
-  awaiting_review: { label: "Review", className: "border-amber-400/40 bg-amber-500/10 text-amber-200", icon: Sparkles },
-  completed: { label: "Done", className: "border-emerald-400/40 bg-emerald-500/10 text-emerald-200", icon: CheckCircle2 },
+  awaiting_review: { label: "Review needed", className: "border-amber-400/40 bg-amber-500/10 text-amber-200", icon: Sparkles },
+  completed: { label: "Rendered", className: "border-emerald-400/40 bg-emerald-500/10 text-emerald-200", icon: CheckCircle2 },
   archived: { label: "Archived", className: "border-gray-500/40 bg-gray-500/10 text-gray-400", icon: FolderOpen },
   failed: { label: "Failed", className: "border-red-400/40 bg-red-500/10 text-red-200", icon: AlertCircle },
 };
 
 const BUSY_VIDEO_STATUSES = new Set(["processing", "transcribing", "analyzing", "planning", "rendering"]);
 
-export function ProjectDashboard({ onContinue }: Props) {
+export function ProjectDashboard({ onContinue, showContextHints = !window.aiveDesktop }: Props) {
+  const importRevision = useImportRevision();
+  const activityRevision = useActivityRevision();
+  const { mutation: library } = useSharedLibraryImport();
   const continuationSequence = useRef(0);
   const [projects, setProjects] = useState<Project[]>([]);
   const [videos, setVideos] = useState<Video[]>([]);
@@ -84,46 +90,129 @@ export function ProjectDashboard({ onContinue }: Props) {
     metadata: { dashboard_created: true },
   });
 
+  const dashboardVersion = useRef(0);
+  const reconciledProjects = useRef(new Set<string>());
+  const [jobLabels, setJobLabels] = useState<Record<string, string>>({});
+  const activeIds = videos.filter(v => BUSY_VIDEO_STATUSES.has(v.status)).map(v => v.id).sort().join(",");
+  useEffect(() => {
+    if (!activeIds) return;
+    let disposed = false;
+    let pending = false;
+    let timer: number | undefined;
+    const tick = async () => {
+      if (disposed || pending || document.hidden) return;
+      window.clearTimeout(timer);
+      pending = true;
+      const version = dashboardVersion.current;
+      const current = () => !disposed && version === dashboardVersion.current;
+      try {
+        await Promise.all(activeIds.split(",").map(async id => {
+          try {
+            const s = await api.getProcessingStatus(id);
+            if (!current() || s.video_id !== id) return;
+            const render = s.render_job;
+            const exporting = !!render && ["running", "queued", "cancel_requested"].includes(render.status);
+            const cancelled = s.job?.state === "cancelled" || (render?.status === "cancelled" && s.status !== "processing" && s.status !== "transcribing");
+            const label = exporting ? (render.status === "queued" ? "Queued for export" : render.status === "cancel_requested" ? "Cancelling export" : render.phase_label || "Rendering") : s.current_step_label;
+            setJobLabels(old => ({ ...old, [id]: label }));
+            const percent = exporting ? render.progress_percent : s.progress_percent;
+            if (Number.isFinite(percent)) setVideoProgress(old => ({ ...old, [id]: percent }));
+            setVideos(old => old.map(v => v.id !== id ? v : {
+              ...v, status: exporting ? "rendering" : s.status,
+              workflow_state: cancelled ? "cancelled" : s.workflow_state,
+              updated_at: (exporting && render.updated_at) || s.updated_at || v.updated_at,
+            }));
+          } catch {
+            if (current()) setJobLabels(old => ({ ...old, [id]: "Waiting for an update" }));
+          }
+        }));
+      } finally {
+        pending = false;
+        if (!disposed && !document.hidden) timer = window.setTimeout(tick, 1800);
+      }
+    };
+    const resume = () => { if (!document.hidden) void tick(); };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("focus", resume);
+    timer = window.setTimeout(tick, 1200);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("focus", resume);
+    };
+  }, [activeIds]);
   const loadDashboard = useCallback(async () => {
+    const version = ++dashboardVersion.current;
+    const timer = window.setTimeout(() => {
+      if (version !== dashboardVersion.current) return;
+      ++dashboardVersion.current;
+      setLoading(false);
+      setError("Projects took too long to load. Refresh to try again.");
+    }, 12000);
     setLoading(true);
     setError(null);
     try {
-      const [projectList, videoList, readiness] = await Promise.all([
-        api.listProjects(),
-        api.listVideos(),
-        api.getProductReadiness(),
-      ]);
+      // Auxiliary health and job checks must never hold the project list open.
+      void api.getProductReadiness().then(readiness => {
+        if (version === dashboardVersion.current) setSystemReadiness(readiness);
+      }).catch(() => {
+        if (version === dashboardVersion.current) setSystemReadiness(null);
+      });
+      const [projectList, videoList] = await Promise.all([api.listProjects(), api.listVideos()]);
+      if (version !== dashboardVersion.current) return;
+      window.clearTimeout(timer);
+      setLoading(false);
       setProjects(projectList);
       setVideos(videoList);
-      setSystemReadiness(readiness);
-      const statuses = await Promise.all(
-        videoList
-          .filter(video => BUSY_VIDEO_STATUSES.has(video.status))
-          .map(async video => {
-            try {
-              const status = await api.getProcessingStatus(video.id);
-              return [video.id, status.progress_percent] as const;
-            } catch {
-              return null;
+      const jobs = videoList.filter(video => BUSY_VIDEO_STATUSES.has(video.status) || video.status === "failed");
+      for (let index = 0; index < jobs.length && version === dashboardVersion.current; index += 3) {
+        await Promise.all(jobs.slice(index, index + 3).map(async video => {
+          try {
+            const status = await api.getProcessingStatus(video.id);
+            if (version !== dashboardVersion.current) return;
+            if (status.job?.state === "cancelled") {
+              setVideos(previous => previous.map(item => item.id === video.id ? { ...item, workflow_state: "cancelled" } : item));
             }
-          }),
-      );
-      setVideoProgress(Object.fromEntries(statuses.filter((item): item is readonly [string, number] => Boolean(item))));
+            setVideoProgress(previous => ({ ...previous, [video.id]: status.progress_percent }));
+          } catch {
+            // The project remains usable if its background status cannot be refreshed.
+          }
+        }));
+      }
     } catch (err) {
-      setError(api.friendlyErrorMessage(err));
+      if (version === dashboardVersion.current) setError(api.friendlyErrorMessage(err));
     } finally {
-      setLoading(false);
+      window.clearTimeout(timer);
+      if (version === dashboardVersion.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadDashboard();
-  }, [loadDashboard]);
+    return () => { ++dashboardVersion.current; };
+  }, [loadDashboard, importRevision]);
+
+  useEffect(() => {
+    // Cold starts may have a staged upload with no video record yet.
+    let active = true;
+    void (async () => {
+      for (const project of projects) {
+        if (!active) break;
+        if (!reconciledProjects.current.has(project.id) && getProjectImport(project.id).primary.phase === "idle") {
+          reconciledProjects.current.add(project.id);
+          await reconcilePrimaryImport(project.id).catch(() => {});
+        }
+      }
+    })();
+    return () => { active = false; };
+  }, [projects]);
 
   useEffect(() => () => {
     continuationSequence.current += 1;
   }, []);
 
+  const projectsById = useMemo(() => new Map(projects.map(project => [project.id, project])), [projects]);
   const videosByProject = useMemo(() => {
     const grouped = new Map<string, Video[]>();
     videos.forEach((video) => {
@@ -135,19 +224,21 @@ export function ProjectDashboard({ onContinue }: Props) {
     return grouped;
   }, [videos]);
 
-  const filteredProjects = useMemo(
-    () => filterAndSortProjects(projects, videosByProject, query, statusFilter, sort),
-    [projects, videosByProject, query, sort, statusFilter],
-  );
-
-  const activeProjectCount = projects.filter((project) => {
-    const status = effectiveProjectStatus(project, videosByProject.get(project.id)?.[0] ?? null);
-    return status !== "archived" && status !== "completed";
-  }).length;
-  const reviewProjectCount = projects.filter((project) => {
-    const status = effectiveProjectStatus(project, videosByProject.get(project.id)?.[0] ?? null);
-    return status === "awaiting_review";
-  }).length;
+  const { filteredProjects, activeProjectCount, reviewProjectCount } = useMemo(() => {
+    const linked = new Map(videosByProject);
+    const withActivity = projects.map(project => {
+      const { primary, assetMutation } = getProjectImport(project.id);
+      if ((!isUnfinished(primary) || primary.phase === "checking") && !assetMutation.pending) return project;
+      linked.delete(project.id);
+      return { ...project, status: "importing" as const };
+    });
+    const statuses = withActivity.map(p => effectiveProjectStatus(p, linked.get(p.id)?.[0] ?? null));
+    return {
+      filteredProjects: filterAndSortProjects(withActivity, linked, query, statusFilter, sort),
+      activeProjectCount: statuses.filter(status => status !== "archived" && status !== "completed").length,
+      reviewProjectCount: statuses.filter(status => status === "awaiting_review").length,
+    };
+  }, [projects, videosByProject, query, sort, statusFilter, activityRevision]);
   const multiSourceCount = projects.filter(project => project.source_mode === "multi_source").length;
 
   const handleCreateProject = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -176,11 +267,22 @@ export function ProjectDashboard({ onContinue }: Props) {
   const continueProject = async (project: Project) => {
     const sequence = ++continuationSequence.current;
     let linkedVideo = videosByProject.get(project.id)?.[0] ?? null;
+    const { primary, assetMutation } = getProjectImport(project.id);
+    if ((isUnfinished(primary) && primary.phase !== "checking") || assetMutation.pending ||
+        (!linkedVideo && (assetMutation.error || primary.error)) ||
+        (primary.result && primary.result.id !== linkedVideo?.id)) {
+      onContinue({ project, video: null, nextView: "upload" });
+      return;
+    }
     if (!linkedVideo) {
       onContinue({ project, video: null, nextView: "upload" });
       return;
     }
 
+    if (linkedVideo.workflow_state === "cancelled") {
+      onContinue({ project, video: linkedVideo, nextView: "processing" });
+      return;
+    }
     if (linkedVideo.status === "failed") {
       setError(null);
       try {
@@ -208,7 +310,7 @@ export function ProjectDashboard({ onContinue }: Props) {
       return;
     }
 
-    if (BUSY_VIDEO_STATUSES.has(linkedVideo.status)) {
+    if (linkedVideo.status === "failed" || BUSY_VIDEO_STATUSES.has(linkedVideo.status)) {
       onContinue({ project, video: linkedVideo, nextView: "processing" });
       return;
     }
@@ -216,26 +318,45 @@ export function ProjectDashboard({ onContinue }: Props) {
     onContinue({ project, video: linkedVideo, nextView: "upload" });
   };
 
-  const renameProject = async (project: Project) => {
-    const nextTitle = window.prompt("Rename project", project.title);
-    if (nextTitle === null) return;
-
-    const title = nextTitle.trim();
-    if (!title || title === project.title) return;
-
-    setRenamingProjectId(project.id);
-    setError(null);
+  const renameDialog = useRef<HTMLDialogElement>(null);
+  const [renameTarget, setRenameTarget] = useState<Project | null>(null);
+  const [newTitle, setNewTitle] = useState("");
+  const [renameError, setRenameError] = useState("");
+  const savingRename = useRef(false);
+  const renameProject = (project: Project) => {
+    setRenameTarget(project);
+    setNewTitle(project.title);
+    setRenameError("");
+    renameDialog.current?.showModal();
+    requestAnimationFrame(() => renameDialog.current?.querySelector("input")?.select());
+  };
+  const saveName = async () => {
+    if (!renameTarget || savingRename.current) return;
+    const title = newTitle.trim();
+    if (!title || /[\x00-\x1f\x7f]/.test(title)) {
+      setRenameError("Enter a project name without control characters.");
+      return;
+    }
+    if (title === renameTarget.title) { renameDialog.current?.close(); return; }
+    savingRename.current = true;
+    setRenamingProjectId(renameTarget.id);
+    setRenameError("");
     try {
-      const updated = await api.updateProject(project.id, { title });
-      setProjects(prev => prev.map(item => item.id === project.id ? updated : item));
+      const updated = await api.updateProject(renameTarget.id, { title });
+      setProjects(prev => prev.map(item => item.id === updated.id ? updated : item));
+      renameDialog.current?.close();
+      void loadDashboard();
     } catch (err) {
-      setError(api.friendlyErrorMessage(err));
+      setRenameError(api.friendlyErrorMessage(err));
     } finally {
+      savingRename.current = false;
       setRenamingProjectId(null);
     }
   };
 
   const deleteProject = async (project: Project) => {
+    const { primary, assetMutation } = getProjectImport(project.id);
+    if (isUnfinished(primary) || assetMutation.pending || project.status === "importing") return;
     const confirmed = window.confirm(`Delete "${project.title}" and its linked videos, sources, and generated artifacts?`);
     if (!confirmed) return;
 
@@ -244,6 +365,7 @@ export function ProjectDashboard({ onContinue }: Props) {
     try {
       await api.deleteProject(project.id);
       setProjects(prev => prev.filter(item => item.id !== project.id));
+      void loadDashboard();
       setVideos(prev => prev.filter(video => video.project_id !== project.id));
     } catch (err) {
       setError(api.friendlyErrorMessage(err));
@@ -270,6 +392,22 @@ export function ProjectDashboard({ onContinue }: Props) {
 
   return (
     <div className="h-full min-w-0 overflow-auto bg-surface text-gray-100">
+      <dialog ref={renameDialog} aria-labelledby="rename-heading" onClose={() => setRenameTarget(null)}
+        onCancel={e => { if (savingRename.current) e.preventDefault(); }}
+        className="m-auto w-[min(26rem,94vw)] rounded-xl border border-surface-border bg-surface-raised p-6 text-gray-100 shadow-2xl backdrop:bg-black/60">
+        <form onSubmit={e => { e.preventDefault(); void saveName(); }}>
+          <h2 id="rename-heading" className="text-lg font-semibold">Rename project</h2>
+          <label htmlFor="new-title" className="mb-2 mt-4 block text-sm">Project name</label>
+          <input id="new-title" value={newTitle} maxLength={160} required disabled={!!renamingProjectId}
+            onChange={e => { setNewTitle(e.target.value); setRenameError(""); }}
+            className="w-full rounded-md border border-surface-border bg-surface p-3 focus:outline-accent" />
+          {renameError && <p role="alert" className="mt-2 text-sm text-red-300">{renameError}</p>}
+          <div className="mt-5 flex justify-end gap-3">
+            <button type="button" className="px-4 py-3" disabled={!!renamingProjectId} onClick={() => renameDialog.current?.close()}>Cancel</button>
+            <button className="rounded-md bg-accent px-5 py-3 font-semibold text-white disabled:opacity-50" disabled={!!renamingProjectId || !newTitle.trim()}>{renamingProjectId ? "Saving…" : "Save"}</button>
+          </div>
+        </form>
+      </dialog>
       <div className="dashboard-layout grid min-h-full min-w-0">
         <section className="dashboard-projects flex min-h-0 min-w-0 flex-col border-surface-border">
           <div className="border-b border-surface-border px-4 py-4 lg:px-6">
@@ -298,6 +436,7 @@ export function ProjectDashboard({ onContinue }: Props) {
               <MetricTile label="Multi-source" value={multiSourceCount} accent="text-emerald-200" />
             </div>
 
+            <DocumentActivity mutation={library} />
             <ReadinessSummary readiness={systemReadiness} />
           </div>
 
@@ -318,6 +457,7 @@ export function ProjectDashboard({ onContinue }: Props) {
               <select value={statusFilter} onChange={event => setStatusFilter(event.target.value as "all" | ProjectStatus)} className="bg-transparent text-gray-300 outline-none">
                 <option value="all">All statuses</option>
                 <option value="draft">Needs source</option>
+                <option value="importing">Importing</option>
                 <option value="processing">Processing</option>
                 <option value="awaiting_review">Review</option>
                 <option value="failed">Needs attention</option>
@@ -342,16 +482,19 @@ export function ProjectDashboard({ onContinue }: Props) {
           ) : null}
 
           <div className="min-h-0 flex-1 overflow-auto">
-            {loading ? (
+            {loading && !projects.length ? (
               <div className="flex h-full items-center justify-center text-sm text-gray-400">
                 <Loader2 className="mr-2 h-4 w-4 animate-spin text-accent" />
                 Loading projects
               </div>
+            ) : error && projects.length === 0 ? (
+              <button type="button" className="m-6 text-sm text-accent underline" onClick={() => void loadDashboard()}>Retry loading projects</button>
             ) : filteredProjects.length === 0 ? (
               <EmptyProjectState hasQuery={Boolean(query.trim())} />
             ) : (
               <div className="space-y-2 p-3 lg:p-4">
-                {filteredProjects.map((project) => {
+                {filteredProjects.map((item) => {
+                  const project = projectsById.get(item.id) ?? item;
                   const linkedVideo = videosByProject.get(project.id)?.[0] ?? null;
                   return (
                     <ProjectRow
@@ -362,6 +505,7 @@ export function ProjectDashboard({ onContinue }: Props) {
                       onRename={() => void renameProject(project)}
                       onDelete={() => void deleteProject(project)}
                       onRetry={() => void retryProject(project)}
+                      liveLabel={linkedVideo ? jobLabels[linkedVideo.id] : undefined}
                       progress={linkedVideo ? videoProgress[linkedVideo.id] : undefined}
                       busy={deletingProjectId === project.id || renamingProjectId === project.id || retryingProjectId === project.id}
                     />
@@ -376,8 +520,8 @@ export function ProjectDashboard({ onContinue }: Props) {
           <form onSubmit={handleCreateProject} className="p-5">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <h3 className="text-sm font-semibold text-white">Create Project</h3>
-                <p className="mt-1 text-xs text-gray-500">Set the workspace type before importing sources.</p>
+                <h3 className="text-sm font-semibold text-gray-100">Create Project</h3>
+                {showContextHints && <p className="mt-1 text-xs text-gray-500">Set the workspace type before importing sources.</p>}
               </div>
               <Plus className="h-4 w-4 text-accent" />
             </div>
@@ -477,18 +621,25 @@ function ReadinessSummary({ readiness }: { readiness: ProductReadiness | null })
   const usableCapabilities = Object.values(readiness.capabilities).filter(capability => capability.usable).length;
   const totalCapabilities = Object.values(readiness.capabilities).length;
   const hasBlockers = readiness.blockers.length > 0;
+  const native = readiness.mode === "native";
+  const mediaReady = readiness.capabilities.ffmpeg?.usable === true;
+  const whisperReady = readiness.capabilities.local_transcription?.usable === true;
+  const needsLocalTools = native && (!mediaReady || !whisperReady);
+  const attention = hasBlockers || needsLocalTools;
   return (
-    <div className={`mt-4 rounded-md border px-3 py-2.5 ${hasBlockers ? "border-amber-400/30 bg-amber-500/10" : "border-emerald-400/30 bg-emerald-500/10"}`} role="status" aria-live="polite">
+    <div className={`mt-4 rounded-md border px-3 py-2.5 ${attention ? "border-amber-400/30 bg-amber-500/10" : "border-emerald-400/30 bg-emerald-500/10"}`} role="status" aria-live="polite">
       <div className="flex items-start gap-2">
-        {hasBlockers ? <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-200" /> : <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-emerald-200" />}
+        {attention ? <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-200" /> : <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-emerald-200" />}
         <div className="min-w-0">
-          <p className={`text-xs font-semibold ${hasBlockers ? "text-amber-100" : "text-emerald-100"}`}>
-            {hasBlockers ? "Action needed before import" : "Workspace ready for local work"}
+          <p className={`text-xs font-semibold ${attention ? "text-amber-100" : "text-emerald-100"}`}>
+            {hasBlockers ? "Action needed before import" : needsLocalTools ? "Local tools need attention" : "Workspace ready for local work"}
           </p>
           <p className="mt-1 text-xs leading-4 text-gray-300">
-            {readiness.mode === "native" ? "Native engine" : "Browser/Docker"} · {usableCapabilities}/{totalCapabilities} tools usable · {Math.round(readiness.storage.free_bytes / 1024 / 1024 / 1024)} GB free
+            {native ? `FFmpeg ${mediaReady ? "verified" : "unavailable"} · Whisper ${whisperReady ? "verified" : "unavailable"}` : `Browser/Docker · ${usableCapabilities}/${totalCapabilities} tools usable`} · {Math.round(readiness.storage.free_bytes / 1024 / 1024 / 1024)} GB free
           </p>
-          {hasBlockers ? <p className="mt-1 text-xs leading-4 text-amber-100">{readiness.blockers[0].remediation}</p> : readiness.warnings.length > 0 ? <p className="mt-1 text-xs leading-4 text-gray-300">AI warnings do not block manual transcript editing.</p> : null}
+          {hasBlockers ? <p className="mt-1 text-xs leading-4 text-amber-100">{readiness.blockers[0].remediation}</p> : native ? (
+            <p className="mt-1 text-xs leading-4 text-gray-300">{needsLocalTools ? "Check workspace diagnostics and Local Models." : "Check cloud connections separately in Settings → Providers."}</p>
+          ) : readiness.warnings.length > 0 ? <p className="mt-1 text-xs leading-4 text-gray-300">AI warnings do not block manual transcript editing.</p> : null}
         </div>
       </div>
     </div>
@@ -503,6 +654,7 @@ function ProjectRow({
   onDelete,
   onRetry,
   progress,
+  liveLabel,
   busy,
 }: {
   project: Project;
@@ -512,12 +664,19 @@ function ProjectRow({
   onDelete: () => void;
   onRetry: () => void;
   progress?: number;
+  liveLabel?: string;
   busy: boolean;
 }) {
-  const actionLabel = getContinueLabel(project, video);
-  const detail = video ? `${video.original_filename} / ${formatVideoStatus(video.status)}` : "Workspace setup";
-  const displayStatus = effectiveProjectStatus(project, video);
-  const workflowState = legacyToWorkflowState(project, video);
+  const { primary, assetMutation } = useProjectImport(project.id);
+  const unfinished = isUnfinished(primary);
+  const showImport = (unfinished && primary.phase !== "checking") || !!primary.error;
+  const activity = (unfinished && primary.phase !== "checking") || assetMutation.pending || (!video && (showImport || !!assetMutation.error));
+  const cancelled = video?.workflow_state === "cancelled";
+  const actionLabel = activity && showImport ? "View import" : activity ? "View materials" : cancelled ? "View cancellation" : getContinueLabel(project, video);
+  const filename = video?.original_filename.replace(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.[a-z0-9]+$/i, "Primary recording");
+  const detail = video ? `${filename} / ${cancelled ? "Cancelled" : (BUSY_VIDEO_STATUSES.has(video.status) && liveLabel) || formatVideoStatus(video.status)}` : "Workspace setup";
+  const displayStatus = (unfinished && primary.phase !== "checking") || assetMutation.pending ? "importing" : effectiveProjectStatus(project, video);
+  const workflowState = cancelled ? "cancelled" : legacyToWorkflowState(project, video);
   const progressValue = workflowProgress(video, progress);
 
   return (
@@ -534,9 +693,9 @@ function ProjectRow({
           </div>
           <div className="min-w-0">
             <h3 className="break-words text-sm font-semibold text-white">{project.title}</h3>
-            <p className="mt-1 break-words text-xs leading-5 text-gray-500">{project.description || detail}</p>
-            <p className="mt-1 text-xs text-accent-foreground">Next: {workflowNextAction(workflowState)}</p>
-            {progressValue !== null && (workflowState === "analyzing" || workflowState === "exporting") ? (
+            {!activity && <p className="mt-1 break-words text-xs leading-5 text-gray-500">{project.description || detail}</p>}
+            {!activity && <p className="mt-1 text-xs text-accent-foreground">Next: {workflowNextAction(workflowState)}</p>}
+            {!activity && progressValue !== null && (workflowState === "analyzing" || workflowState === "exporting") ? (
               <div className="mt-2 flex items-center gap-2">
                 <div
                   className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-overlay"
@@ -556,7 +715,8 @@ function ProjectRow({
       </button>
 
       <div>
-        <ProjectStatusPill status={displayStatus} />
+        {activity && ["interrupted", "paused", "failed"].includes(primary.phase) ?
+          <span className="text-xs capitalize text-amber-200">{primary.phase}</span> : !activity && cancelled ? <span className="rounded border border-surface-border px-2 py-1 text-xs text-gray-300">Cancelled</span> : <ProjectStatusPill status={displayStatus} rendering={video?.status === "rendering"} />}
       </div>
 
       <div className="min-w-0 text-xs">
@@ -567,7 +727,7 @@ function ProjectRow({
       <div className="project-actions flex min-w-0 flex-wrap items-center gap-2">
         <div className="hidden text-right text-xs text-gray-500 xl:block">
           <div>Updated</div>
-          <div className="mt-1 text-gray-400">{formatRelativeDate(project.updated_at)}</div>
+          <div className="mt-1 text-gray-400">{formatRelativeDate(video?.updated_at && utcDate(video.updated_at) > utcDate(project.updated_at) ? video.updated_at : project.updated_at)}</div>
         </div>
         <button
           type="button"
@@ -588,14 +748,14 @@ function ProjectRow({
             event.stopPropagation();
             onDelete();
           }}
-          disabled={busy}
+          disabled={busy || unfinished || assetMutation.pending || project.status === "importing"}
           className="inline-flex h-11 w-11 items-center justify-center rounded-md border border-surface-border text-gray-400 transition-colors hover:border-red-400/70 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-50"
           aria-label={`Delete ${project.title}`}
-          title="Delete project"
+          title={unfinished || assetMutation.pending ? "Finish or discard the import before deleting this project" : "Delete project"}
         >
           {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
         </button>
-        {workflowState === "failed" && video ? (
+        {!activity && workflowState === "failed" && video ? (
           <button
             type="button"
             onClick={(event) => {
@@ -621,18 +781,20 @@ function ProjectRow({
           <ArrowRight className="h-4 w-4" />
         </button>
       </div>
+      {showImport && <ImportActivity compact primary={primary} projectId={project.id} />}
+      <DocumentActivity projectId={project.id} mutation={assetMutation} />
     </div>
   );
 }
 
-function ProjectStatusPill({ status }: { status: ProjectStatus }) {
+function ProjectStatusPill({ status, rendering }: { status: ProjectStatus; rendering?: boolean }) {
   const meta = STATUS_META[status];
   const Icon = meta.icon;
-  const spin = status === "importing" || status === "processing";
+  const spin = rendering || status === "importing" || status === "processing";
   return (
     <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-xs font-medium ${meta.className}`}>
       <Icon className={`h-3.5 w-3.5 ${spin ? "animate-spin" : ""}`} />
-      {meta.label}
+      {rendering ? "Rendering" : meta.label}
     </span>
   );
 }
@@ -716,8 +878,12 @@ function formatVideoStatus(status: Video["status"]) {
   return status.replace(/_/g, " ");
 }
 
+function utcDate(value: string) {
+  return new Date(/(Z|[+-]\d\d:?\d\d)$/i.test(value) ? value : value.replace(" ", "T") + "Z");
+}
+
 function formatRelativeDate(value: string) {
-  const date = new Date(value);
+  const date = utcDate(value);
   if (Number.isNaN(date.getTime())) return "Unknown";
 
   const diffMs = Date.now() - date.getTime();

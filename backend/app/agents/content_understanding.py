@@ -16,13 +16,17 @@ For each transcript chunk (~60s):
 Also generates auto chapter markers from topic transitions.
 """
 
+import asyncio
 import uuid
 import logging
+import re
 from typing import List
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-from db.models import Video, Transcript, Segment, SegmentType, VideoStatus
-from services.llm import llm_service
+from sqlalchemy import select, delete
+from services.progress import report_activity, warn_analysis
+from db.models import ProjectAsset, Video, Transcript, Segment, SegmentType, VideoStatus
+from services.lecture_structure import build_structure_references_from_assets
+from services.llm import StructuredBatchAnalysis, is_unit_score, llm_service
 from providers import ProviderKind
 from rag.vector_store import rag_service
 from config import settings
@@ -43,7 +47,9 @@ For each segment, provide:
    - 0.0-0.2 = Pure filler, silence, or completely irrelevant
 4. segment_type: One of: core_content, example, filler, qa, transition, intro_outro, repetition, pause
 
-Consider the course materials provided. Content that aligns with curriculum topics should score higher. Student Q&A segments that clarify important concepts should also score well.
+Use course materials only where their content matches what the speaker actually teaches. Treat the transcript as the primary evidence for the topic label. Student Q&A segments that clarify important concepts should also score well.
+Prioritize instructional context that later sections rely on, including prerequisite definitions, notation, setup for worked examples, and explanations of why a method works. Preserve exact technical terms, symbols, and distinctions when supported by the transcript.
+Use topic_label as a complete, descriptive chapter title. Reuse the same wording for consecutive sections that teach the same topic. Change it when the lecture moves to a distinct concept, method, or worked example. Avoid generic titles, partial sentences, and document headings that the speaker does not substantively discuss.
 
 If a segment contains a speaker transition (e.g. student asking a question), note this in the summary.
 
@@ -97,14 +103,18 @@ async def _run_content_understanding_agent(video_id: str, db: AsyncSession) -> d
     if not transcript or not transcript.segments_json:
         raise ValueError(f"No transcript found for video {video_id}")
 
+    project_references = []
     if settings.is_native_desktop:
+        if video.project_id:
+            assets = (await db.scalars(select(ProjectAsset).where(ProjectAsset.project_id == video.project_id))).all()
+            project_references = build_structure_references_from_assets(assets)
         video = snapshot(video, ("id",))
         transcript = snapshot(transcript, ("segments_json",))
         await commit_native(db)
 
     # ── Step 1: Chunk transcript into ~60s segments ──
     raw_segments = transcript.segments_json
-    chunks = rag_service.chunk_transcript_segments(raw_segments, target_duration=60.0)
+    chunks = await asyncio.to_thread(rag_service.chunk_transcript_segments, raw_segments, target_duration=60.0)
 
     if not chunks:
         return {
@@ -118,68 +128,82 @@ async def _run_content_understanding_agent(video_id: str, db: AsyncSession) -> d
     logger.info(f"Agent 2: Analyzing {len(chunks)} chunks for video {video_id}")
 
     # ── Step 2: Analyze each batch with RAG context ──
-    all_analyzed = []
+    analysis = StructuredBatchAnalysis("segments")
+    provider = llm_service.provider_id_for_kind(ProviderKind.CHAT)
     batch_size = 5
+    shared_material_matches = 0
+    project_material_matches = 0
+    retrieval_errors = 0
 
     for batch_start in range(0, len(chunks), batch_size):
+        report_activity(f"Analyzing sections {batch_start + 1}–{min(batch_start + batch_size, len(chunks))} of {len(chunks)}",
+                        fraction=batch_start / len(chunks), provider=provider, model=settings.AGENT2_MODEL)
         batch = chunks[batch_start:batch_start + batch_size]
 
         # RAG: retrieve relevant course materials for this batch
-        batch_query = " ".join([c["text"][:150] for c in batch])
-        rag_results = await rag_service.search(
-            query=batch_query[:500],
-            top_k=4,
-            source_type="course_material",
-            score_threshold=0.3,
-        )
+        query_prefix_length = 500 // len(batch)
+        batch_query = " ".join(c["text"][:query_prefix_length] for c in batch)
+        try:
+            rag_results = await rag_service.search(
+                query=batch_query[:500], top_k=4, source_type="course_material", score_threshold=0.3,
+            )
+        except Exception:
+            if not settings.is_native_desktop:
+                raise
+            retrieval_errors += 1
+            if retrieval_errors == 1:
+                warn_analysis("Shared course material search was unavailable. Content analysis continued with the transcript and available project materials.")
+            rag_results = []
 
-        if rag_results:
-            context_parts = []
-            for r in rag_results:
-                source_info = ""
-                if r.get("metadata", {}).get("filename"):
-                    source_info = f" (from {r['metadata']['filename']}"
-                    if r["metadata"].get("page_num"):
-                        source_info += f", page {r['metadata']['page_num']}"
-                    source_info += ")"
-                context_parts.append(f"{r['text']}{source_info}")
-            context = "\n\n".join(context_parts)
-        else:
-            context = "No course materials available for context."
+        project_matches = await asyncio.to_thread(_relevant_project_material, batch, project_references)
+        project_material_matches += len(project_matches)
+        shared_material_matches += len(rag_results)
+        context_parts = list(project_matches)
+        for match in rag_results:
+            metadata = match.get("metadata") or {}
+            filename = metadata.get("filename") or "Shared course material"
+            page = f", page {metadata['page_num']}" if metadata.get("page_num") else ""
+            context_parts.append(f"Shared resource ({filename}{page}): {match['text'][:1000]}")
+        context = "\n\n".join(context_parts) if context_parts else "No relevant material was found for these transcript sections."
 
         # Build segment descriptions
-        segment_descriptions = []
+        segment_descriptions = {}
         for i, chunk in enumerate(batch):
             idx = batch_start + i
             meta = chunk.get("metadata", {})
             speakers = meta.get("speakers", "")
             speaker_info = f" [Speakers: {speakers}]" if speakers else ""
-            segment_descriptions.append(
+            segment_descriptions[idx] = (
                 f"Segment {idx} [{meta.get('start_time', 0):.1f}s - {meta.get('end_time', 0):.1f}s]{speaker_info}:\n{chunk['text']}"
             )
 
-        segments_text = "\n\n".join(segment_descriptions)
+        async def request(indices: list[int], retry: bool) -> dict:
+            if retry:
+                report_activity(
+                    f"Retrying content analysis for sections {indices[0] + 1}–{indices[-1] + 1} of {len(chunks)}",
+                    fraction=indices[0] / len(chunks), provider=provider, model=settings.AGENT2_MODEL,
+                )
+            segments_text = "\n\n".join(segment_descriptions[index] for index in indices)
+            prior = analysis.results.get(indices[0] - 1)
+            continuity = f"\n\nPrevious section topic: {prior['topic_label']}" if prior else ""
+            messages = [
+                {"role": "system", "content": CONTENT_ANALYSIS_PROMPT},
+                {"role": "user", "content": (
+                    f"## Relevant Course Materials\n{context}{continuity}"
+                    f"\n\n## Transcript Segments to Analyze\n{segments_text}"
+                    f"\n\nReturn one complete JSON entry per segment, matching exactly these segment_index values: {indices}."
+                )},
+            ]
+            return await llm_service.chat_json(messages, model=settings.AGENT2_MODEL, temperature=0.1, max_tokens=4096)
 
-        # Call LLM with per-agent model
-        messages = [
-            {"role": "system", "content": CONTENT_ANALYSIS_PROMPT},
-            {"role": "user", "content": f"## Relevant Course Materials\n{context}\n\n## Transcript Segments to Analyze\n{segments_text}\n\nAnalyze each segment. Return JSON only."}
-        ]
+        await analysis.collect(list(segment_descriptions), request, _valid_content_entry)
 
-        try:
-            response = await llm_service.chat_json(
-                messages,
-                model=settings.AGENT2_MODEL,
-                temperature=0.1,
-                max_tokens=4096,
-            )
-            analyzed = response.get("segments", [])
-            all_analyzed.extend(analyzed)
-            logger.info(f"  Batch {batch_start//batch_size + 1}: analyzed {len(analyzed)} segments")
-        except Exception as e:
-            logger.warning(f"  Batch {batch_start//batch_size + 1} failed: {e}")
-            for i, chunk in enumerate(batch):
-                all_analyzed.append(_fallback_content_analysis(batch_start + i, chunk))
+    summary = analysis.summary(len(chunks))
+    summary["material_retrieval"] = {"project_matches": project_material_matches,
+                                     "shared_matches": shared_material_matches, "shared_search_errors": retrieval_errors}
+    if summary["fallback_segments"]:
+        warn_analysis("Some sections used local content rules. Check the topic labels.")
+        logger.warning("Agent 2 used local content rules for %d sections", summary["fallback_segments"])
 
     # ── Step 3: Create Segment records in DB ──
     if settings.is_native_desktop:
@@ -187,24 +211,17 @@ async def _run_content_understanding_agent(video_id: str, db: AsyncSession) -> d
         video = current.scalar_one_or_none()
         if not video:
             raise ValueError(f"Video {video_id} not found")
-    type_map = {
-        "core_content": SegmentType.CORE_CONTENT,
-        "example": SegmentType.EXAMPLE,
-        "filler": SegmentType.FILLER,
-        "pause": SegmentType.PAUSE,
-        "repetition": SegmentType.REPETITION,
-        "intro_outro": SegmentType.INTRO_OUTRO,
-        "qa": SegmentType.QA,
-        "transition": SegmentType.TRANSITION,
-    }
-
+        # An interrupted attempt may already have committed its segments. Replace
+        # only unreviewed generated rows within this same writer transaction.
+        existing = (await db.execute(select(Segment).where(Segment.video_id == video_id))).scalars().all()
+        if any(seg.is_teacher_modified or seg.teacher_note or seg.teacher_action for seg in existing):
+            raise ValueError("This project has saved decisions. Reopen the saved review before regenerating sections.")
+        if existing:
+            await db.execute(delete(Segment).where(Segment.video_id == video_id))
     created_segments = []
     for i, chunk in enumerate(chunks):
         meta = chunk.get("metadata", {})
-        analysis = next(
-            (a for a in all_analyzed if a.get("segment_index") == i),
-            {}
-        )
+        entry = analysis.results.get(i) or _fallback_content_analysis(i, chunk)
 
         # Extract speaker from chunk metadata
         speaker_label = meta.get("speakers")
@@ -218,13 +235,10 @@ async def _run_content_understanding_agent(video_id: str, db: AsyncSession) -> d
             duration=meta.get("duration", 0),
             text=chunk["text"],
             speaker=speaker_label,
-            topic_label=analysis.get("topic_label", "Unknown"),
-            summary=analysis.get("summary", ""),
-            importance_score=min(1.0, max(0.0, float(analysis.get("importance_score", 0.5)))),
-            segment_type=type_map.get(
-                analysis.get("segment_type", "core_content"),
-                SegmentType.CORE_CONTENT,
-            ),
+            topic_label=entry["topic_label"].strip(),
+            summary=entry["summary"].strip(),
+            importance_score=float(entry["importance_score"]),
+            segment_type=SegmentType(entry["segment_type"]),
         )
         db.add(segment)
         created_segments.append(segment)
@@ -245,9 +259,43 @@ async def _run_content_understanding_agent(video_id: str, db: AsyncSession) -> d
         "status": "success",
         "segments_analyzed": len(created_segments),
         "chapters": chapters,
-        "chat_provider": llm_service.provider_id_for_kind(ProviderKind.CHAT),
+        **summary,
+        "chat_provider": provider,
         "model": settings.AGENT2_MODEL,
     }
+
+
+def _relevant_project_material(batch: list[dict], references: list[dict]) -> list[str]:
+    """Retrieve a bounded amount of project-local evidence from extracted pages."""
+    def terms(text):
+        return {word for word in re.findall(r"[^\W\d_]+", str(text).casefold()) if len(word) >= 4}
+
+    spoken = [terms(chunk.get("text") or "") for chunk in batch]
+    matches = []
+    for reference in references:
+        for page in reference.get("items") or []:
+            if not isinstance(page, dict):
+                continue
+            text = page.get("text") or page.get("title") or ""
+            document_terms = terms(text)
+            overlap = max((len(document_terms & words) for words in spoken), default=0)
+            score = overlap / max(8, min(32, len(document_terms)))
+            if overlap >= 3 and score >= .18:
+                label = reference.get("source_filename") or "Project document"
+                page_info = f", page {page['index']}" if page.get("index") is not None else ""
+                matches.append((score, f"Project resource ({label}{page_info}): {str(text)[:800]}"))
+    matches.sort(reverse=True)
+    return list(dict.fromkeys(description for _, description in matches))[:3]
+
+
+def _valid_content_entry(entry: dict) -> bool:
+    segment_type = entry.get("segment_type")
+    return (
+        isinstance(segment_type, str) and segment_type in SegmentType._value2member_map_
+        and is_unit_score(entry.get("importance_score"))
+        and isinstance(entry.get("topic_label"), str) and 0 < len(entry["topic_label"].strip()) <= 255
+        and isinstance(entry.get("summary"), str) and bool(entry["summary"].strip())
+    )
 
 
 def _generate_chapters(segments: List[Segment]) -> List[dict]:
@@ -264,10 +312,11 @@ def _generate_chapters(segments: List[Segment]) -> List[dict]:
     current_topic = None
 
     for seg in segments:
-        topic = seg.topic_label or "Unknown"
+        topic = (seg.topic_label or "").strip()
+        topic_key = " ".join(topic.casefold().split()).rstrip(".!?")
 
         # New chapter if topic changed and importance is reasonable
-        if topic != current_topic and (seg.importance_score or 0) >= 0.3:
+        if topic_key and topic_key != current_topic and (seg.importance_score or 0) >= 0.3:
             minutes = int(seg.start_time // 60)
             seconds = int(seg.start_time % 60)
             chapters.append({
@@ -276,7 +325,7 @@ def _generate_chapters(segments: List[Segment]) -> List[dict]:
                 "topic": topic,
                 "segment_index": seg.segment_index,
             })
-            current_topic = topic
+            current_topic = topic_key
 
     return chapters
 
@@ -291,7 +340,8 @@ def _fallback_content_analysis(segment_index: int, chunk: dict) -> dict:
         "um", "uh", "erm", "ah", "okay", "okay so", "you know",
         "sekejap", "kejap", "macam", "aa", "aaa",
     ]
-    filler_hits = sum(lower.count(marker) for marker in filler_markers)
+    filler_pattern = r"\b(?:" + "|".join(map(re.escape, sorted(filler_markers, key=len, reverse=True))) + r")\b"
+    filler_hits = len(re.findall(filler_pattern, lower))
     word_count = len(words)
 
     if word_count < 8:

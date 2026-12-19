@@ -34,7 +34,7 @@ const MODE_OPTIONS: {
   {
     value: "hybrid",
     label: "Hybrid",
-    description: "Use API Voxtral first, then local Whisper fallback when needed.",
+    description: "Choose which engine to try first and whether to allow fallback.",
     icon: Layers3,
   },
   {
@@ -98,6 +98,7 @@ export function TranscriptionSettingsPanel({ isOpen, onClose }: Props) {
   const [catalog, setCatalog] = useState<LocalTranscriptionModelCatalog | null>(null);
   const [selectedMode, setSelectedMode] = useState<AIProcessingMode>("hybrid");
   const [selectedModelId, setSelectedModelId] = useState("small");
+  const [apiFirst, setApiFirst] = useState(false);
   const [fallbackEnabled, setFallbackEnabled] = useState(true);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -131,6 +132,7 @@ export function TranscriptionSettingsPanel({ isOpen, onClose }: Props) {
       const transcriptionSettings = nextSettings.capabilities.transcription;
       setSettings(nextSettings);
       setCatalog(nextCatalog);
+      setApiFirst(transcriptionSettings?.hybrid_fallback_order?.[0] === "api");
       setSelectedMode(transcriptionSettings?.mode ?? nextSettings.preferred_processing_mode);
       setFallbackEnabled(transcriptionSettings?.fallback_enabled ?? nextSettings.fallback_enabled);
       setSelectedModelId(selectedModelIdFrom(nextSettings, nextCatalog));
@@ -348,7 +350,7 @@ export function TranscriptionSettingsPanel({ isOpen, onClose }: Props) {
         fallback_enabled: fallbackEnabled,
         capabilities: { transcription: {
           mode: selectedMode, api_provider_id: apiProviderId, local_provider_id: "whisper-cpp",
-          fallback_enabled: fallbackEnabled, hybrid_fallback_order: ["local", "api"],
+          fallback_enabled: fallbackEnabled, hybrid_fallback_order: apiFirst ? ["api", "local"] : ["local", "api"],
         } },
         local_model_paths: modelPath ? { transcription: modelPath } : undefined,
         local_model_ids: { transcription: modelId },
@@ -449,6 +451,19 @@ export function TranscriptionSettingsPanel({ isOpen, onClose }: Props) {
                   );
                 })}
               </div>
+              {selectedMode === "hybrid" && (
+                <label className="grid gap-2 text-sm text-gray-200">
+                  Transcription priority
+                  <select
+                    className="rounded-md border border-surface-border bg-surface px-3 py-2"
+                    value={apiFirst ? "api" : "local"}
+                    onChange={event => setApiFirst(event.target.value === "api")}
+                  >
+                    <option value="local">Local first</option>
+                    <option value="api">API first</option>
+                  </select>
+                </label>
+              )}
               <label className="flex items-center justify-between gap-4 rounded-lg border border-surface-border bg-surface px-3 py-2 text-sm text-gray-200">
                 <span>Allow fallback when the selected transcription route fails</span>
                 <input

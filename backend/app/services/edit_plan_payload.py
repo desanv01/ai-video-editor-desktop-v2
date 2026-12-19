@@ -11,6 +11,7 @@ from services.layout_planner import layout_planning_summary, plan_layout_cues
 from services.editorial_plan import (
     layout_cues_from_editorial_blocks,
     normalize_editorial_blocks,
+    overlay_editorial_blocks,
     slide_cues_from_editorial_blocks,
 )
 
@@ -100,7 +101,7 @@ def normalize_plan_payload(plan_json: Any) -> dict[str, Any]:
             "segments": list(plan_json or []) if isinstance(plan_json, list) else [],
         }
 
-    metadata = _dict_value(payload.get("metadata"))
+    metadata = dict(_dict_value(payload.get("metadata")))
     if legacy_version and legacy_version != EDIT_PLAN_SCHEMA_VERSION:
         metadata.setdefault("compatible_from_schema_version", legacy_version)
     metadata.setdefault("created_by", "ai-video-editor")
@@ -156,12 +157,23 @@ def normalize_plan_payload(plan_json: Any) -> dict[str, Any]:
         payload["editorial_blocks"] = migrated_blocks
         has_authoritative_editorial_blocks = bool(migrated_blocks)
     if has_authoritative_editorial_blocks and payload["editorial_blocks"]:
-        payload["slide_cues"] = slide_cues_from_editorial_blocks(payload["editorial_blocks"])
+        blocks = payload["editorial_blocks"]
+        payload["slide_cues"] = slide_cues_from_editorial_blocks(blocks)
         payload["layout_cues"] = layout_cues_from_editorial_blocks(
-            payload["editorial_blocks"],
-            base_cues=payload["layout_cues"],
+            blocks,
+            base_cues=(_dict_value(payload.get("visual_analysis")).get("layout_baseline_cues")
+                       or payload["layout_cues"]),
             duration_seconds=_payload_duration_seconds(payload),
         )
+        render_plan = _dict_value(payload.get("render_plan"))
+        if render_plan:
+            payload["render_plan"] = {
+                **render_plan,
+                **{
+                    key: _remap_render_cue_blocks(render_plan[key], blocks)
+                    for key in ("slide_cues", "layout_cues") if isinstance(render_plan.get(key), list)
+                },
+            }
     payload["polish_actions"] = normalize_polish_actions(payload.get("polish_actions", []))
     payload.setdefault("export_metadata", _default_export_metadata())
     payload["export_metadata"] = _dict_value(payload.get("export_metadata"))
@@ -169,8 +181,28 @@ def normalize_plan_payload(plan_json: Any) -> dict[str, Any]:
     payload["export_metadata"].setdefault("artifacts", [])
     payload["export_metadata"].setdefault("target_presets", [])
     payload["export_metadata"].setdefault("updated_at", None)
+    _set_layout_review_summary(payload)
 
     return payload
+
+
+def _remap_render_cue_blocks(cues: list[Any], blocks: list[dict[str, Any]]) -> list[Any]:
+    result = []
+    for cue in cues:
+        if not isinstance(cue, dict) or not cue.get("editorial_block_id"):
+            result.append(cue)
+            continue
+        start = _bounded_float(cue.get("start_time"), default=0.0, minimum=0.0, maximum=float("inf"))
+        end = _bounded_float(cue.get("end_time"), default=start, minimum=start, maximum=float("inf"))
+        candidates = ((min(end, block["end_time"]) - max(start, block["start_time"]),
+                       block["id"] == cue["editorial_block_id"], block) for block in blocks)
+        overlap, _, block = max(candidates, key=lambda item: item[:2])
+        if overlap > 0:
+            cue = {**cue, "editorial_block_id": block["id"]}
+            if "planning_status" in cue:
+                cue.update(review_required=block["review_required"], planning_status=block["planning_status"])
+        result.append(cue)
+    return result
 
 
 def build_edit_plan_payload(
@@ -243,7 +275,10 @@ def update_layout_cues(
         list(layout_cues or []),
         duration_seconds=_payload_duration_seconds(normalized),
     )
-    normalized["layout_cues"] = cues
+    if normalized["editorial_blocks"] and cues:
+        normalized = _apply_timed_cue_overrides(normalized, cues, source=source, layout=True)
+    else:
+        normalized["layout_cues"] = cues
     normalized["metadata"] = {
         **_dict_value(normalized.get("metadata")),
         "layout_planning": {
@@ -303,6 +338,8 @@ def update_slide_cues(
         })
     cues.sort(key=lambda cue: cue["start_time"])
     normalized["slide_cues"] = cues
+    if normalized["editorial_blocks"] and cues:
+        normalized = _apply_timed_cue_overrides(normalized, cues, source=source, layout=False)
     metadata = _dict_value(normalized.get("metadata"))
     metadata["slide_planning"] = {
         "cue_count": len(cues),
@@ -318,37 +355,147 @@ def update_editorial_blocks(
     editorial_blocks: Iterable[dict[str, Any]],
     *,
     source: str = "teacher_editorial_override",
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     """Replace the authoritative semantic blocks and refresh compatibility cues."""
     normalized = normalize_plan_payload(payload)
+    _check_layout_revision(normalized, expected_revision)
     duration = _payload_duration_seconds(normalized)
-    blocks = normalize_editorial_blocks(list(editorial_blocks or []), duration_seconds=duration)
-    if source.startswith("teacher"):
-        blocks = [
-            {
-                **block,
-                "source": str(block.get("source") or source),
-                "teacher_modified": bool(block.get("teacher_modified", False) or str(block.get("source") or "").startswith("teacher")),
-            }
-            for block in blocks
-        ]
+    decisions = list(editorial_blocks or [])
+    visual = dict(normalized.get("visual_analysis") or {})
+    original = visual.get("editorial_blocks") or [
+        block for block in normalized["editorial_blocks"] if not block.get("teacher_modified")
+    ]
+    previous = normalized["editorial_blocks"]
+    if source.startswith(("teacher", "manual")):
+        if original and not visual.get("editorial_blocks"):
+            visual["editorial_blocks"] = original
+        if not visual.get("layout_baseline_cues"):
+            visual["layout_baseline_cues"] = [
+                cue for cue in normalized["layout_cues"]
+                if not str(cue.get("source") or "").startswith(("teacher", "manual"))
+            ]
+        normalized["visual_analysis"] = visual
+        resolved = []
+        for block in decisions:
+            if not isinstance(block, dict):
+                continue
+            if block.get("restore_ai"):
+                start, end = float(block.get("start_time") or 0), float(block.get("end_time") or 0)
+                restored = [
+                    {**candidate, "start_time": max(start, float(candidate["start_time"])),
+                     "end_time": min(end, float(candidate["end_time"]))}
+                    for candidate in original
+                    if float(candidate["start_time"]) < end and float(candidate["end_time"]) > start
+                ]
+                resolved.extend(restored or [{
+                    **block, "restore_ai": False, "teacher_modified": False,
+                    "source": "agent4_editorial_plan", "slide_id": None, "slide_index": None,
+                    "slide_relation": "unrelated", "layout_style": {}, "review_required": True,
+                    "planning_status": "needs_review", "confidence": 0,
+                    "reason": "No AI recommendation covers this interval. Confirm its layout.",
+                }])
+            else:
+                resolved.append(block)
+        blocks = normalize_editorial_blocks(resolved, duration_seconds=duration)
+    else:
+        blocks = overlay_editorial_blocks(
+            normalize_editorial_blocks(decisions, duration_seconds=duration),
+            [block for block in normalized["editorial_blocks"] if block.get("teacher_modified")],
+            duration_seconds=duration,
+        )
+    history = dict(_dict_value(normalized.get("layout_history")))
+    if blocks != previous or not source.startswith(("teacher", "manual")):
+        history["revision"] = normalized["metadata"]["layout_review"]["revision"] + 1
+        history["undo"] = ([*history.get("undo", []), previous][-12:]
+                           if source.startswith(("teacher", "manual")) else [])
+        history["redo"] = []
+        normalized["layout_history"] = history
+    return _apply_layout_blocks(normalized, blocks, source)
+
+
+def restore_editorial_history(payload: dict, action: str, expected_revision: int | None) -> dict:
+    normalized = normalize_plan_payload(payload)
+    _check_layout_revision(normalized, expected_revision)
+    history = dict(_dict_value(normalized.get("layout_history")))
+    entries = list(history.get(action, []))
+    if not entries:
+        raise ValueError(f"No Layout change to {action}.")
+    other = "redo" if action == "undo" else "undo"
+    blocks = entries.pop()
+    history[action] = entries
+    history[other] = [*history.get(other, []), normalized["editorial_blocks"]][-12:]
+    history["revision"] = normalized["metadata"]["layout_review"]["revision"] + 1
+    normalized["layout_history"] = history
+    return _apply_layout_blocks(normalized, blocks, f"teacher_{action}")
+
+
+def _check_layout_revision(payload: dict, expected_revision: int | None) -> None:
+    if expected_revision is not None and expected_revision != payload["metadata"]["layout_review"]["revision"]:
+        raise ValueError("Layout changed. Reload the plan and try again.")
+
+
+def _set_layout_review_summary(payload: dict) -> None:
+    blocks = payload["editorial_blocks"]
+    history = _dict_value(payload.get("layout_history"))
+    outstanding = [block["id"] for block in blocks if block.get("review_required")]
+    metadata = payload["metadata"]
+    metadata["layout_review"] = {
+        "revision": history.get("revision", 0), "total": len(blocks),
+        "confirmed": len(blocks) - len(outstanding), "outstanding": len(outstanding),
+        "outstanding_block_ids": outstanding,
+        "can_undo": bool(history.get("undo")), "can_redo": bool(history.get("redo")),
+    }
+    if outstanding and isinstance(metadata.get("workflow_progress"), dict):
+        progress = dict(metadata["workflow_progress"])
+        progress["completed_steps"] = [step for step in (progress.get("completed_steps") or []) if step != "layout"]
+        metadata["workflow_progress"] = progress
+
+
+def _apply_layout_blocks(normalized: dict, blocks: list[dict], source: str) -> dict:
+    visual = _dict_value(normalized.get("visual_analysis"))
+    duration = _payload_duration_seconds(normalized)
     normalized["editorial_blocks"] = blocks
     normalized["slide_cues"] = slide_cues_from_editorial_blocks(blocks)
     normalized["layout_cues"] = layout_cues_from_editorial_blocks(
         blocks,
-        base_cues=normalized.get("layout_cues", []),
+        base_cues=visual.get("layout_baseline_cues") or normalized.get("layout_cues", []),
         duration_seconds=duration,
     )
     metadata = _dict_value(normalized.get("metadata"))
     metadata["editorial_planning"] = {
+        **_dict_value(metadata.get("editorial_planning")),
         "block_count": len(blocks),
         "lecturer_only_count": sum(1 for block in blocks if block.get("slide_index") is None),
         "slide_related_count": sum(1 for block in blocks if block.get("slide_index") is not None),
+        "review_required_count": sum(1 for block in blocks if block.get("review_required")),
         "last_updated_by": source,
         "updated_at": _utc_now(),
     }
     normalized["metadata"] = metadata
+    _set_layout_review_summary(normalized)
     return normalized
+
+
+def _apply_timed_cue_overrides(payload, cues, *, source, layout):
+    duration = _payload_duration_seconds(payload)
+    base = payload["editorial_blocks"]
+    overrides = []
+    for cue in cues:
+        for block in base:
+            start = max(block["start_time"], cue["start_time"])
+            end = min(block["end_time"], cue.get("end_time") or block["end_time"])
+            if end - start < 0.05:
+                continue
+            changes = ({"layout": cue["layout"], "layout_style": cue} if layout else {
+                "slide_index": cue.get("slide_index"), "slide_id": cue.get("slide_id"),
+                "source_asset_id": cue.get("source_asset_id"), "source_reference_index": cue.get("source_reference_index"),
+                "slide_relevance": "direct" if cue.get("slide_index") is not None or cue.get("slide_id") else "none",
+            })
+            overrides.append({**block, **changes, "start_time": start, "end_time": end, "source": source,
+                              "teacher_modified": source.startswith("teacher") or block.get("teacher_modified", False)})
+    blocks = overlay_editorial_blocks(base, overrides, duration_seconds=duration)
+    return update_editorial_blocks(payload, blocks, source="teacher_editorial_override")
 
 
 def default_polish_actions() -> list[dict[str, Any]]:
@@ -376,6 +523,8 @@ def default_caption_policy() -> dict[str, Any]:
             "outline_color": "#000000",
             "outline_width": 2,
             "background": "transparent",
+            "background_opacity": 0.75,
+            "safe_margin_percent": 5.0,
             "max_chars_per_line": 80,
             "max_duration_per_cue": 5.0,
         },
@@ -954,6 +1103,8 @@ def _normalize_caption_style(value: Any, defaults: dict[str, Any]) -> dict[str, 
         "outline_color": _hex_color(source.get("outline_color"), defaults["outline_color"]),
         "outline_width": int(_bounded_float(source.get("outline_width"), default=defaults["outline_width"], minimum=0, maximum=8)),
         "background": _choice(source.get("background"), {"transparent", "box"}, defaults["background"]),
+        "background_opacity": _bounded_float(source.get("background_opacity"), default=defaults["background_opacity"], minimum=0, maximum=1),
+        "safe_margin_percent": _bounded_float(source.get("safe_margin_percent"), default=defaults["safe_margin_percent"], minimum=0, maximum=20),
         "max_chars_per_line": int(_bounded_float(
             source.get("max_chars_per_line"),
             default=defaults["max_chars_per_line"],

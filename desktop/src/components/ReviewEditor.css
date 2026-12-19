@@ -1,0 +1,26 @@
+.review-workspace :is(button, input, select, textarea, summary, a):focus-visible {
+  outline: 2px solid #c4b5fd;
+  outline-offset: 2px;
+}
+.review-inspector fieldset { min-inline-size: 0; }
+.review-inspector select {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-height: 36px;
+  font-size: 13px;
+}
+.review-inspector :is(button, input, select, summary) {
+  scroll-margin-block: 12px;
+}
+.review-inspector [role="alert"],
+.review-inspector [role="status"] {
+  overflow-wrap: anywhere;
+}
+.review-inspector :is(button, select, summary):not(:disabled) { cursor: pointer; }
+.review-inspector button:disabled { cursor: not-allowed; }
+.review-inspector [aria-keyshortcuts] { min-height: 40px; }
+@media (max-height: 780px) {
+  .review-inspector > aside > div:first-child > p { display: none; }
+  .review-inspector > aside > div:first-child { padding-block: 8px; }
+  .review-inspector > aside > div:first-child > div { margin-bottom: 0; }
+}

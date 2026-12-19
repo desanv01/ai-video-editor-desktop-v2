@@ -39,15 +39,19 @@ export function Timeline({
 }: Props) {
   const trackRef = useRef<HTMLDivElement>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
-  const playheadPct = duration > 0 ? (currentTime / duration) * 100 : 0;
+  const playheadPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
 
   const seekFromClientX = useCallback((clientX: number) => {
     const track = trackRef.current;
     if (!track || duration <= 0) return;
     const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return;
     const pct = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    onSeek(pct * duration);
-  }, [duration, onSeek]);
+    const target = pct * duration;
+    const selected = segments.find(segment => target >= segment.start_time && target < segment.end_time);
+    if (selected) onSelectSegment(selected);
+    onSeek(target);
+  }, [duration, onSeek, onSelectSegment, segments]);
 
   const segBars = useMemo(() => {
     if (!duration || duration === 0) return [];
@@ -130,9 +134,15 @@ export function Timeline({
             }`}
             style={{ left: `${left}%`, width: `${width}%` }}
             title={`${seg.topic_label || "Segment"} (${action})`}
-            onPointerDown={(e) => {
+            role="button"
+            tabIndex={0}
+            aria-label={`${seg.topic_label || "Segment"} · ${formatTime(seg.start_time)} · ${action}`}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" && event.key !== " ") return;
+              event.preventDefault();
+              event.stopPropagation();
               onSelectSegment(seg);
-              seekFromClientX(e.clientX);
+              onSeek(seg.start_time);
             }}
           />
         ))}
@@ -243,6 +253,7 @@ export function EditorialTimeline({
     const track = trackRef.current;
     if (!track || duration <= 0) return;
     const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return;
     const pct = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
     onSeek(pct * duration);
   }, [duration, onSeek]);
@@ -279,10 +290,8 @@ export function EditorialTimeline({
               className={`absolute top-0 h-full border-r border-black/25 ${color} ${selectedBlockId === block.id ? "z-10 ring-2 ring-inset ring-white" : ""}`}
               style={{ left: `${left}%`, width: `${width}%` }}
               title={`${block.title}: ${block.slide_index == null ? "Lecturer only" : `Slide ${block.slide_index + 1}`} (${formatTime(block.start_time)}-${formatTime(block.end_time)})`}
-              onPointerDown={(event) => {
-                event.stopPropagation();
-                onSelectBlock(block);
-              }}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={() => onSelectBlock(block)}
             />
           );
         })}

@@ -6,6 +6,7 @@ from providers.openai_compatible import (
     OpenAICompatibleChatProvider,
     OpenAIEmbeddingProvider,
 )
+from providers.interfaces import ProviderKind
 from providers.placeholders import (
     ExistingPipelineTranscriptionProvider,
     UnconfiguredLocalRuntimeProvider,
@@ -50,11 +51,11 @@ def build_provider_registry(settings) -> ProviderRegistry:
         set_default=default_asr_provider == "whisper-cpp",
     )
 
-    # DeepSeek V4 Flash — fast reasoning (Agents 2, 3)
+    # Keep the provider ID stable across upgrades of the default wire model.
     registry.register(
         OpenAICompatibleChatProvider(
             provider_id="deepseek-v4-flash",
-            label="DeepSeek V4 Flash",
+            label="DeepSeek Flash",
             provider_name="deepseek",
             api_key=settings.DEEPSEEK_API_KEY,
             base_url=settings.DEEPSEEK_BASE_URL,
@@ -62,6 +63,9 @@ def build_provider_registry(settings) -> ProviderRegistry:
         ),
         set_default=True,
     )
+    registry.register_alias(ProviderKind.CHAT, "deepseek-flash", "deepseek-v4-flash")
+    registry.register_alias(ProviderKind.CHAT, "deepseek-chat", "deepseek-v4-flash")
+    registry.register_alias(ProviderKind.CHAT, "deepseek-reasoner", "deepseek-v4-flash")
 
     # DeepSeek V4 Pro — strongest reasoning (Agent 5)
     registry.register(
@@ -71,7 +75,7 @@ def build_provider_registry(settings) -> ProviderRegistry:
             provider_name="deepseek",
             api_key=settings.DEEPSEEK_API_KEY,
             base_url=settings.DEEPSEEK_BASE_URL,
-            default_model=settings.AGENT5_MODEL,  # deepseek-v4-pro from .env
+            default_model=settings.AGENT5_MODEL,
         ),
     )
 

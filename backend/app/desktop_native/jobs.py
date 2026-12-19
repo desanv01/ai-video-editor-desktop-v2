@@ -14,6 +14,17 @@ from typing import Any
 
 ACTIVE_JOB_STATUSES = frozenset({"queued", "running", "cancel_requested"})
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
+ANALYSIS_KIND = "analysis"
+ANALYSIS_VIDEO_STATUSES = frozenset({"PROCESSING", "TRANSCRIBING", "ANALYZING", "PLANNING"})
+ANALYSIS_TERMINAL_ERRORS = {
+    "interrupted": "Processing was interrupted. Your video and course materials are safe. Resume or retry processing.",
+    "cancelled": "Processing was cancelled. Your video and course materials are safe.",
+    "failed": "Processing could not finish. Review the failed stage and retry processing.",
+}
+_ANALYSIS_SELECT = (
+    "SELECT j.*, a.video_id, a.project_id, a.attempt, a.owner "
+    "FROM desktop_analysis_attempts a JOIN desktop_jobs j ON a.job_id = j.job_id "
+)
 
 
 def _now() -> str:
@@ -78,6 +89,14 @@ class DurableJobStore:
                 );
                 CREATE INDEX IF NOT EXISTS ix_desktop_job_events_job_id
                     ON desktop_job_events(job_id, event_id);
+                CREATE TABLE IF NOT EXISTS desktop_analysis_attempts (
+                    job_id TEXT PRIMARY KEY REFERENCES desktop_jobs(job_id) ON DELETE CASCADE,
+                    video_id TEXT NOT NULL,
+                    project_id TEXT,
+                    attempt INTEGER NOT NULL,
+                    owner TEXT,
+                    UNIQUE(video_id, attempt)
+                );
                 """
             )
 
@@ -131,7 +150,8 @@ class DurableJobStore:
         with self._lock, self._session() as connection:
             connection.execute("BEGIN IMMEDIATE")
             exists = connection.execute(
-                "SELECT 1 FROM desktop_jobs WHERE job_id = ?", (job_id,)
+                "SELECT 1 FROM desktop_jobs WHERE job_id = ? "
+                "AND job_id NOT IN (SELECT job_id FROM desktop_analysis_attempts)", (job_id,)
             ).fetchone()
             if exists is None:
                 connection.rollback()
@@ -160,7 +180,8 @@ class DurableJobStore:
         with self._lock, self._session() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if connection.execute(
-                "SELECT 1 FROM desktop_jobs WHERE job_id = ?", (job_id,)
+                "SELECT 1 FROM desktop_jobs WHERE job_id = ? "
+                "AND job_id NOT IN (SELECT job_id FROM desktop_analysis_attempts)", (job_id,)
             ).fetchone() is None:
                 connection.rollback()
                 raise KeyError(f"Unknown native job: {job_id}")
@@ -225,8 +246,10 @@ class DurableJobStore:
         now = _now()
         with self._lock, self._session() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            analysis_count = self._recover_analysis(connection)
             rows = connection.execute(
-                "SELECT job_id FROM desktop_jobs WHERE status IN ('queued', 'running', 'cancel_requested')"
+                "SELECT job_id FROM desktop_jobs WHERE status IN ('queued', 'running', 'cancel_requested') "
+                "AND job_id NOT IN (SELECT job_id FROM desktop_analysis_attempts)"
             ).fetchall()
             for row in rows:
                 job_id = row["job_id"]
@@ -241,4 +264,181 @@ class DurableJobStore:
                     (job_id, _json({"status": "interrupted"}), now),
                 )
             connection.commit()
-        return len(rows)
+        return analysis_count + len(rows)
+
+    @staticmethod
+    def _event(connection, job_id: str, event_type: str, payload: dict, now: str) -> None:
+        connection.execute(
+            "INSERT INTO desktop_job_events (job_id, event_type, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (job_id, event_type, _json(payload), now),
+        )
+
+    @staticmethod
+    def _analysis_row(connection, video_id: str) -> sqlite3.Row | None:
+        return connection.execute(
+            _ANALYSIS_SELECT + "WHERE a.video_id = ? ORDER BY a.attempt DESC LIMIT 1", (video_id,)
+        ).fetchone()
+
+    def latest_analysis(self, video_id: str) -> dict[str, Any] | None:
+        with self._session() as connection:
+            return self._row(self._analysis_row(connection, video_id))
+
+    def _insert_analysis(
+        self, connection, video: sqlite3.Row, previous: sqlite3.Row | None,
+        *, owner: str | None, resume: bool,
+    ) -> str:
+        job_id = str(uuid.uuid4())
+        now = _now()
+        state = "queued" if owner else "interrupted"
+        attempt = previous["attempt"] + 1 if previous else 1
+        checkpoints = json.loads(previous["result_json"] or "{}").get("checkpoints", {}) if previous and resume else {}
+        payload = {"video_id": video["id"], "project_id": video["project_id"], "attempt": attempt}
+        result = {"checkpoints": checkpoints}
+        if previous and resume:
+            result["resumed_from_attempt_id"] = previous["job_id"]
+        if not owner:
+            result["completed_at"] = now
+            result["progress"] = {"current_step": video["status"].lower()}
+        connection.execute(
+            "INSERT INTO desktop_jobs "
+            "(job_id, kind, status, payload_json, result_json, error, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (job_id, ANALYSIS_KIND, state, _json(payload), _json(result), ANALYSIS_TERMINAL_ERRORS.get(state), now, now),
+        )
+        connection.execute(
+            "INSERT INTO desktop_analysis_attempts (job_id, video_id, project_id, attempt, owner) VALUES (?, ?, ?, ?, ?)",
+            (job_id, video["id"], video["project_id"], attempt, owner),
+        )
+        self._event(connection, job_id, "created" if owner else "recovered", {**payload, "status": state}, now)
+        return job_id
+
+    @staticmethod
+    def _set_analysis_video(connection, video_id: str, status: str, error: str | None) -> None:
+        connection.execute(
+            "UPDATE videos SET status = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (status, error, video_id),
+        )
+
+    def queue_analysis(self, video_id: str, owner: str, *, resume: bool) -> tuple[str, dict | None]:
+        """Check the live attempt and enqueue a replacement in the same write transaction."""
+        with self._lock, self._session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            video = connection.execute(
+                "SELECT id, project_id, UPPER(status) AS status FROM videos WHERE id = ?", (video_id,)
+            ).fetchone()
+            if video is None:
+                return "missing", None
+            previous = self._analysis_row(connection, video_id)
+            if previous and previous["status"] in ACTIVE_JOB_STATUSES:
+                return "already_running", self._row(previous)
+            if video["status"] in {"RENDERING", "AWAITING_REVIEW", "COMPLETED"}:
+                return video["status"].lower(), self._row(previous)
+            self._insert_analysis(connection, video, previous, owner=owner, resume=resume)
+            self._set_analysis_video(connection, video_id, "PROCESSING", None)
+            result = self._row(self._analysis_row(connection, video_id))
+            connection.commit()
+        return "processing", result
+
+    def request_analysis_cancel(self, video_id: str, owner: str) -> dict | None:
+        now = _now()
+        with self._lock, self._session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._analysis_row(connection, video_id)
+            if row is None or row["owner"] != owner or row["status"] not in ACTIVE_JOB_STATUSES:
+                return None
+            if row["status"] != "cancel_requested":
+                connection.execute(
+                    "UPDATE desktop_jobs SET status = 'cancel_requested', updated_at = ? WHERE job_id = ?",
+                    (now, row["job_id"]),
+                )
+                self._event(connection, row["job_id"], "cancel_requested", {"status": "cancel_requested"}, now)
+            result = self._row(self._analysis_row(connection, video_id))
+            connection.commit()
+        return result
+
+    def update_analysis(
+        self, job_id: str, owner: str, *, progress: dict | None = None,
+        checkpoint: tuple[str, dict | None] | None = None,
+        running: bool = False,
+    ) -> None:
+        now = _now()
+        with self._lock, self._session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(_ANALYSIS_SELECT + "WHERE a.job_id = ? AND a.owner = ?", (job_id, owner)).fetchone()
+            if row is None or row["status"] not in ACTIVE_JOB_STATUSES:
+                return
+            state = row["status"]
+            result = json.loads(row["result_json"] or "{}")
+            if running and state == "queued":
+                state = "running"
+                result["started_at"] = now
+                self._event(connection, job_id, "started", {"status": state}, now)
+            if progress is not None:
+                result["progress"] = progress
+            result["last_heartbeat_at"] = now
+            if checkpoint is not None:
+                step, data = checkpoint
+                result["checkpoints"][step] = data or {}
+                self._event(connection, job_id, "checkpoint", {"stage": step}, now)
+            connection.execute(
+                "UPDATE desktop_jobs SET status = ?, result_json = ?, updated_at = ? WHERE job_id = ?",
+                (state, _json(result), now, job_id),
+            )
+            connection.commit()
+
+    def _end_analysis(self, connection, row: sqlite3.Row, state: str, *, progress: dict | None = None,
+                      error: str | None = None) -> None:
+        now = _now()
+        job_id = row["job_id"]
+        result = json.loads(row["result_json"] or "{}")
+        if progress is not None:
+            result["progress"] = progress
+        result["completed_at"] = now
+        if state == "completed" and not connection.execute(
+            "SELECT 1 FROM edit_plans WHERE video_id = ?", (row["video_id"],)
+        ).fetchone():
+            state = "failed"
+        failure = (error if state == "failed" else None) or ANALYSIS_TERMINAL_ERRORS.get(state)
+        connection.execute(
+            "UPDATE desktop_jobs SET status = ?, result_json = ?, error = ?, updated_at = ? WHERE job_id = ?",
+            (state, _json(result), failure, now, job_id),
+        )
+        self._set_analysis_video(
+            connection, row["video_id"], "AWAITING_REVIEW" if state == "completed" else "FAILED", failure,
+        )
+        self._event(connection, job_id, state, {"status": state}, now)
+
+    def finish_analysis(self, job_id: str, owner: str, state: str, *, progress: dict | None = None,
+                        error: str | None = None) -> None:
+        with self._lock, self._session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(_ANALYSIS_SELECT + "WHERE a.job_id = ? AND a.owner = ?", (job_id, owner)).fetchone()
+            if row is None or row["status"] not in ACTIVE_JOB_STATUSES:
+                return
+            if row["status"] == "cancel_requested" and state != "interrupted":
+                state = "cancelled"
+            self._end_analysis(connection, row, state, progress=progress, error=error)
+            connection.commit()
+
+    def _recover_analysis(self, connection) -> int:
+        """Run before serving the native API, when no prior engine tasks can own work."""
+        if not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'videos'"
+        ).fetchone():
+            return 0
+        inflight = connection.execute(
+            _ANALYSIS_SELECT + "WHERE j.status IN ('queued', 'running', 'cancel_requested')"
+        ).fetchall()
+        for row in inflight:
+            self._end_analysis(connection, row, "interrupted")
+        stages = sorted(ANALYSIS_VIDEO_STATUSES)
+        orphaned = connection.execute(
+            "SELECT id, project_id, UPPER(status) AS status FROM videos WHERE UPPER(status) IN (?, ?, ?, ?)",
+            stages,
+        ).fetchall()
+        for video in orphaned:
+            previous = self._analysis_row(connection, video["id"])
+            self._insert_analysis(connection, video, previous, owner=None, resume=True)
+            self._set_analysis_video(connection, video["id"], "FAILED", ANALYSIS_TERMINAL_ERRORS["interrupted"])
+        return len(inflight) + len(orphaned)

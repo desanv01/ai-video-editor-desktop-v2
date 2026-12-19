@@ -177,6 +177,7 @@ def start_render_job(job_id: str | None, video_id: str) -> dict[str, Any]:
     _update_job(
         job,
         status="running",
+        _started_monotonic=time.monotonic(),
         phase="preparing",
         phase_label="Preparing render inputs",
         message="Loading approved edit plan and timeline",
@@ -213,20 +214,31 @@ def update_render_job(
     job = _resolve_or_create_job(job_id, video_id)
     if job.get("status") == "queued":
         job["status"] = "running"
+    if job.get("status") in TERMINAL_RENDER_JOB_STATUSES or job.get("cancel_requested"):
+        return snapshot_render_job(job)
     updates: dict[str, Any] = {}
+    phase_changed = phase is not None and phase != job.get("phase")
     if progress_percent is not None:
-        updates["progress_percent"] = _clamp_progress(progress_percent)
+        updates["progress_percent"] = max(
+            _clamp_progress(progress_percent), float(job.get("progress_percent") or 0.0)
+        )
     if phase is not None:
         updates["phase"] = phase
     if phase_label is not None:
         updates["phase_label"] = phase_label
     if message is not None:
         updates["message"] = message
-    if details:
+    if details or phase_changed:
         merged = dict(job.get("details") or {})
-        merged.update(details)
+        if phase_changed:
+            merged.update(eta_seconds=None, eta_scope=None, retrying=False)
+        merged.update(details or {})
         updates["details"] = merged
-    _update_job(job, **updates)
+    now = time.monotonic()
+    persist = phase_changed or now - float(job.get("_last_progress_save") or 0.0) >= 2
+    if persist:
+        updates["_last_progress_save"] = now
+    _update_job(job, persist=persist, **updates)
     return snapshot_render_job(job)
 
 
@@ -310,10 +322,13 @@ def snapshot_render_job(job: dict[str, Any] | None) -> dict[str, Any] | None:
     snapshot = {
         key: value
         for key, value in job.items()
-        if key not in {"_started_monotonic"}
+        if not key.startswith("_")
     }
     snapshot["elapsed_seconds"] = _elapsed_seconds(job)
     snapshot["cancellable"] = snapshot.get("status") in ACTIVE_RENDER_JOB_STATUSES
+    snapshot["eta_seconds"] = (
+        (snapshot.get("details") or {}).get("eta_seconds") if snapshot.get("status") == "running" else None
+    )
     return snapshot
 
 
@@ -327,11 +342,12 @@ def _resolve_or_create_job(job_id: str | None, video_id: str) -> dict[str, Any]:
     return _render_jobs_by_id[created["job_id"]]
 
 
-def _update_job(job: dict[str, Any], **updates: Any) -> None:
+def _update_job(job: dict[str, Any], *, persist: bool = True, **updates: Any) -> None:
     job.update(updates)
     job["updated_at"] = _utc_now()
     job["elapsed_seconds"] = _elapsed_seconds(job)
-    _save_render_jobs_to_store()
+    if persist:
+        _save_render_jobs_to_store()
 
 
 def _elapsed_seconds(job: dict[str, Any]) -> float:
@@ -373,7 +389,7 @@ def _save_render_jobs_to_store() -> None:
             job_id: {
                 key: value
                 for key, value in job.items()
-                if key != "_started_monotonic"
+                if not key.startswith("_")
             }
             for job_id, job in _render_jobs_by_id.items()
         }

@@ -67,9 +67,9 @@ class Settings(BaseSettings):
 
     # ── LLM Configuration (per-agent) ──
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
-    AGENT2_MODEL: str = "deepseek-v4-flash"     # Content Understanding — V4 Flash (fast reasoning)
-    AGENT3_MODEL: str = "deepseek-v4-flash"     # Fluency Detection — V4 Flash
-    AGENT5_MODEL: str = "deepseek-v4-pro"       # Edit Planner — V4 Pro (strongest reasoning)
+    AGENT2_MODEL: str = "deepseek-flash"        # Content Understanding
+    AGENT3_MODEL: str = "deepseek-flash"        # Fluency Detection
+    AGENT5_MODEL: str = "deepseek-v4-pro"       # Edit Planner
 
     # AI Provider Mode Configuration
     AI_PROCESSING_MODE: str = "hybrid"          # "api", "local", or "hybrid"

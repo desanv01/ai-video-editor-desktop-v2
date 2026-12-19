@@ -5,16 +5,20 @@ This is the core "tool" layer that MCP servers and agents call.
 
 import asyncio
 import json
+import math
 import logging
 import os
 import re
 import subprocess
 from collections import Counter
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, List, Tuple, Optional
 from config import settings
 from services.tooling import ffmpeg_binary, ffprobe_binary
 
 logger = logging.getLogger(__name__)
+_verified_h264_encoder: ContextVar[str | None] = ContextVar("verified_h264_encoder", default=None)
 
 
 class FFmpegService:
@@ -29,6 +33,11 @@ class FFmpegService:
         return f"[earlier FFmpeg output omitted]\n{message[-limit:]}"
 
     @staticmethod
+    def _check_command_size(cmd: list[str]) -> None:
+        if os.name == "nt" and len(subprocess.list2cmdline(cmd).encode("utf-16-le")) // 2 >= 32767:
+            raise ValueError("FFmpeg operation exceeds the Windows command-line limit")
+
+    @staticmethod
     async def _run_process(
         cmd: list[str],
         *,
@@ -37,25 +46,27 @@ class FFmpegService:
         cancel_check: Callable[[], None] | None = None,
         allow_failure: bool = False,
     ) -> tuple[bytes, bytes, int]:
+        FFmpegService._check_command_size(cmd)
+        if cancel_check:
+            cancel_check()
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
         communicate_task = asyncio.create_task(proc.communicate())
-
-        while not communicate_task.done():
-            await asyncio.wait({communicate_task}, timeout=0.2)
-            if communicate_task.done():
-                break
-            if cancel_check:
-                try:
+        try:
+            while not communicate_task.done():
+                await asyncio.wait({communicate_task}, timeout=0.2)
+                if cancel_check:
                     cancel_check()
-                except Exception:
-                    if proc.returncode is None:
-                        proc.kill()
-                    await communicate_task
-                    raise
-
-        stdout, stderr = await communicate_task
+            stdout, stderr = await communicate_task
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await communicate_task
+            raise
         if proc.returncode != 0 and not allow_failure:
             message = FFmpegService._stderr_message(stderr, stderr_limit)
             raise RuntimeError(f"{error_prefix}: {message}")
@@ -164,13 +175,17 @@ class FFmpegService:
             if not rate:
                 return 0.0
             try:
-                numerator, denominator = str(rate).split("/", 1)
-                denominator_value = float(denominator)
-                if denominator_value == 0:
-                    return 0.0
-                return float(numerator) / denominator_value
-            except (TypeError, ValueError):
+                numerator, _, denominator = str(rate).partition("/")
+                value = float(numerator) / float(denominator or 1)
+                return value if math.isfinite(value) and value > 0 else 0.0
+            except (TypeError, ValueError, ZeroDivisionError):
                 return 0.0
+
+        frame_count = stream_int(video_stream, "nb_frames")
+        video_duration = stream_float(video_stream, "duration")
+        average_fps = fps_value(video_stream.get("avg_frame_rate"))
+        measured_fps = frame_count / video_duration if frame_count and video_duration > 0 else 0.0
+        nominal_fps = fps_value(video_stream.get("r_frame_rate"))
 
         return {
             "duration": float(fmt.get("duration", 0)),
@@ -181,24 +196,27 @@ class FFmpegService:
             "audio_tags": audio_stream.get("tags", {}),
             "width": int(video_stream.get("width", 0)),
             "height": int(video_stream.get("height", 0)),
-            "fps": fps_value(video_stream.get("r_frame_rate")),
+            "fps": average_fps or measured_fps or nominal_fps,
             "video_codec": video_stream.get("codec_name", ""),
             "audio_codec": audio_stream.get("codec_name", ""),
             "audio_sample_rate": int(audio_stream.get("sample_rate", 0)),
             "has_video": bool(video_stream),
             "has_audio": bool(audio_stream),
-            "video_duration": stream_float(video_stream, "duration"),
+            "video_duration": video_duration,
             "audio_duration": stream_float(audio_stream, "duration"),
             "video_bit_rate": stream_int(video_stream, "bit_rate"),
             "audio_bit_rate": stream_int(audio_stream, "bit_rate"),
-            "video_frame_count": stream_int(video_stream, "nb_frames"),
+            "video_frame_count": frame_count,
         }
 
     @staticmethod
-    async def extract_audio(video_path: str, output_path: str, format: str = "wav") -> str:
+    async def extract_audio(
+        video_path: str, output_path: str, format: str = "wav", *,
+        on_progress: Callable[[float], None] | None = None, timeout: float | None = None,
+    ) -> str:
         """Extract audio track from video file."""
         cmd = [
-            ffmpeg_binary(), "-i", video_path,
+            ffmpeg_binary(), "-nostdin", "-v", "error", "-progress", "pipe:1", "-i", video_path,
             "-vn",                          # no video
             "-acodec", "pcm_s16le" if format == "wav" else "libmp3lame",
             "-ar", "16000",                 # 16kHz — optimal for Whisper
@@ -206,13 +224,55 @@ class FFmpegService:
             "-y",                           # overwrite
             output_path
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        _, stderr = await proc.communicate()
+        async def drain_progress(proc):
+            async for line in proc.stdout:
+                if on_progress and line.startswith(b"out_time_us="):
+                    value = line.partition(b"=")[2].strip()
+                    if value.isdigit():
+                        on_progress(int(value) / 1_000_000)
+            await proc.wait()
 
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        ))
+        proc = None
+        drain = None
+        try:
+            async with asyncio.timeout(timeout):
+                proc = await asyncio.shield(launch)
+                drain = asyncio.create_task(drain_progress(proc))
+                await asyncio.shield(drain)
+        except (asyncio.CancelledError, Exception) as error:
+            async def cleanup():
+                child = proc if proc is not None else await launch
+                if child.returncode is None:
+                    try:
+                        child.kill()
+                    except ProcessLookupError:
+                        pass
+                if drain is None or drain.done():
+                    await child.communicate()
+                else:
+                    await drain
+
+            owner = asyncio.create_task(cleanup())
+            while not owner.done():
+                try:
+                    await asyncio.shield(owner)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not owner.cancelled():
+                owner.exception()
+            if isinstance(error, asyncio.CancelledError) or asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            if isinstance(error, TimeoutError):
+                raise RuntimeError("Audio extraction reached its time limit.") from None
+            raise RuntimeError("Could not extract audio from the source video.") from None
         if proc.returncode != 0:
-            raise RuntimeError(f"Audio extraction failed: {stderr.decode()}")
+            raise RuntimeError("Could not extract audio from the source video.")
 
         return output_path
 
@@ -224,14 +284,42 @@ class FFmpegService:
     ) -> List[dict]:
         """Detect silent regions using ffmpeg silencedetect filter."""
         cmd = [
-            ffmpeg_binary(), "-i", audio_path,
+            ffmpeg_binary(), "-nostdin", "-i", audio_path,
             "-af", f"silencedetect=noise={threshold_db}dB:d={min_duration}",
             "-f", "null", "-"
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        _, stderr = await proc.communicate()
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        ))
+        communicate = None
+        try:
+            proc = await asyncio.shield(launch)
+            communicate = asyncio.create_task(proc.communicate())
+            _, stderr = await asyncio.shield(communicate)
+        except asyncio.CancelledError:
+            async def cleanup():
+                proc = await launch
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                if communicate is None:
+                    await proc.communicate()
+                else:
+                    await communicate
+
+            owner = asyncio.create_task(cleanup())
+            while not owner.done():
+                try:
+                    await asyncio.shield(owner)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not owner.cancelled():
+                owner.exception()
+            raise
 
         output = stderr.decode()
         silences = []
@@ -333,7 +421,7 @@ class FFmpegService:
         # ── Output ───────────────────────────────────────────────────────
         cmd.extend(["-movflags", "+faststart", "-y", output_path])
 
-        await FFmpegService._run_process(
+        await FFmpegService._run_process_with_encoder_fallback(
             cmd,
             error_prefix="Accurate trim failed",
             cancel_check=cancel_check,
@@ -1081,7 +1169,24 @@ class FFmpegService:
         return ["-c:v", "libx264", "-preset", encoder_preset or "veryfast", *FFmpegService._video_quality_args(video_bitrate)]
 
     @staticmethod
+    @asynccontextmanager
+    async def verified_video_encoder():
+        """Use a working encoder for an export and its nested rendering passes."""
+        if _verified_h264_encoder.get() is not None:
+            yield
+            return
+        encoder = await FFmpegService.resolve_video_encoder()
+        token = _verified_h264_encoder.set(encoder)
+        try:
+            yield
+        finally:
+            _verified_h264_encoder.reset(token)
+
+    @staticmethod
     def _preferred_h264_encoder() -> str | None:
+        verified = _verified_h264_encoder.get()
+        if verified is not None:
+            return None if verified == "libx264" else verified
         mode = str(getattr(settings, "FFMPEG_HARDWARE_ACCELERATION", "auto") or "auto").strip().lower()
         if mode in {"off", "none", "false", "cpu", "libx264"}:
             logger.info("FFmpeg HW acceleration explicitly disabled (mode=%s) — using CPU libx264", mode)
@@ -1178,14 +1283,14 @@ class FFmpegService:
                 ffmpeg_binary(), "-y",
                 "-f", "lavfi", "-i", f"testsrc2=size=128x128:rate=1:d=1",
                 "-c:v", encoder_name,
-                "-preset", "p1" if encoder_name == "h264_nvenc" else "veryfast",
-                "-t", "1",
+                "-pix_fmt", "yuv420p", "-frames:v", "1",
                 "-f", "null", "-",
             ]
-            stdout, stderr, code = await FFmpegService._run_process(
-                test_cmd,
-                error_prefix=f"Test encode with {encoder_name}",
-                allow_failure=True,
+            _, stderr, code = await asyncio.wait_for(
+                FFmpegService._run_process(
+                    test_cmd, error_prefix=f"Test encode with {encoder_name}", allow_failure=True,
+                ),
+                timeout=15,
             )
             if code == 0:
                 result["verified"] = True
@@ -1276,6 +1381,9 @@ class FFmpegService:
             "-qp_b",
             "-quality",
             "-rc",
+            "-hwaccel",
+            "-hwaccel_output_format",
+            "-hwaccel_device",
         }
         for index, part in enumerate(cmd):
             if skip_next:
@@ -1772,6 +1880,7 @@ class FFmpegService:
             font_size=font_size,
             placement=placement,
             style=style,
+            canvas=(width, height),
         )
         force_style += f",PlayResX={width},PlayResY={height}"
         cmd = [
@@ -1816,28 +1925,44 @@ class FFmpegService:
         return output_path
 
     @staticmethod
-    def _subtitle_force_style(font_size: int, placement: str, style: dict | None = None) -> str:
+    def _subtitle_force_style(font_size: int, placement: str, style: dict | None = None, *, canvas: tuple[int, int] = (384, 288)) -> str:
         style = dict(style or {})
         primary = FFmpegService._ass_color(style.get("primary_color"), "FFFFFF")
         outline = FFmpegService._ass_color(style.get("outline_color"), "000000")
         outline_width = int(style.get("outline_width") if style.get("outline_width") is not None else 2)
-        border_style = 3 if style.get("background") == "box" else 1
+        boxed = style.get("background") == "box"
+        # Libass uses its shadow rectangle for boxes with independent opacity.
+        # Retain the original opaque box for legacy styles with no opacity setting.
+        border_style = (4 if "background_opacity" in style else 3) if boxed else 1
+        opacity = style.get("background_opacity", 0.75)
+        background_alpha = round(255 * (1 - max(0.0, min(1.0, float(opacity))))) if boxed else 255
         alignment = {
             "bottom_left": 1,
             "bottom_center": 2,
             "bottom_right": 3,
+            # FFmpeg subtitles force_style accepts the legacy alignment values.
             "top_left": 5,
             "top_center": 6,
             "top_right": 7,
         }.get(str(placement or "bottom_center"), 2)
-        margin_v = 56 if alignment in {1, 2, 3} else 42
+        # PlayRes is the output canvas. Preserve the original pixel padding for
+        # older exports, and scale explicit safe margins with each actual axis.
+        if style.get("safe_margin_percent") is None:
+            margin_v = 56 if alignment in {1, 2, 3} else 42
+            margin_h = 10
+        else:
+            margin = max(0.0, min(20.0, float(style["safe_margin_percent"]))) / 100
+            margin_v = round(canvas[1] * margin)
+            margin_h = round(canvas[0] * margin)
         return (
             f"FontSize={int(font_size or 24)},"
             f"PrimaryColour={primary},"
             f"OutlineColour={outline},"
+            f"BackColour=&H{background_alpha:02X}000000,"
             f"Outline={max(0, min(8, outline_width))},"
             f"BorderStyle={border_style},"
             f"Alignment={alignment},"
+            f"MarginL={margin_h},MarginR={margin_h},"
             f"MarginV={margin_v}"
         )
 

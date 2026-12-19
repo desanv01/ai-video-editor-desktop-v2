@@ -1,23 +1,21 @@
-import { randomUUID } from 'node:crypto';
-import { app, BrowserWindow, protocol, ipcMain, dialog, shell, net } from 'electron';
+import { app, BrowserWindow, protocol, ipcMain, dialog, shell } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { createWriteStream } from 'node:fs';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import type { DesktopState } from '../../contracts/rebuild/desktop';
 import { paths, RELEASE, type Paths } from './util';
 import { Credentials } from './credentials';
 import { Components } from './components';
 import { Supervisor } from './supervisor';
-import { handle, proxy, apiPath } from './protocol';
+import { handle } from './protocol';
+import { ExportDelivery } from './exportDelivery';
 protocol.registerSchemesAsPrivileged([{scheme:'aive',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
 const base=path.join(process.env.LOCALAPPDATA ?? app.getPath('appData'),'AIVE','Desktop');
 app.setPath('userData',path.join(base,'Shell'));
 const developerUrl=!app.isPackaged && process.env.AIVE_DEVELOPER_MODE==='1' && process.env.AIVE_DEV_URL==='http://localhost:1420' ? process.env.AIVE_DEV_URL : null;
 autoUpdater.autoDownload=false; autoUpdater.autoInstallOnAppQuit=false;
 let window:BrowserWindow|null=null;let owned:Paths;let components:Components;let supervisor:Supervisor;let credentials:Credentials;let quitting=false;let quitConfirmed=false;let preparing=false;let restarting=false;let preparationCancelled=false;
+let exportDelivery: ExportDelivery;
 let lastLog='';
 let state:DesktopState={schemaVersion:'aive.desktop-state.v1',releaseVersion:RELEASE,phase:'checking',setupComplete:false,engineState:'stopped',components:[],capabilities:{localTranscription:{state:'unavailable',reason:'A verified runtime and compatible model with a joint transcription probe are required.'},updates:{state:'unavailable',reason:'Publishing and signing metadata are not configured.'},providers:{state:'unavailable',reason:'Configure credentials in secure Desktop storage. Provider connections have not been tested.',providerRequired:true}},progress:{operationId:null,selected:[],totalBytes:0,acquiredBytes:0,completedWork:0,totalWork:0},error:null,canCancel:false,canRetry:false,credentials:[]};
 function publish(patch:Partial<DesktopState>):void {state={...state,...patch};window?.webContents.send('aive:state',state);if(owned){const errorCode=state.error?.code && /^[A-Z0-9_]{1,80}$/.test(state.error.code)?state.error.code:null;const line=JSON.stringify({release:RELEASE,phase:state.phase,engine:state.engineState,error:errorCode,components:state.components.map(c=>({id:c.id,version:c.version,phase:c.phase}))});if(line!==lastLog){lastLog=line;void fs.appendFile(path.join(owned.logs,'controller.log'),line+'\n').catch(()=>{});}}}
@@ -73,7 +71,16 @@ async function restartEngine():Promise<void> {
  catch(error) { if(!quitting) failure(error instanceof Error?error.message:'ENGINE_RESTART_FAILED'); }
  finally { restarting=false; }
 }
-async function saveResource(value:unknown,name:unknown):Promise<boolean> {if(!apiPath(value)||typeof name!=='string'||name.length>180||!name||/[\\/:*?"<>|\x00-\x1f]/.test(name)||name==='.'||name==='..')throw new Error('SAVE_ARGUMENTS_REJECTED');const selected=await dialog.showSaveDialog(window!,{defaultPath:name});if(selected.canceled||!selected.filePath)return false;const response=await proxy(new Request('aive://app'+value),supervisor.getEndpoint());if(!response.ok||!response.body)throw new Error('SAVE_RESOURCE_FAILED');const temp=selected.filePath+'.'+randomUUID()+'.aive-part';try{await pipeline(Readable.fromWeb(response.body as import('node:stream/web').ReadableStream),createWriteStream(temp,{flags:'wx'}),{signal:supervisor.getEndpoint().signal});await fs.rename(temp,selected.filePath);return true;}catch(error){await fs.rm(temp,{force:true});throw error;}}
+async function existingDirectory(value:unknown):Promise<string|undefined> {
+ if(value==null||value==='')return undefined;
+ if(typeof value!=='string'||value.length>4096||value.includes('\0')||!path.isAbsolute(value))throw new Error('FOLDER_ARGUMENT_REJECTED');
+ try{return (await fs.stat(value)).isDirectory()?value:undefined;}catch{return undefined;}
+}
+async function chooseExportFolder(current:unknown):Promise<string|null> {
+ const defaultPath=await existingDirectory(current);
+ const selected=await dialog.showOpenDialog(window!,{title:'Select export folder',properties:['openDirectory'],defaultPath});
+ return selected.canceled?null:selected.filePaths[0]??null;
+}
 async function mutateCredential(write:()=>Promise<void>):Promise<void> {
  return serializeLifecycle(async()=>{
   requireActive(); await write(); requireActive();
@@ -94,7 +101,13 @@ function ipc():void {
  register('getState',0,()=>state);register('prepare',0,prepare);register('retry',0,prepare);register('cancel',0,()=>{if(state.canCancel){preparationCancelled=true;components.cancel();}});
  register('restartEngine',0,restartEngine);
  register('pickMedia',0,async()=>{const result=await dialog.showOpenDialog(window!,{properties:['openFile','multiSelections'],filters:[{name:'Media',extensions:['mp4','mov','mkv','avi','webm','mp3','wav','m4a']}]});return result.canceled?[]:result.filePaths;});
- register('saveResource',2,saveResource);register('openDiagnostics',0,async()=>{await shell.openPath(owned.logs);});
+ register('chooseExportFolder',1,chooseExportFolder);
+ register('saveExports',1,(request)=>{requireActive();return exportDelivery.save(request);});
+ register('cancelExportSave',1,(id)=>exportDelivery.cancel(id));
+ register('showSavedExport',2,(id,action)=>exportDelivery.showSaved(id,action));
+ register('inspectRenderedExport',1,(id)=>exportDelivery.inspectRendered(id));
+ register('revealRenderedExport',1,(id)=>exportDelivery.revealRendered(id));
+ register('openDiagnostics',0,async()=>{await shell.openPath(owned.logs);});
  register('setCredential',2,(provider,value)=>mutateCredential(()=>credentials.set(provider,value)));register('removeCredential',1,(provider)=>mutateCredential(()=>credentials.remove(provider)));
  register('openExternal',1,async(value)=>{if(typeof value!=='string'||value.length>2048)throw new Error('EXTERNAL_URL_REJECTED');const url=new URL(value);const runtimeLicense=url.href==='https://visualstudio.microsoft.com/license-terms/vs2026-ga-visualcpp-v14-redist-runtime/';if(url.protocol!=='https:'||url.username||url.password||url.port||(!runtimeLicense&&!['github.com','www.aive.dev','aive.dev'].includes(url.hostname)))throw new Error('EXTERNAL_URL_REJECTED');await shell.openExternal(url.href);});
 }
@@ -106,7 +119,8 @@ if(!app.requestSingleInstanceLock())app.quit();else{
   if(quitConfirmed) return;
   event.preventDefault(); if(quitting) return;
   quitting=true; preparationCancelled=true; components?.cancel(); supervisor?.cancelStartup();
-  void serializeLifecycle(async()=>{await supervisor?.stop();},true).then(()=>{
+  const closingExports=exportDelivery?.close();
+  void serializeLifecycle(async()=>{await supervisor?.stop();await closingExports;},true).then(()=>{
    quitConfirmed=true; app.quit();
   },()=>{
    quitting=false; failure('ENGINE_STOP_FAILED');
@@ -116,6 +130,7 @@ if(!app.requestSingleInstanceLock())app.quit();else{
  void app.whenReady().then(()=>serializeLifecycle(async()=>{owned=await paths(base);requireActive();credentials=new Credentials(owned.state);supervisor=new Supervisor(owned,(engineState,code)=>{if(quitting&&engineState==='ready')return;publish({engineState,setupComplete:engineState==='ready',...(engineState==='ready'?{phase:'ready',error:null,canRetry:false,capabilities:{...state.capabilities,api:{state:'ready'},database:{state:'ready'},requiredComponents:{state:'ready'}}}:engineState==='failed'?{phase:'error',canRetry:true,error:{code:code??'ENGINE_FAILED',message:code==='ENGINE_STOP_FAILED'?'The private engine has not confirmed shutdown. Retry stopping or restarting it, or open diagnostics.':'The private engine stopped. Restart it to continue.',retryable:true}}:{})});});
   const manifestFile=app.isPackaged?path.join(process.resourcesPath,'rebuild','components.json'):path.resolve(__dirname,'../../../../contracts/rebuild/components.json');
   components=new Components(owned,manifestFile,[path.join(process.resourcesPath,'offline-components'),path.join(path.dirname(app.getPath('exe')),'offline-components')],publish);
+  exportDelivery=new ExportDelivery(()=>supervisor.getEndpoint(),()=>window,owned.root,path.join(owned.data,'Exports'));
   protocol.handle('aive',request=>handle(request,path.resolve(__dirname,'../../../dist'),()=>supervisor.getEndpoint()));ipc();createWindow();
   try{requireActive();publish({credentials:await credentials.metadata()});requireActive();await components.initialize();requireActive();if(await components.allRequiredInstalled())await startEngine();}catch(error){if(!quitting)failure(error instanceof Error?error.message:'DESKTOP_INITIALIZATION_FAILED');}
  })).then(()=>completeInstallerSetup()).catch(()=>{if(!quitting)app.quit();});
