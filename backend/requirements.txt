@@ -1,7 +1,7 @@
 # ── Core Framework ──
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
-python-multipart==0.0.18
+python-multipart==0.0.32
 pydantic==2.10.4
 pydantic-settings==2.7.1
 
