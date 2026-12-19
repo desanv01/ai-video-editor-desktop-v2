@@ -33,6 +33,7 @@ import type {
 interface Props {
   connectionChecks?: Record<string, boolean>;
   settingsOpen?: boolean;
+  onOpenSettings?: () => void;
   onUpload: (videoId: string, filename: string) => void;
   onProjectResolved?: (project: Project) => void;
   project?: Project | null;
@@ -116,7 +117,7 @@ function sourceAssetLabel(asset: ProjectAsset) {
   return asset.source_type.replace(/_/g, " ");
 }
 
-export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjectResolved, project, existingVideo }: Props) {
+export function UploadPanel({ connectionChecks, settingsOpen, onOpenSettings, onUpload, onProjectResolved, project, existingVideo }: Props) {
   const [localLabel, setLocalLabel] = useState<string | null>(null);
   const [isNativeDesktopApp, setIsNativeDesktopApp] = useState(false);
   const selecting = useRef(false);
@@ -838,19 +839,19 @@ export function UploadPanel({ connectionChecks, settingsOpen, onUpload, onProjec
 
         {!uploading && (uploadedVideo || checkError || checkingSource) && <div className="flex flex-wrap items-center gap-3 text-sm">
           <span role="status">{checkError || (checkingSource ? "Checking the current source and project materials…" :
-            readiness?.source.valid ? "Source verified. Aivora checks it again before processing." : "Check the primary video before processing.")}</span>
+            readiness?.source.valid ? "Video ready. Aivora checks it again before processing." : "Check the primary video before processing.")}</span>
           {projectId && <button className={readiness?.source.valid ? "px-2 py-3 text-xs text-gray-300 underline underline-offset-4 hover:text-white" : "rounded-md border border-surface-border px-4 py-3"}
             type="button" onClick={() => void recheckSource()} disabled={checkingSource || starting || materialUploading}>
             {readiness?.source.valid ? "Recheck source (optional)" : "Recheck source"}
           </button>}
         </div>}
-        {readiness && !uploading && uploadedVideo && <ProjectPreflight readiness={readiness} connectionChecks={connectionChecks} />}
+        {readiness && !uploading && uploadedVideo && <ProjectPreflight readiness={readiness} connectionChecks={connectionChecks} onOpenSettings={onOpenSettings} />}
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-surface-border pt-4">
           <p className="text-xs text-gray-400">
             {materialUploading ? "Updating the shared library…" : materials.length > 0
               ? `${embeddedMaterials}/${materials.length} material${materials.length === 1 ? "" : "s"} indexed in the shared library.`
-              : "Shared library empty. Project slides still guide layout. Add shared notes only for additional reference context."}
+              : "Shared references are optional. Project slides still guide layout."}
             {isMultiSource && !importingPrimary && !uploadedVideo ? " Add a primary timeline or mixed fallback video before processing." : ""}
           </p>
           <button
@@ -882,11 +883,11 @@ function IngestFeedback({ validation }: { validation: IngestValidation }) {
   );
 }
 
-function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: ProjectReadiness; connectionChecks?: Record<string, boolean> }) {
+function ProjectPreflight({ readiness, connectionChecks = {}, onOpenSettings }: { readiness: ProjectReadiness; connectionChecks?: Record<string, boolean>; onOpenSettings?: () => void }) {
   const { source, storage, media, capabilities, transcription } = readiness;
   const sourceStatus = source.validation_state && ({
     importing: "Importing", waiting_for_source: "Waiting for source", revalidation_required: "Source changed · Recheck source",
-    blocked: "Blocked · See details below", advisory: "Verified with advisory", verified: "Video verified",
+    blocked: "Blocked · See details below", advisory: "Video ready · See advisory", verified: "Video ready",
   })[source.validation_state];
   const storageOk = storage.writable && storage.enough_free_space;
   const videoInfo = [
@@ -909,7 +910,7 @@ function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: Pro
     <section className="space-y-3 rounded-lg border border-surface-border bg-surface-raised p-4" aria-labelledby="project-preflight-title">
       <h3 id="project-preflight-title" className="text-sm font-semibold text-gray-100">Processing readiness</h3>
       <div className="grid gap-2 sm:grid-cols-2">
-        <PreflightItem label="Primary source" ready={source.valid} state={sourceStatus || (source.valid ? "Video verified" : source.filename ? "Needs verification · Recheck source" : "Waiting for source")} detail={videoInfo || source.filename} />
+        <PreflightItem label="Primary source" ready={source.valid} state={sourceStatus || (source.valid ? "Video ready" : source.filename ? "Needs verification · Recheck source" : "Waiting for source")} detail={videoInfo || source.filename} />
         <PreflightItem label="Storage" ready={storageOk} state={storageOk ? "Available" : "Needs attention"} detail={[
           `${formatBytes(storage.free_bytes)} free`,
           storage.estimated_work_bytes != null && `${formatBytes(storage.estimated_work_bytes)} estimated work space`,
@@ -926,7 +927,10 @@ function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: Pro
             : ready ? (cloud ? "Connection verified" : "Available")
             : capability.configured ? (cloud ? "Configured" : "Configured · check required") : "Unavailable";
           const detail = [provider === "deepseek-chat" ? "DeepSeek" : provider, capability.model === "deepseek-v4-flash" ? "deepseek-flash" : capability.model, testResult !== undefined ? "Provider test this session" : cloud && capability.configured && !tested && "Connection not checked here"].filter(Boolean).join(" · ");
-          return <PreflightItem key={key} label={capability.label} state={state} detail={detail} ready={ready} />;
+          const linkedState = onOpenSettings && state.startsWith("Configured")
+            ? <button type="button" onClick={onOpenSettings} className="min-h-8 underline underline-offset-4 hover:text-white">{state} · Settings</button>
+            : state;
+          return <PreflightItem key={key} label={capability.label} state={linkedState} detail={detail} ready={ready} />;
         })}
       </div>
       {readiness.blockers.map(issue => <p role="alert" key={issue.code} className="text-sm text-red-300">{issue.message} {issue.remediation}</p>)}
@@ -947,7 +951,7 @@ function ProjectPreflight({ readiness, connectionChecks = {} }: { readiness: Pro
   );
 }
 
-function PreflightItem({ label, ready, state, detail }: { label: string; ready: boolean; state: string; detail?: string | null }) {
+function PreflightItem({ label, ready, state, detail }: { label: string; ready: boolean; state: React.ReactNode; detail?: string | null }) {
   return (
     <div className="min-w-0 break-words rounded-md border border-surface-border bg-surface px-3 py-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1684,7 +1688,7 @@ function CourseMaterialsPanel({
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
           <BookOpen className="h-4 w-4 shrink-0 text-accent" />
-          <h2 className="text-sm font-semibold">Course Materials (RAG Knowledge Base) · Shared library</h2>
+          <h2 className="text-sm font-semibold">Shared references (optional)</h2>
         </div>
         <label className="inline-flex min-h-11 cursor-pointer items-center text-xs text-accent transition-colors hover:text-accent-hover focus-within:ring-2 focus-within:ring-accent">
           {materialUploading ? (
@@ -1696,7 +1700,7 @@ function CourseMaterialsPanel({
         </label>
       </div>
 
-      <p className="mb-2 text-xs leading-5 text-gray-300">These references are shared across projects. Removing one affects the whole library. Add slides under Lecture Structure Assets to use them for this project’s layout.</p>
+      <p className="mb-2 text-xs leading-5 text-gray-300">Use this shared library for course notes and background reading across projects. Removing a file affects all projects. For this video’s layout, add slides under Lecture Structure Assets.</p>
       <DocumentActivity mutation={mutation} />
       <div role="status" aria-live="polite" className="my-3 text-xs text-gray-400">
         {!materialUploading && (feedback || (materials.some(material => material.chunk_count <= 0) ? "Awaiting material embedding. Indexed chunks will appear when confirmed." : materials.length > 0 && !mutation.error ? "Material indexing confirmed." : ""))}
@@ -1709,7 +1713,7 @@ function CourseMaterialsPanel({
 
       {materials.length === 0 ? !materialUploading && (
         <p className="text-xs text-gray-500">
-          No materials uploaded. Upload lecture notes, slides, or textbook chapters to help the AI understand what content is important.
+          The shared library is empty. You can start processing without shared references.
         </p>
       ) : (
         <div className="space-y-2">

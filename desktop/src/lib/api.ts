@@ -785,7 +785,9 @@ export async function uploadProjectAsset(
   return res.json();
 }
 
-export async function fingerprintBrowserPrimaryFile(file: File, signal: AbortSignal): Promise<string> {
+export async function fingerprintBrowserPrimaryFile(
+  file: File, signal: AbortSignal, onChecked?: (bytesChecked: number) => void,
+): Promise<string> {
   if (!globalThis.crypto?.subtle) {
     throw new Error("This browser cannot verify the video file. Open the app in a secure browser context and try again.");
   }
@@ -794,12 +796,15 @@ export async function fingerprintBrowserPrimaryFile(file: File, signal: AbortSig
   const domain = new TextEncoder().encode("aivora/browser-primary/v1\n");
   const hashes = new Uint8Array(domain.length + Math.ceil(file.size / PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES) * 32);
   hashes.set(domain);
+  onChecked?.(0);
   for (let offset = 0, digestOffset = domain.length; offset < file.size;
     offset += PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES, digestOffset += 32) {
     signal.throwIfAborted();
     const chunk = await file.slice(offset, offset + PRIMARY_BROWSER_UPLOAD_CHUNK_BYTES).arrayBuffer();
     const digest = await crypto.subtle.digest("SHA-256", chunk);
     hashes.set(new Uint8Array(digest), digestOffset);
+    signal.throwIfAborted();
+    onChecked?.(offset + chunk.byteLength);
   }
   signal.throwIfAborted();
   const fingerprint = new Uint8Array(await crypto.subtle.digest("SHA-256", hashes));

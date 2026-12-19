@@ -10,6 +10,7 @@ type ImportPhase = "idle" | "checking" | "preparing" | "copying" | "finalizing" 
 type ImportResult = { id: string; filename: string; projectId: string | null };
 
 interface PrimaryImport {
+  bytesChecked?: number;
   phase: ImportPhase;
   source: "browser" | "native" | null;
   progress: NativeImportProgress | null;
@@ -361,7 +362,10 @@ async function runBrowserImport(projectId: string, file: File | null): Promise<I
         throw new Error("Select the original video for the saved upload, or discard the saved upload before importing another video.");
       }
       selected ??= { file, fingerprint: null };
-      selected.fingerprint ??= await api.fingerprintBrowserPrimaryFile(file, signal);
+      selected.fingerprint ??= await api.fingerprintBrowserPrimaryFile(file, signal, bytesChecked => {
+        if (owner.intent || entry.owner !== owner) return;
+        publishPrimary(entry, { ...entry.snapshot.primary, bytesChecked });
+      });
       signal.throwIfAborted();
       if (session && !sameSelection(session, selected)) {
         throw new Error("This file’s contents differ from the video in the saved upload. Select the original video or discard the saved upload.");

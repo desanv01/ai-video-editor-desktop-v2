@@ -2,6 +2,7 @@ import { SkipForward, ArrowRight, CheckCircle2, Clock, Loader2, RefreshCw, XCirc
 import { useEffect, useState } from "react";
 import * as api from "../lib/api";
 import { useProcessingStatus } from "../hooks/useApi";
+import { waitingForTranscription } from "../lib/workflow";
 
 interface Props {
   videoId: string;
@@ -55,7 +56,8 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
     : isFailed ? "Processing failed" : cancelling ? "Stopping processing"
     : error ? "Reconnecting to the engine" : quiet ? "Waiting for activity"
     : status ? "Processing video" : "Checking processing status";
-  const percent = isReady ? 100 : status && Number.isFinite(status.progress_percent) ? Math.min(99.9, Math.max(0, Math.floor(status.progress_percent * 10) / 10)) : undefined;
+  const waiting = running && waitingForTranscription(status);
+  const percent = isReady ? 100 : !waiting && status && Number.isFinite(status.progress_percent) ? Math.min(99.9, Math.max(0, Math.floor(status.progress_percent * 10) / 10)) : undefined;
   const eta = status?.eta_seconds;
   const timing = status?.steps_timing ?? {};
   const activeLabel = STEP_ORDER.filter(step => active.includes(step.key)).map(step => step.label).join(" · ");
@@ -123,8 +125,8 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
               : <Loader2 aria-hidden className="animate-spin text-accent motion-reduce:animate-none" />}
             {title}
           </h2>
-          {running && active.includes("transcribing") && !cancelling && !error && age !== null && age >= 5 && (
-            <p role="status" className="text-sm text-gray-300">Waiting for transcription results. Progress updates when the next result arrives.</p>
+          {waiting && !cancelling && !error && (
+            <p className="text-sm text-gray-300">Waiting for transcription results. The provider hasn’t reported progress yet.</p>
           )}
           {running && !error && <p className="text-sm text-gray-300">{cancelling ? "Waiting for the current operation to stop" : activeLabel || "Waiting for the next stage"}</p>}
           {quiet && !error && <p className="text-sm text-amber-200">No recent progress reported. The engine may still be working.</p>}
@@ -139,7 +141,7 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
           <dl className="grid grid-cols-2 gap-3 text-xs text-gray-400 sm:grid-cols-3">
             <div><dt>Elapsed</dt><dd className="mt-1 text-sm text-gray-100">{formatDuration(status?.total_elapsed_seconds)}</dd></div>
             {running && <div><dt>Current stage left</dt><dd className="mt-1 text-sm text-gray-100">
-              {error || quiet || cancelling ? "—" : eta != null && eta > 0 ? `~${formatDuration(eta)}` : "Estimating…"}
+              {waiting || error || quiet || cancelling ? "—" : eta != null && eta > 0 ? `~${formatDuration(eta)}` : "Estimating…"}
             </dd></div>}
             <div><dt>Last activity</dt><dd className="mt-1 text-sm text-gray-100">
               {age === null ? "—" : running ? `${formatDuration(age)} ago` : new Date(updated).toLocaleTimeString()}
@@ -181,7 +183,8 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
             const current = running && active.includes(key) && !failure && !done;
             const elapsed = timing[key]?.elapsed_seconds ?? status?.steps_failed?.[key]?.elapsed_seconds
               ?? detail?.elapsed_seconds ?? (current && key === status?.current_step ? status.current_step_elapsed_seconds : undefined);
-            const fraction = detail?.fraction;
+            const providerWait = waiting && key === "transcribing";
+            const fraction = providerWait ? undefined : detail?.fraction;
             const progress = fraction != null && Number.isFinite(fraction) ? Math.max(0, Math.min(current ? 99 : 100, Math.floor(fraction * 100))) : undefined;
             const speed = detail?.processed_seconds && elapsed && elapsed > 0 ? detail.processed_seconds / elapsed : null;
             const provider = [detail?.provider, detail?.model].filter(Boolean).join(" · ");
@@ -207,7 +210,7 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
                     <p className="text-xs text-gray-300">Applying cleanup preferences and saving your timeline</p>}
                   {current && detail?.message && <p className="text-xs text-gray-300">{detail.message}</p>}
                   {failure && <p className="text-xs text-red-300">{api.friendlyErrorMessage(failure)}</p>}
-                  {current && detail?.processed_seconds != null && detail.total_seconds != null && <p className="text-xs tabular-nums text-gray-300">
+                  {current && !providerWait && detail?.processed_seconds != null && detail.total_seconds != null && <p className="text-xs tabular-nums text-gray-300">
                     {formatDuration(detail.processed_seconds)} of {formatDuration(detail.total_seconds)} processed
                     {speed ? ` · ${speed.toFixed(2)}× real time` : ""}
                   </p>}
@@ -259,7 +262,9 @@ function Attempt({ videoId, onComplete, onBack, onOpenSettings, reload }: Props 
 function Meter({ label, percent }: { label: string; percent?: number }) {
   return (
     <div className="h-2 overflow-hidden rounded-full bg-surface-overlay" role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
-      <div className="h-full rounded-full bg-accent" style={{ width: `${percent ?? 0}%` }} />
+      {percent === undefined
+        ? <div className="h-full rounded-full bg-accent/40 motion-safe:animate-pulse" />
+        : <div className="h-full rounded-full bg-accent" style={{ width: `${percent}%` }} />}
     </div>
   );
 }
